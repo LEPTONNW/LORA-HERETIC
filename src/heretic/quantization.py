@@ -214,18 +214,17 @@ def lease():
 
 def calibrate(work, *, scan_only=False, profile=None):
     import torch
+    from .quant_cache import ensure_capture
+
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("GSQ에는 선택된 RTX GPU 한 대가 필요합니다.")
-    captured = [work / f"activation-{i:02}.safetensors" for i in range(60)]
-    captured.extend([work / "head.safetensors", work / "capture.json"])
-    if not all(p.is_file() and p.stat().st_size for p in captured):
-        if shutil.disk_usage(work).free < 26 * 2**30:
-            raise OSError("GSQ 보정 캐시에 약 26 GiB의 여유 공간이 필요합니다.")
+
+    def capture():
         print("GSQ · calibration 0/61", flush=True)
         import capture_dense31
         capture_dense31.main()
-    else:
-        print("GSQ · calibration cache 61/61")
+
+    ensure_capture(work, os.environ["HERETIC_GSQ_SIGNATURE"], capture)
     import iq31
     if not (work / "sensitivity.json").is_file():
         torch.manual_seed(314159)

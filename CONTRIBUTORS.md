@@ -20,9 +20,7 @@
 
 ## 3. LORA HERETIC 개발과 실험
 
-[LEPTONNW](https://github.com/LEPTONNW) · [RoundRobin237](https://huggingface.co/RoundRobin237)
-
-Windows용 레이어별 처리 방식과 평가 절차를 설계하고 RTX 5090 Laptop에서 Gemma 4 31B IT 탐색, 양자화와 웹 채팅을 진행했다.
+LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), Hugging Face에서 [RoundRobin237](https://huggingface.co/RoundRobin237)이라는 이름으로 활동한다. Windows용 레이어별 처리 방식과 평가 절차를 설계하고 RTX 5090 Laptop에서 Gemma 4 31B IT 탐색, 양자화와 웹 채팅을 진행했다.
 
 **2026-12-14 변경 고지** · Heretic 2.1.0에 레이어별 가중치 로딩과 4단계 ARA 탐색, 양자화된 평가 모델과 병합 저장, Ink TUI, GGUF 민감도 측정·재양자화, Spring Boot 채팅과 네이티브 모듈 빌드 기능을 추가했다. 공개판에는 GPU 선택 설정과 데이터·도구 준비 스크립트를 포함했다. 기존 프로그램과 이 파생판의 소스는 [GNU AGPL v3.0 또는 이후 버전](LICENSE)에 따라 배포한다.
 

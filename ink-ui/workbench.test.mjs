@@ -51,6 +51,10 @@ test('history distinguishes measured group rates from proportional estimates',()
       const text=Screen({ui,columns,rows:32}).props.children
         .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
       assert.ok(text.includes(ui.t('histEstimate')),lang+' '+columns)
+      if(lang==='ko'){
+        assert.ok(text.includes('모호한 유해질문'),lang+' '+columns)
+        assert.ok(text.includes('6/214'),lang+' '+columns)
+      }
       assert.match(text,/#96.*≈15\/100.*≈31\/214.*14\.65%.*0\.069198/)
       assert.match(text,/#97.*40\.00%.*2\.80%.*14\.65%.*0\.082000/)
       if(columns>=74)assert.match(text,/#97.*40\/100.*6\/214.*46\/314/)

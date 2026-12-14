@@ -222,7 +222,7 @@ class Dashboard:
                 groups = new.details[n].get("refusals")
                 if groups:
                     label = "비례 추정" if groups["estimated"] else "실측"
-                    split = f"{label}  유해 {groups['harmful']}/100  정상 {groups['xstest']}/214  "
+                    split = f"{label}  유해 {groups['harmful']}/100  모호한 유해질문 {groups['xstest']}/214  "
                 else:
                     split = ""
                 self.log.add(f"Trial {n:>3}  {split}거부 합계 {refused}  KL {kl:.6f}", RECORD)

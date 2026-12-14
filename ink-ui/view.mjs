@@ -186,23 +186,27 @@ function resultLine(s,entry,w,score,mode='summary') {
     used+=n
   }
   const compact=history && w<69
-  add(w<41 || compact?8:9,t('trial'),(best?'★ ':'  ')+'#'+id,best?gold:ink)
+  const tight=history && w<57 && widthOf(t('histSafe'))>=12
+  add(tight?7:w<41 || compact?8:9,t('trial'),(best?'★ ':'  ')+'#'+id,best?gold:ink)
   if(wide && w>=(history?87:86)) add(18,t('stage'),stages(t)[details.stage-1]||'—',soft)
   if(history){
     const groups=details.refusals
     const estimated=!!groups?.estimated
+    const cell=compact?(tight?11:12):17
     function group(label,denominator,n,color){
+      const width=Math.max(cell,widthOf(t(label))+1)
       const heading=t(label)+(compact?'/':' / ')+denominator
+      const showTotal=widthOf(heading)<width
       const fraction=n+'/'+denominator
-      const value=compact?String(n):fraction
+      const value=compact && showTotal?String(n):fraction
       // A proportional estimate has just one measured rate, shown under Total.
       const display=n==null?'—':estimated?'≈'+fraction:value+' '+rate(fraction)
-      add(compact?12:17,heading,display,estimated?gold:color)
+      add(width,showTotal?heading:t(label),display,estimated?gold:color)
     }
     group('histHarm',100,groups?.harmful,blue)
     group('histSafe',214,groups?.xstest,ink)
     const [n,total]=String(count).split('/')
-    add(compact?12:17,t('histTotal')+(compact?'/':' / ')+(total||314),
+    add(cell,t('histTotal')+(compact?'/':' / ')+(total||314),
       (compact?n:count)+' '+rate(count),valid?mint:soft)
   } else {
     add(w<41?9:10,t('count'),count)

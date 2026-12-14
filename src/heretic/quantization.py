@@ -200,6 +200,7 @@ def work_dir(signature):
 def allocator_signature():
     digest = hashlib.sha256((TOOLS / "allocate31.py").read_bytes())
     digest.update(Path(__file__).with_name("quant_budget.py").read_bytes())
+    digest.update(Path(__file__).with_name("quant_rco.py").read_bytes())
     return digest.hexdigest()
 
 
@@ -286,10 +287,12 @@ def run(source, profile, name, *, prior=None, quality_mode="fast"):
     if not any(s["folder"] == source for s in sources()):
         raise ValueError("선택한 입력 모델을 찾을 수 없습니다.")
     folder = ROOT / source
+    from .quant_resume import active as job
     target = None
+    recover = bool(job and job.state.get("publication"))
     if profile != "GSQ":
         target = destination(name, profile)
-        if os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json")):
+        if not recover and (os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json"))):
             raise FileExistsError(f"같은 이름의 결과물이 있습니다. 다른 이름을 입력하세요. {target}")
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -310,6 +313,22 @@ def run(source, profile, name, *, prior=None, quality_mode="fast"):
     work = work_dir(store.signature)
     if work.resolve() != work:
         raise ValueError("Invalid calibration cache directory")
+    if job:
+        job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
+                 allocator_signature(), prior["id"] if prior else None)
+        started = job.start
+        if recover:
+            result = job.state["publication"]
+            staged = job.path("publish.part")
+            src = staged if staged.exists() else target
+            if src.resolve() != src or src.stat().st_nlink != 1:
+                raise ValueError("Invalid publication path")
+            with src.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != result["sha256"]:
+                    raise ValueError("Interrupted publication checksum mismatch")
+            if src == staged:
+                staged.rename(target)
+            return _publish_manifest(target, job.path("publish.partial.json"), result, recovering=True)
     work.mkdir(parents=True, exist_ok=True)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
                       HERETIC_GSQ_SIGNATURE=store.signature)
@@ -318,7 +337,15 @@ def run(source, profile, name, *, prior=None, quality_mode="fast"):
     repair = baseline = None
     reference = {} if quality_mode != "fast" else None
     plan_work = work
-    if prior:
+    if prior and job and "repair" in job.state:
+        repair, baseline = job.state["repair"], job.state["baseline"]
+        if not re.fullmatch("[0-9a-f]{32}", repair["cache_id"]):
+            raise ValueError("Invalid repair checkpoint")
+        plan_work = work/"repairs"/repair["cache_id"]
+        if plan_work.resolve() != plan_work or not (plan_work/"sensitivity.json").is_file():
+            raise ValueError("Missing repair data")
+        calibrate(work, scan_only=True)
+    elif prior:
         from .quant_repair import rescan
         from .quant_report import quality_report
         previous_path, previous = resolve_model(prior["id"])
@@ -329,6 +356,8 @@ def run(source, profile, name, *, prior=None, quality_mode="fast"):
         reuse = (work/"sensitivity.json").is_file()
         calibrate(work, scan_only=True)
         plan_work, repair = rescan(work, prior, reuse, baseline)
+        if job:
+            job.save("repair", repair=repair, baseline=baseline)
     elif profile in CALIBRATED or profile == "GSQ":
         calibrate(work,profile=profile)
     if not target:
@@ -338,7 +367,7 @@ def run(source, profile, name, *, prior=None, quality_mode="fast"):
         # Only allocate/export use the new plan. iq31 reads the source capture.
         export31.work = plan_work
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(f".{uuid4().hex}.partial")
+    tmp = job.path("publish.part") if job else target.with_suffix(f".{uuid4().hex}.partial")
     try:
         if profile in RCO or repair:
             from .quant_selection import choose
@@ -360,19 +389,30 @@ def run(source, profile, name, *, prior=None, quality_mode="fast"):
         # Publish the catalog record last so incomplete artifacts cannot be served.
         with tmp.open("r+b") as file:
             os.fsync(file.fileno())
+        if job:
+            job.save("manifest", publication=result)
         tmp.rename(target)
-        result["id"] = file_key(target)
-        manifest = tmp.with_suffix(".partial.json")
-        with manifest.open("x", encoding="utf8") as f:
-            json.dump(result, f, ensure_ascii=False, indent=2, allow_nan=False)
-            f.flush()
-            os.fsync(f.fileno())
-        manifest.rename(target.with_suffix(".gguf.json"))
-        print(f"GGUF OK · {target} · {result['size']/2**30:.2f} GiB")
-        return result
+        manifest = job.path("publish.partial.json") if job else tmp.with_suffix(".partial.json")
+        return _publish_manifest(target, manifest, result)
     finally:
         if tmp.exists():
             print(f"저장 중단 · 미완성 파일은 서빙 목록에 표시되지 않습니다. {tmp}")
+
+
+def _publish_manifest(target, manifest, result, *, recovering=False):
+    result["id"] = file_key(target)
+    side = target.with_suffix(".gguf.json")
+    if recovering and side.is_file():
+        if json.loads(side.read_bytes()) != result:
+            raise ValueError("Published GGUF record differs from checkpoint")
+    else:
+        with manifest.open("w" if recovering else "x", encoding="utf8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        manifest.rename(side)
+    print(f"GGUF OK · {target} · {result['size']/2**30:.2f} GiB")
+    return result
 
 
 def listen_for_cancel():
@@ -413,22 +453,26 @@ def main():
     from threading import Thread
 
     Thread(target=listen_for_cancel, daemon=True, name="quant-cancel").start()
-    args = sys.argv[1:]
+    from .quant_resume import session
+    with lease(), session(sys.argv[1:]) as args:
+        _dispatch(args)
+
+
+def _dispatch(args):
     quality_mode = "fast"
     if args[:1] == ["--quality"]:
         if len(args) < 2 or args[1] not in ("fast", "balanced", "high"):
             raise ValueError("--quality fast | balanced | high")
         quality_mode, args = args[1], args[2:]
-    with lease():
-        if args[:1] == ["--replace-approved"]:
-            from .quant_repair import rebuild
-            if not rebuild(*args[1:], quality_mode=quality_mode):
-                raise SystemExit(3)
-            return
-        if len(args) != 3:
-            raise ValueError("Missing quantization arguments.")
-        print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
-        run(*args, quality_mode=quality_mode)
+    if args[:1] == ["--replace-approved"]:
+        from .quant_repair import rebuild
+        if not rebuild(*args[1:], quality_mode=quality_mode):
+            raise SystemExit(3)
+        return
+    if len(args) != 3:
+        raise ValueError("Missing quantization arguments.")
+    print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
+    run(*args, quality_mode=quality_mode)
 
 
 if __name__ == "__main__":

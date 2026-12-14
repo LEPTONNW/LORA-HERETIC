@@ -68,7 +68,9 @@ def _publish_bytes(candidate, path, profile, result):
     size = os.fstat(candidate.fileno()).st_size
     digest = hashlib.sha256()
     print(f"GGUF · 선택한 파일 저장 중 · {size/2**30:.2f} GiB",flush=True)
-    with path.open("xb") as output:
+    from .quant_resume import active as job
+    mode = "wb" if job and path == job.path("publish.part") else "xb"
+    with path.open(mode) as output:
         while chunk := candidate.read(16*2**20):
             digest.update(chunk)
             output.write(chunk)
@@ -96,6 +98,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
     from .quantization import RCO, current_plan
     from .quant_budget import check_iq2_plan
 
+    from .quant_resume import active as job
+
     mixed = profile in RCO
     if mixed and not current_plan(work/f"plan-{profile}.json", profile):
         raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
@@ -109,7 +113,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                            repair_steps=REFIT_STEPS if repair else None,
                            rco_steps=plan["rco_steps"] if mixed else None)
     size = plan["bytes"] if mixed else prior["size"]
-    if shutil.disk_usage(work).free < 2*size+256*2**20:
+    extra = (job.free_slots() if job else 0)
+    if shutil.disk_usage(work).free + extra < 2*size + (2*2**30 if job else 256*2**20):
         raise OSError("후보 비교와 저장에 GGUF 두 개 분량의 임시 여유 공간이 필요합니다.")
 
     search = None
@@ -132,19 +137,62 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
     records = []
     shared = None
     with ExitStack() as stack:
+        if job:
+            state = job.state
+            records = copy.deepcopy(state.get("records", []))
+            search.solutions = state.get("solutions", [])
+            search.replay = len(records) + int("encoding" in state)
+            search.first_stage = records[0]["tag"] if records else state.get("encoding", [None,None])[1]
+            if state["slot"]:
+                winner = job.open(stack, state["slot"], keep=True)
+                if job.seal(winner) != state["digest"]:
+                    raise ValueError("저장된 GGUF 후보의 체크섬이 일치하지 않습니다.")
+                result = copy.deepcopy(state["winner"])
+                options.append((selection_key(result["quality"]), winner, result, state["tag"]))
+                if repair:
+                    shared = {v["name"]:v for v in result["repair"]["remeasured"]}
+            if state.get("search_finished"):
+                plans = ()
+                search.runs = state["runs"]
+                search.done = state["stop"]
+        replayed = 0
         for tag, layout in plans:
             begin = time.monotonic()
             control = bool(search and search.raw)
+            if job and replayed < len(records):
+                from .quant_search import fingerprint
+                row = records[replayed]
+                if row["tag"] != tag or row["plan_sha256"] != fingerprint(layout):
+                    raise ValueError("Stored candidate sequence differs from current allocator")
+                cached = dict(layers=[dict(selection_hidden_state_nmse=x) for x in row["drift"]])
+                search.observe(layout, tuple(row["rank"]), cached, row["seconds"], row["eval_seconds"])
+                replayed += 1
+                search.replay -= 1
+                continue
+            if job:
+                search.replay = 0
             limit = search.config["proposals"] if search else len(plans)
             index = len(search.history) + 1 if search else len(records) + 1
             step = "control" if control else f"{index}/{limit}"
             print(f"GGUF · {quality_mode} · {tag} · {step}",flush=True)
             # Windows reserves the scratch path and removes it on last handle close.
             # GGUFReader / NumPy use the open file itself, never a second open by path.
-            handle = stack.enter_context(tempfile.NamedTemporaryFile(
-                mode="w+b",dir=work,prefix="candidate-",suffix=".gguf",delete=True))
+            if job:
+                from .quant_search import fingerprint
+                slot = job.other()
+                token = [slot, tag, len(records), fingerprint(layout)]
+                keep = state.get("encoding") == token and job.path(slot+".part").is_file()
+                job.save("encode · "+tag, encoding=token, solutions=search.solutions)
+                handle = job.open(stack, slot, keep=keep)
+                search.resume_encoder = True
+            else:
+                handle = stack.enter_context(tempfile.NamedTemporaryFile(
+                    mode="w+b",dir=work,prefix="candidate-",suffix=".gguf",delete=True))
             result = export31.write_candidate(handle,profile,name,plan=layout,
                                                reuse=options[0][1] if options else None, tuning=search)
+            if job and repair and not control:
+                # Replaying a partially repaired payload would apply the repair twice.
+                job.path("encoder.json").write_bytes(b"")
             if search and layout["bytes"] != plan["bytes"]:
                 raise ValueError("Search changed the requested GGUF payload budget")
             if repair and not control:
@@ -193,10 +241,115 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 options.append((rank,handle,result,tag))
                 if repair:
                     shared = {row["name"]:row for row in details["remeasured"]}
+            if job:
+                records[-1].update(drift=[row["selection_hidden_state_nmse"] for row in quality["layers"]],
+                                   rank=list(rank), eval_seconds=time.monotonic()-eval_started)
+                replayed = len(records)
+                if options and options[0][1] is handle:
+                    state.update(slot=slot, tag=tag, winner=copy.deepcopy(result), digest=job.seal(handle))
+                state.pop("encoding", None)
+                job.save("selection", records=copy.deepcopy(records), solutions=search.solutions)
             print(f"GGUF · {tag} · selection KL {rank[0]:.6f} · "
                   f"top-1 {selection['metrics']['top1_agreement_pct']:.2f}%",flush=True)
 
-        _, winner, result, tag = options[0]
+        if job and not state.get("search_finished"):
+            job.save("KL", search_finished=True, runs=search.runs, stop=search.done)
+        incumbent, winner, result, tag = options[0]
+        if quality_mode == "high" and not (job and state.get("joint_finished")):
+            from .quant_block import refine_blocks
+            from .quant_kl import refine as refine_kl
+
+            if not (job and state.get("kl_finished")):
+                begin = time.monotonic()
+                layout, overrides, step_report = refine_kl(winner, search, result, job)
+                step_report.update(parent=tag)
+                if layout:
+                    slot = job.other() if job else None
+                    handle = (job.open(stack, slot) if job else
+                              stack.enter_context(tempfile.NamedTemporaryFile(mode="w+b", dir=work)))
+                    search.resume_encoder = False
+                    search.overrides = overrides
+                    candidate = export31.write_candidate(handle, profile, name, plan=layout,
+                                                          reuse=winner, tuning=search)
+                    quality = quality_report(handle, label="actual_kl", reference=reference)
+                    rank = selection_key(quality)
+                    selection = quality["selection"]
+                    if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
+                        raise ValueError("KL selection inputs changed")
+                    records.append(dict(selection, tag="actual_kl", mean_hidden_nmse=rank[-1],
+                                        actual_bpw=candidate["actual_bpw"], types=candidate["types"],
+                                        eligible=True, seconds=round(time.monotonic()-begin, 3),
+                                        report_metrics=quality["metrics"], parent=tag))
+                    if rank < incumbent:
+                        winner.close()
+                        incumbent, winner, tag = rank, handle, "actual_kl"
+                        result.update(candidate, quality=quality)
+                        for key in overrides:
+                            result["iq_refinement"].pop(key, None)
+                        if repair:
+                            result["repair"]["changed_formats"] = {
+                                k:[prior["plan"][k],v] for k,v in result["plan"].items() if prior["plan"][k]!=v}
+                        if profile == "IQ2_S_M":
+                            check_iq2_plan(result["plan"], gguf=True)
+                        step_report["selected"] = True
+                        if job:
+                            state.update(slot=slot, tag=tag, digest=job.seal(winner))
+                    else:
+                        handle.close()
+                    search.overrides = {}
+                del overrides
+                result["kl_optimization"] = step_report
+                if job:
+                    job.save("joint", kl_finished=True, records=copy.deepcopy(records),
+                             winner=copy.deepcopy(result))
+
+            # Only the scratch copy is writable. It occupies the same second
+            # candidate slot as during the allocation search.
+            print(f"GSQ · {tag} · joint Attention + MLP · Lion", flush=True)
+            begin = time.monotonic()
+            continuing = bool(job and state.get("blocks"))
+            scratch = (job.open(stack, job.other(), keep=continuing) if job else
+                       stack.enter_context(tempfile.NamedTemporaryFile(
+                           mode="w+b", dir=work, prefix="block-", suffix=".gguf", delete=True)))
+            if not continuing:
+                winner.seek(0)
+                shutil.copyfileobj(winner, scratch, length=16*2**20)
+                scratch.flush()
+                os.fsync(scratch.fileno())
+            report = refine_blocks(scratch, parent=winner, job=job)
+            scratch.flush()
+            os.fsync(scratch.fileno())
+            report.update(parent=tag, selected=False)
+            result["block_refinement"] = report
+            if any(layer["accepted"] for layer in report["layers"]):
+                quality = quality_report(scratch, label="block_joint", reference=reference)
+                rank = selection_key(quality)
+                selection = quality["selection"]
+                if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
+                    raise ValueError("Block selection inputs changed")
+                records.append(dict(selection, tag="block_joint", mean_hidden_nmse=rank[-1],
+                                    actual_bpw=result["actual_bpw"], types=result["types"],
+                                    eligible=True, seconds=round(time.monotonic()-begin, 3),
+                                    report_metrics=quality["metrics"], parent=tag))
+                if rank < incumbent:
+                    winner.close()
+                    winner, tag = scratch, "block_joint"
+                    result["quality"] = quality
+                    report["selected"] = True
+            if not report["selected"]:
+                scratch.close()
+            print(f"GSQ · joint selection · {tag}", flush=True)
+            if job:
+                if report["selected"]:
+                    state.update(slot=job.other(), tag=tag, digest=job.seal(winner))
+                job.save("publish", joint_finished=True, records=copy.deepcopy(records),
+                         winner=copy.deepcopy(result))
+        if job:
+            # The winning slot is sealed. Free the other slot before publication.
+            spare = job.path(job.other()+".part")
+            if spare.is_file():
+                with spare.open("r+b") as f:
+                    f.truncate(0)
         result["plan_selection"] = dict(selected=tag,candidates=records,
                                          order=["kl_asc","top1_desc","mean_hidden_nmse_asc"])
         if search:

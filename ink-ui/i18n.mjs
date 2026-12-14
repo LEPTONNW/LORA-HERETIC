@@ -25,6 +25,9 @@ export function saveLanguage(language) {
 const strings = {
   missingModel:['원본 모델을 models 폴더에 넣어 주세요.','Place the original model in the models folder.','请将原始模型放入 models 文件夹。','元のモデルを models フォルダーに入れてください。'],
   checkModelFile:['확인할 파일','Check file','请检查文件','確認するファイル'],
+  qResume:['고품질 재개','Resume HQ','恢复高质量任务','高品質を再開'],
+  qResumeAsk:['Enter 재개  ·  Esc 취소','Enter Resume  ·  Esc Cancel','Enter 继续  ·  Esc 取消','Enter 再開  ·  Esc キャンセル'],
+  qResumeReplace:['개선 시 기존 GGUF 교체','Replace existing GGUF if improved','改善时替换现有 GGUF','改善時に既存 GGUF を置換'],
   quantTab:['양자화','Quantize','量化','量子化'],
   serveTab:['서빙','Serve','服务','サーバー'],
   toolKeys:['↑↓ 항목  ←→ 변경  Enter 선택  Esc 뒤로','↑↓ Navigate  ←→ Change  Enter Select  Esc Back','↑↓ 导航  ←→ 更改  Enter 选择  Esc 返回','↑↓ 項目  ←→ 変更  Enter 選択  Esc 戻る'],

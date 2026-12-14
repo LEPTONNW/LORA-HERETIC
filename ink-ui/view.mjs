@@ -465,6 +465,14 @@ function toolRows(ui,w,space){
       fit(lw,piece(label,selected?mint:soft,selected)),piece(content,color,selected)))
   }
   const banner=(left,right,color=mint)=>rows.push(inset(w,bg,split(w-4,title(left,color),sub(right))))
+  if(q && tool.confirming==='resume'){
+    const c=tool.resumeChoice
+    banner(t('qResume'),c.status)
+    rows.push(inset(w,panel,title(c.source+' · '+c.profile+' · '+c.name,blue)))
+    if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
+    rows.push(inset(w,panel,title(t('qResumeAsk'),gold)))
+    return rows
+  }
   if(q && tool.confirming==='repair'){
     const file=tool.approval
     rows.push(inset(w,raised,title(t('qRetire'),red)))
@@ -480,11 +488,15 @@ function toolRows(ui,w,space){
     const p=tool.profile
     const target=p?.bpw ? t('qTarget')+' '+p.bpw.toFixed(p.bpw===6.5625?4:2)+' bpw' : 'llama.cpp b12977'
     if(space>=7)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
+    if(tool.checkpoint && !tool.job){
+      const c=tool.checkpoint
+      line(7,t('qResume'),'‹ '+c.profile+' · '+c.status+' · '+c.name+' ›',mint)
+    }
     line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
       const mode=tool.quality
-      const goal={fast:'20–40 min',balanced:'1–2 h',high:'4–5 h'}[mode]
+      const goal={fast:'20–40 min',balanced:'1–2 h',high:'8 h+'}[mode]
       line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+t('qQualityTarget')+' '+goal,mint)
     }
     if(space>=15 && !tool.repair){

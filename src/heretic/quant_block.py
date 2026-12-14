@@ -1,0 +1,387 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""High Quality final pass on the selected GGUF, supervised by the source BF16 block."""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+from functools import partial
+
+import numpy as np
+import torch
+from torch.nn.functional import linear
+from torch.utils.checkpoint import checkpoint
+
+from .quant_memory import MIB, run_bounded
+
+# GGML block layout. Q4_K's minimum and scale must move together.
+SCALES = {"IQ2_XS": (0,), "IQ2_S": (0,), "IQ3_XXS": (0,), "IQ3_S": (0,),
+          "Q4_0": (0,), "Q5_0": (0,), "Q8_0": (0,), "Q4_K": (0, 2), "Q6_K": (-2,)}
+NAMES = {"q": "self_attn.q_proj.weight", "k": "self_attn.k_proj.weight",
+         "v": "self_attn.v_proj.weight", "o": "self_attn.o_proj.weight",
+         "gate": "mlp.gate_proj.weight", "up": "mlp.up_proj.weight",
+         "down": "mlp.down_proj.weight"}
+TRAIN = 4
+VALID = 2
+STEPS = 8
+
+
+@dataclass
+class Packed:
+    data: np.ndarray
+    kind: object
+    shape: tuple
+    width: int
+
+    @classmethod
+    def from_tensor(cls, t, shape, sizes):
+        width, size = sizes[t.tensor_type]
+        if (t.tensor_type.name not in SCALES or shape[1] % width
+                or math.prod(shape) != t.n_elements or t.data.dtype != np.uint8
+                or math.prod(shape) // width * size != t.data.nbytes):
+            raise ValueError(f"Unsupported joint weight layout: {t.name}")
+        data = t.data.reshape(shape[0], shape[1] // width, size)
+        return cls(data, t.tensor_type, tuple(shape), width)
+
+    def decode(self):
+        from .quant_repair import _unpack
+        return _unpack(self.data, self.kind, self.shape, 1., device="cpu")
+
+    def scaled(self, gain):
+        if tuple(gain.shape) != self.data.shape[:2]:
+            raise ValueError("GGML scale count mismatch")
+        data = self.data.copy()
+        for offset in SCALES[self.kind.name]:
+            j = offset % data.shape[-1]
+            scale = data[..., j:j+2].view("<f2")[..., 0]
+            adjusted = (scale.astype(np.float32) * gain.detach().cpu().numpy()).astype("<f2")
+            if not np.isfinite(adjusted).all():
+                raise ValueError("Non-finite GGML scale")
+            scale[:] = adjusted
+        return Packed(data, self.kind, self.shape, self.width)
+
+
+@torch.no_grad()
+def lion_step(params, moments, lr):
+    # One step after every complete accumulation, including all shards.
+    for name, p in params.items():
+        g, m = p.grad, moments[name]
+        if g is None or not torch.isfinite(g).all():
+            raise ValueError(f"Missing or invalid gradient: {name}")
+        p.add_(torch.lerp(m, g, .1).sign_(), alpha=-lr).clamp_(.95, 1.05)
+        m.lerp_(g, .05)
+        p.grad = None
+
+
+def _slices(n, parts):
+    step = math.ceil(n / parts)
+    return (slice(start, min(n, start+step)) for start in range(0, n, step))
+
+
+def _expand(span, width):
+    return slice(span.start * width, span.stop * width)
+
+
+def _sum(fn, x, count, parts):
+    if parts == 1:
+        return fn(x, slice(0, count))
+    # Each part has the same input. Only the complete projection goes through
+    # the residual/norm. Recompute one part at a time in backward.
+    total = None
+    for span in _slices(count, parts):
+        if torch.is_grad_enabled():
+            value = checkpoint(partial(fn, span=span), x, use_reentrant=False,
+                               preserve_rng_state=False)
+        else:
+            value = fn(x, span)
+        total = value.float() if total is None else total + value.float()
+    return total.to(x.dtype)
+
+
+def forward(block, x, matrices, gains, angles, mask, parts):
+    from transformers.models.gemma4.modeling_gemma4 import (
+        apply_rotary_pos_emb, eager_attention_forward,
+    )
+
+    attn = block.self_attn
+    hd = attn.head_dim
+    group = attn.num_key_value_groups
+    kv = matrices["k"].shape[0] // hd
+
+    def weight(name, span):
+        w = matrices[name]
+        axis = 1 if name in ("o", "down") else 0
+        sl = (slice(None), span) if axis else (span, slice(None))
+        tile = w[sl].to(x.device)
+        if gains is not None:
+            width = w.shape[1] // gains[name].shape[1]
+            if axis:
+                if span.start % width or span.stop % width:
+                    raise ValueError("Split bisects a GGML block")
+                sl = (slice(None), slice(span.start // width, span.stop // width))
+            gain = gains[name][sl].to(x.device)
+            tile = (tile.reshape(*gain.shape, width) * gain[..., None]).reshape_as(tile)
+        return tile.to(x.dtype)
+
+    def attention(v, span):
+        qs = _expand(span, group * hd)
+        ks = _expand(span, hd)
+        shape = (*v.shape[:-1], -1, hd)
+        query = linear(v, weight("q", qs)).view(shape)
+        key = linear(v, weight("k", ks)).view(shape)
+        # Full-attention Gemma 4 reuses the raw K projection before norm/RoPE.
+        value = linear(v, weight("v", ks)).view(shape) if "v" in matrices else key
+        q = apply_rotary_pos_emb(attn.q_norm(query), *angles, unsqueeze_dim=2)
+        k = apply_rotary_pos_emb(attn.k_norm(key), *angles, unsqueeze_dim=2)
+        out, _ = eager_attention_forward(attn, q.transpose(1, 2), k.transpose(1, 2),
+                                         attn.v_norm(value).transpose(1, 2), mask,
+                                         scaling=attn.scaling)
+        return linear(out.flatten(2), weight("o", qs))
+
+    def mlp(v, span):
+        rows = _expand(span, 256)
+        gate = block.mlp.act_fn(linear(v, weight("gate", rows)))
+        return linear(gate * linear(v, weight("up", rows)), weight("down", rows))
+
+    attn_out = _sum(attention, block.input_layernorm(x), kv, parts)
+    mid = x + block.post_attention_layernorm(attn_out)
+    mlp_out = _sum(mlp, block.pre_feedforward_layernorm(mid), matrices["gate"].shape[0] // 256, parts)
+    return mid, (mid + block.post_feedforward_layernorm(mlp_out)) * block.layer_scalar
+
+
+def nmse(x, target):
+    return ((x.float()-target.float()).square().mean(-1)
+            / target.float().square().mean(-1).clamp_min(1e-12)).mean()
+
+
+def _context(config, index, state, positions, segments, device):
+    from transformers.models.gemma4.modeling_gemma4 import (
+        Gemma4TextDecoderLayer, Gemma4TextRotaryEmbedding,
+    )
+    with torch.device("meta"):
+        block = Gemma4TextDecoderLayer(config, index)
+    # Projection modules stay on meta. The explicit functional calls above
+    # stream their matrices separately from the tiny frozen layer state.
+    rest = {k: v.to(device) for k, v in state.items() if k not in NAMES.values()}
+    missing, extra = block.load_state_dict(rest, strict=False, assign=True)
+    if (set(missing) != set(NAMES.values()).intersection(state) or extra
+            or block.enable_moe_block or block.hidden_size_per_layer_input
+            or config.attention_bias or config.num_kv_shared_layers
+            or segments.shape[1] > config.sliding_window or block.mlp.intermediate_size % 256):
+        raise ValueError("Expected Gemma 4 dense unshared decoder layers")
+    block.eval().requires_grad_(False)
+    rope = Gemma4TextRotaryEmbedding(config, device=device)
+    rows = []
+    length = segments.shape[1]
+    causal = torch.ones((length, length), device=device, dtype=torch.bool).triu(1)
+    for pos, seg in zip(positions, segments, strict=True):
+        seg = seg.to(device)
+        blocked = causal | (seg[:, None] != seg[None, :])
+        mask = torch.zeros_like(blocked, dtype=torch.bfloat16)
+        mask.masked_fill_(blocked, torch.finfo(mask.dtype).min)
+        angles = rope(mask, pos[None].to(device), config.layer_types[index])
+        rows.append((angles, mask[None, None]))
+    return block, rows
+
+
+@dataclass
+class Streams:
+    teacher: torch.Tensor
+    student: torch.Tensor
+    positions: torch.Tensor
+    segments: torch.Tensor
+    train: int
+
+
+def sizing(config, index, packed, rows):
+    """Conservative estimate for one live backward plus persistent windows."""
+    width = config.hidden_size
+    n, length = rows.positions.shape
+    heads = config.num_attention_heads
+    spec = config.per_layer_config[index]
+    units = (spec.num_key_value_heads, config.intermediate_size // 256)
+    count = sum(math.prod(v.shape) for v in packed.values())
+    scales = sum(math.prod(v.shape) // v.width for v in packed.values())
+    fixed = (128*MIB + n*length*(width*8 + 2*length + 4*spec.head_dim)
+             + length*width*22 + scales*16)
+    # Source and student projections are not resident simultaneously. Allow
+    # for FP32 base, BF16 linear weights and layer-local gradient temporaries.
+    variable = count*9 + heads*length*length*8 + length*config.intermediate_size*10
+    return fixed, variable, units
+
+
+def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS):
+    """Return a proposed CPU payload. An OOM here never edits the mmap or input streams."""
+    block, contexts = _context(config, index, state, rows.positions, rows.segments, device)
+    host = torch.device("cpu") if parts > 1 else device
+    inputs = rows.student.to(device)
+    teacher = rows.teacher.to(device)
+    original = {k: state[v].to(host) for k, v in NAMES.items() if v in state}
+    if set(original) != set(packed) or not 0 < rows.train < len(inputs) or steps < 1:
+        raise ValueError("Incomplete layer or calibration split")
+
+    def run(x, i, weights, gains=None):
+        return forward(block, x[i:i+1], weights, gains, *contexts[i], parts)
+
+    with torch.no_grad():
+        targets = [run(teacher, i, original) for i in range(len(teacher))]
+    del original, teacher
+    base = {name: value.decode().to(host) for name, value in packed.items()}
+    gains = {name: torch.ones(v.data.shape[:2], device=host, requires_grad=True)
+             for name, v in packed.items()}
+    moments = {k: torch.zeros_like(p) for k, p in gains.items()}
+
+    @torch.no_grad()
+    def evaluate(weights, scales=None):
+        loss = [nmse(run(inputs, i, weights, scales)[1], targets[i][1])
+                for i in range(rows.train, len(inputs))]
+        value = float(torch.stack(loss).mean())
+        if not math.isfinite(value):
+            raise ValueError("Invalid block NMSE")
+        return value
+
+    before = best = evaluate(base)
+    best_step, selected = 0, None
+    with torch.enable_grad():
+        for k in range(1, steps+1):
+            for i in range(rows.train):
+                mid, output = run(inputs, i, base, gains)
+                ref_mid, ref_output = targets[i]
+                loss = nmse(output, ref_output) + .25 * nmse(mid, ref_mid)
+                (loss / rows.train).backward()
+                del mid, output, loss
+            lion_step(gains, moments, .003 * (1 - .75 * (k-1)/max(steps-1, 1)))
+            if k % 2 == 0 or k == steps:
+                score = evaluate(base, gains)
+                if score < best:
+                    best, best_step = score, k
+                    selected = {key: g.detach().cpu().clone() for key, g in gains.items()}
+    del gains, moments
+    with torch.no_grad():
+        # Check the actual FP16 scales in the GGML bytes. This also accounts
+        # for independently rounded d and dmin in Q4_K.
+        proposed, hard = None, before
+        if selected is not None:
+            proposed = {k: v.scaled(selected[k]) for k, v in packed.items()}
+            del base
+            base = {k: v.decode().to(host) for k, v in proposed.items()}
+            hard = evaluate(base)
+            if hard >= before:
+                proposed = None
+                del base
+                base = {k: v.decode().to(host) for k, v in packed.items()}
+        # Carry the accepted hard output, even if the local update was rejected.
+        nxt = torch.cat([run(inputs, i, base)[1].cpu() for i in range(len(inputs))])
+        ref = torch.cat([out.cpu() for _, out in targets])
+        if not (torch.isfinite(nxt).all() and torch.isfinite(ref).all()):
+            raise ValueError("Invalid calibration stream")
+    meta = dict(layer=index, projections=list(packed), shared_kv="v" not in packed,
+                before_nmse=before, proposed_nmse=hard, best_step=best_step,
+                after_nmse=hard if proposed else before, accepted=proposed is not None,
+                steps=steps, backward_passes=steps*rows.train)
+    return proposed, ref, nxt, meta
+
+
+def run_layer(config, index, state, packed, rows, device, *, force_split=False, safe=False, steps=STEPS):
+    attempts = []
+    job = partial(fit, config, index, state, packed, rows, steps=steps)
+    proposed, ref, nxt, info = run_bounded(job, sizing(config, index, packed, rows), device, attempts,
+                                           force_split=force_split, safe=safe)
+    info["attempts"] = attempts
+    rows.teacher, rows.student = ref, nxt
+    last = attempts[-1]
+    peak = max(a.get("device_peak_bytes", 0) for a in attempts)
+    print(f"GSQ · joint {index+1}/{config.num_hidden_layers} · {last['device']} × {last['parts']} "
+          f"· peak {peak/2**30:.2f} GiB · NMSE {info['before_nmse']:.6g} → {info['after_nmse']:.6g}",
+          flush=True)
+    return proposed, info
+
+
+def windows(train, valid, positions, segments):
+    # Even training coverage, including the final dedicated calibration window.
+    if len(train) < TRAIN or len(valid) < VALID:
+        raise ValueError("Missing GSQ training or development windows")
+    take = torch.linspace(0, len(train)-1, TRAIN).round().long()
+    check = torch.linspace(0, len(valid)-1, VALID).round().long()
+    idx = torch.cat([take, check+len(train)])
+    return torch.cat([train[take], valid[check]]), positions[idx], segments[idx], idx.tolist()
+
+
+def refine_blocks(handle, *, parent=None, job=None):
+    """Only called on a private copy of the best pre-refinement candidate."""
+    import dense31 as d
+    from capture_dense31 import Gemma4TextConfig
+    from .quant_report import _Weights
+
+    start = time.monotonic()
+    config = Gemma4TextConfig(**d.json.loads((d.cfg/"config.json").read_bytes())["text_config"])
+    config._attn_implementation = "eager"
+    data = d.load_file(d.work/"calibration_ids.safetensors", device="cpu")
+    ids, pos, seg, indices = windows(data["train"], data["validation"], data["positions"], data["segments"])
+    reader = _Weights(handle, torch.device("cpu"), writable=True)
+    head = d.pre + "embed_tokens.weight"
+    embeds = [torch.empty((*ids.shape, config.hidden_size), dtype=d.bf) for _ in range(2)]
+    for group in (ids // 1024).unique().tolist():
+        offset = group*1024
+        chosen = (ids >= offset) & (ids < offset+1024)
+        pair = reader.pair(head, 60, rows=(offset, min(1024, config.vocab_size-offset)), measure=False)
+        for dest, matrix in zip(embeds, pair, strict=True):
+            dest[chosen] = matrix[ids[chosen]-offset]
+    for dest in embeds:
+        dest.mul_(torch.tensor(config.hidden_size**.5, dtype=d.bf))
+    stream = Streams(*embeds, pos, seg, TRAIN)
+    records = list(job.state.get("blocks", [])) if job else []
+    restored = len(records)
+    if restored:
+        import hashlib
+        from safetensors.torch import load
+        raw = job.path(f"stream{restored%2}.bin").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != job.state["stream_hash"]:
+            raise ValueError("Invalid residual-stream checkpoint")
+        saved = load(raw)
+        stream.teacher, stream.student = saved["teacher"], saved["student"]
+        del saved, raw
+        print(f"GSQ · resume joint {restored}/{config.num_hidden_layers}", flush=True)
+    safe = any(a["oom"] for info in records for a in info["attempts"])
+    for i in range(restored, config.num_hidden_layers):
+        state = d.layerweights(i, "cpu")
+        keys = d.paths(i)
+        packed = {name: Packed.from_tensor(reader.tensors[reader.names[keys[local]]],
+                                           state[local].shape, d.gguf.GGML_QUANT_SIZES)
+                  for name, local in NAMES.items() if local in state}
+        if restored and i == restored:
+            # The interrupted layer may have been only partially written.
+            for name, value in packed.items():
+                t = reader.tensors[reader.names[keys[NAMES[name]]]]
+                parent.seek(t.data_offset)
+                if parent.readinto(memoryview(value.data).cast("B")) != value.data.nbytes:
+                    raise EOFError("Incomplete joint parent")
+        candidate, info = run_layer(config, i, state, packed, stream, torch.device(d.dev), safe=safe)
+        safe |= any(attempt["oom"] for attempt in info["attempts"])
+        if candidate:
+            for name, value in candidate.items():
+                packed[name].data[:] = value.data
+        records.append(info)
+        if job:
+            import hashlib
+            import os
+            from safetensors.torch import save
+            reader.reader.data.flush()
+            os.fsync(handle.fileno())
+            raw = save({"teacher":stream.teacher.contiguous(), "student":stream.student.contiguous()})
+            with job.path(f"stream{len(records)%2}.bin").open("wb") as f:
+                f.write(raw)
+                f.flush()
+                os.fsync(f.fileno())
+            job.save(f"joint {len(records)}/{config.num_hidden_layers}", blocks=records,
+                     stream_hash=hashlib.sha256(raw).hexdigest())
+            del raw
+        del candidate, state, packed
+    reader.reader.data.flush()
+    peaks = {name: max(a.get(name, 0) for row in records for a in row["attempts"])
+             for name in ("allocated_peak_bytes", "reserved_peak_bytes", "device_peak_bytes")}
+    return dict(peaks=peaks, optimizer="Lion", betas=[.9, .95], lr=.003, gradient_accumulation=TRAIN,
+                target="output NMSE + 0.25 * post-attention NMSE",
+                parameter="GGML block scale gain", error_propagation="accepted packed GGUF",
+                windows=indices, validation_windows=VALID, tokens_per_window=ids.shape[1],
+                layers=records, seconds=round(time.monotonic()-start, 3))

@@ -18,9 +18,13 @@ export class Workbench {
   selectedQuality='fast'
   get quality(){return this.profile?.rco?this.selectedQuality:'fast'}
   get qualityRow(){return 5}
+  resumeIndex=0
+  get checkpoints(){return this.ui.stats.quantResume || []}
+  get checkpoint(){return this.checkpoints[this.resumeIndex] || this.checkpoints[0]}
   get quantRows(){
     const rows=[0,1,2,3,4]
     if(this.profile?.rco)rows.splice(2,0,this.qualityRow)
+    if(this.checkpoint && !this.job)rows.unshift(7)
     return rows
   }
   webIndex=0
@@ -114,9 +118,29 @@ export class Workbench {
     const args=approved?['--replace-approved',approved.id,approved.receipt,approved.output]:
       [this.source.folder,profile,this.name]
     if(!measure && this.quality!=='fast')args.unshift('--quality',this.quality)
+    return this.runQuant(args,profile,approved)
+  }
+  async resume(saved){
+    if(!saved || this.job || this.preparing)return
+    this.preparing=true
+    await this.refresh()
+    this.preparing=false
+    if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>c.id===saved.id && c.replace===saved.replace)){
+      this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
+    }
+    this.selectedQuality='high'
+    this.format=saved.profile
+    this.sourcePath=saved.source
+    this.filename=saved.name
+    this.qIndex=4
+    this.runQuant([saved.replace?'--resume-replace':'--resume',saved.id],saved.profile,
+      saved.replace?saved:null)
+  }
+  runQuant(args,profile,approved){
+    const ui=this.ui
     const job=this.job=this.launchQuant(args)
     this.jobStatus='toolWorking'
-    this.detail=profile+' · '+this.source.folder
+    this.detail=profile+' · '+this.sourcePath
     this.since=Date.now()
     ui.logs.add(this.detail,'STAGE')
     this.log(job,true)
@@ -186,6 +210,11 @@ export class Workbench {
       return true
     }
     if(this.confirming){
+      if(this.confirming==='resume'){
+        if(key.return){this.confirming='';this.resume(this.resumeChoice)}
+        else if(key.escape || value.toLowerCase()==='n')this.confirming=''
+        return true
+      }
       if(this.confirming==='repair'){
         if(value.toLowerCase()==='y' && !key.ctrl && !key.meta){
           this.confirming=''
@@ -220,6 +249,11 @@ export class Workbench {
     const i=this[index]
     if(q){
       if(this.job || this.preparing)return true
+      if(i===7 && this.checkpoint){
+        if(key.return){this.resumeChoice={...this.checkpoint};this.confirming='resume'}
+        else this.resumeIndex=next(this.checkpoints,this.resumeIndex,delta)
+        return true
+      }
       if(i===this.qualityRow){
         const modes=['fast','balanced','high']
         if(this.profile?.rco)this.selectedQuality=modes[next(modes,modes.indexOf(this.quality),delta)]

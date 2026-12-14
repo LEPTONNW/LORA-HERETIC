@@ -340,7 +340,7 @@ def _scale_candidates(raw, fmt, x, decoded, h, device):
     return np.ascontiguousarray(data.cpu().numpy())
 
 
-def _unpack(data, kind, shape, scale):
+def _unpack(data, kind, shape, scale, *, device=None):
     import torch
     import numpy as np
     import dense31 as d
@@ -351,7 +351,7 @@ def _unpack(data, kind, shape, scale):
     fn.restype = None
     values = np.empty(shape,dtype=np.float32)
     fn(data.ctypes.data,values.ctypes.data,values.size)
-    return torch.from_numpy(values).to(d.dev).mul_(scale)
+    return torch.from_numpy(values).to(d.dev if device is None else device).mul_(scale)
 
 
 def _candidate(raw, kind, original, baseline, h, z, scale, profile):

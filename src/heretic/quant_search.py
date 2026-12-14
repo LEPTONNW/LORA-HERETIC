@@ -7,20 +7,17 @@ import json
 import math
 import time
 
+from .quant_rco import transport as transport
+
 
 # Soft limits include calibration. Never abort an export or publish a partial file.
 MODES = {
     "balanced": dict(seconds=7200, reserve=600, choices=4, steps=(64, 48, 32, 16),
                      proposals=5, iterations=48, feedback=12),
-    "high": dict(seconds=18000, reserve=1500, choices=8, steps=(256, 128, 64, 32),
-                 proposals=16, iterations=120, feedback=24),
+    "high": dict(seconds=28800, reserve=1500, block_reserve=2700, kl_reserve=10800, choices=8, steps=(256, 128, 64, 32),
+                 proposals=14, iterations=120, feedback=24),
 }
 
-
-def transport(moment, logits, costs):
-    p = logits.softmax(1)
-    normal = p * (costs - (p*costs).sum(1, keepdim=True))
-    return moment - normal * ((normal*moment).sum()/normal.square().sum().clamp_min(1e-16))
 
 
 def tiers(rows, schedule):
@@ -73,7 +70,8 @@ class Search:
     def __init__(self, mode, started, rows, plan, solve, *, clock=time.monotonic):
         self.mode, self.config = mode, MODES[mode]
         self.started, self.clock = started, clock
-        self.cutoff = started + self.config["seconds"] - self.config["reserve"]
+        self.cutoff = (started + self.config["seconds"] - self.config["reserve"]
+                       - self.config.get("block_reserve", 0) - self.config.get("kl_reserve", 0))
         self.rows, self.plan, self.solve = rows, plan, solve
         self.schedule = tiers(rows, self.config["steps"])
         self.history, self.seen, self.runs = [], set(), []
@@ -82,11 +80,14 @@ class Search:
         self.audit = {}
         self.no_gain = 0
         self.best = None
+        self.replay = 0
+        self.first_stage = None
+        self.solutions = []
         self.estimate = 0.
         self.winning_layout = None
 
     def expired(self):
-        return self.clock() >= self.cutoff
+        return not self.replay and self.clock() >= self.cutoff
 
     def policy(self, name):
         return dict(choices=self.config["choices"], steps=0 if self.raw else self.schedule[name],
@@ -96,9 +97,14 @@ class Search:
         config = dict(records=self.rows, weights=weights, expired=self.expired,
                       steps=self.config["feedback" if round_no else "iterations"],
                       round_no=round_no)
-        out = self.solve(self.plan["profile"], self.plan["target"], search=config)
+        if round_no < len(self.solutions):
+            out = self.solutions[round_no]
+        else:
+            out = self.solve(self.plan["profile"], self.plan["target"], search=config)
+            self.solutions.append(out)
         self.runs.append(dict(round=round_no, steps=out["steps"],
-                              dp_proxy=out["initial"]["objective"],
+                              dp_proxy=out["initial"]["objective"], dp_draws=out.get("dp_draws"),
+                              samples=out.get("samples"),
                               best_proxy=out["best"]["objective"],
                               min_checkpoint=min(out["objectives"], default=None),
                               feedback_kl=min((h["rank"][0] for h in self.history),default=None)))
@@ -108,7 +114,7 @@ class Search:
         base = self.allocate([1.]*len(self.rows), 0)
         initial = base["initial"]
         has_iq = any(v in ("IQ2_S", "IQ3_S") for v in initial["plan"].values())
-        if has_iq and not self.expired():
+        if has_iq and not self.expired() and self.first_stage != "joint_gsq":
             self.raw = True
             yield "initial_dp", initial
             self.raw = False
@@ -160,7 +166,7 @@ class Search:
             changed = sum(size for size, row in zip(weights, self.rows)
                           if layout["plan"][row["name"]] != self.winning_layout[row["name"]])
             estimate = max(self.first_eval, estimate * (.3 + .7*changed/sum(weights)))
-        return self.cutoff - self.clock() > estimate
+        return bool(self.replay) or self.cutoff - self.clock() > estimate
 
     def observe(self, layout, rank, quality, elapsed, evaluation):
         if self.raw:
@@ -181,8 +187,11 @@ class Search:
     def summary(self):
         return dict(mode=self.mode, time_limit_seconds=self.config["seconds"],
                     publication_reserve_seconds=self.config["reserve"],
+                    joint_block_reserve_seconds=self.config.get("block_reserve", 0),
+                    kl_reserve_seconds=self.config.get("kl_reserve", 0),
                     elapsed_seconds=round(self.clock()-self.started, 3),
                     stage_limit=self.config["proposals"], stop=self.done, runs=self.runs,
                     choices=self.config["choices"], matrix_step_limits=self.schedule,
                     method="IQ joint code/scale refinement and projected Adam with discrete DP",
-                    feedback="selection KL and selection hidden-state drift, no end-to-end backward")
+                    feedback="selection KL and hidden-state drift during proxy search",
+                    kl_backward="see kl_optimization" if self.mode == "high" else "off")

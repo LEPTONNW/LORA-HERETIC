@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Durable local checkpoints. Only two unpublished payload slots per high-quality job."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from contextlib import contextmanager
+from uuid import uuid4
+
+from .project_paths import ROOT
+
+HOME = ROOT / "cache" / "quant-resume"
+VERSION = 1
+active = None
+FILES = ("a.part", "b.part", "stream0.bin", "stream1.bin", "options.bin", "encoder.json", "publish.part", "publish.partial.json")
+
+
+def _path(folder, name):
+    p = folder / name
+    if p.resolve() != p or (p.exists() and (not p.is_file() or p.stat().st_nlink != 1)):
+        raise ValueError("Unsafe quantization checkpoint path")
+    return p
+
+
+def _json(path, obj):
+    temporary = _path(path.parent, path.name+".new")
+    with temporary.open("w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        f.flush()
+        os.fsync(f.fileno())
+    temporary.replace(path)
+
+
+def pending():
+    if not HOME.is_dir() or HOME.resolve() != HOME:
+        return []
+    items = []
+    for folder in HOME.iterdir():
+        if not re.fullmatch("[a-f0-9]{32}", folder.name):
+            continue
+        try:
+            card = json.loads(_path(folder, "card.json").read_bytes())
+            if card["status"] != "done" and card["id"] == folder.name:
+                items.append(card)
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+    return sorted(items, key=lambda r: r["updated"], reverse=True)
+
+
+class Job:
+    def __init__(self, key, args=None):
+        if not re.fullmatch("[a-f0-9]{32}", key):
+            raise ValueError("Invalid resume key")
+        self.folder = HOME / key
+        self.key = key
+        if self.folder.resolve() != self.folder:
+            raise ValueError("Invalid checkpoint folder")
+        if args is not None:
+            self.state = dict(version=VERSION, args=args, elapsed=0., slot=None, stage="setup")
+        else:
+            self.state = json.loads(self.path("state.json").read_bytes())
+            if self.state["version"] != VERSION or self.state["stage"] == "done":
+                raise ValueError("Incompatible or finished checkpoint")
+        self.start = time.monotonic() - self.state["elapsed"]
+
+    def path(self, name):
+        return _path(self.folder, name)
+
+    def save(self, stage=None, **values):
+        self.state.update(values)
+        if stage:
+            self.state["stage"] = stage
+        self.state["elapsed"] = time.monotonic()-self.start
+        _json(self.path("state.json"), self.state)
+        if "identity" in self.state:
+            title = self.state["identity"]
+            _json(self.path("card.json"), dict(id=self.key, updated=time.time(),
+                  name=title["name"], profile=title["profile"], source=title["source"],
+                  replace="--replace-approved" in self.state["args"], status=self.state["stage"],
+                  elapsed=int(self.state["elapsed"])))
+
+    def bind(self, source, profile, name, signature, tokenizer, work, allocator, prior):
+        identity = dict(source=source, profile=profile, name=name, signature=signature,
+                        tokenizer=tokenizer, work=work.name, allocator=allocator, prior=prior)
+        if self.state.get("identity", identity) != identity:
+            raise ValueError("원본·토크나이저·배정기 또는 기준 GGUF가 변경되어 재개할 수 없습니다.")
+        if "identity" not in self.state:
+            self.folder.mkdir(parents=True, exist_ok=False)
+        self.save(identity=identity)
+
+    def open(self, stack, slot, *, keep=False):
+        if slot not in ("a", "b"):
+            raise ValueError("Unknown scratch slot")
+        path = self.path(slot+".part")
+        return stack.enter_context(path.open("r+b" if keep else "w+b"))
+
+    def other(self):
+        return "b" if self.state["slot"] == "a" else "a"
+
+    def free_slots(self):
+        return sum(p.stat().st_size for name in ("a.part", "b.part", "publish.part")
+                   if (p := self.path(name)).exists())
+
+    def seal(self, handle):
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.seek(0)
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+    def finish(self):
+        self.save("done")
+        # Only release this job's own scratch buffers after successful publication.
+        for name in FILES:
+            path = self.path(name)
+            if path.is_file():
+                with path.open("r+b") as f:
+                    f.truncate(0)
+        _json(self.path("state.json"), dict(version=VERSION, stage="done"))
+
+
+@contextmanager
+def session(args):
+    global active
+    if args[:1] in (["--resume"], ["--resume-replace"]):
+        if len(args) != 2:
+            raise ValueError("Expected one checkpoint key")
+        job = Job(args[1])
+        saved = job.state["args"]
+        if saved[:2] != ["--quality", "high"] or (("--replace-approved" in saved) !=
+                                                    (args[0] == "--resume-replace")):
+            raise ValueError("재개할 작업의 저장 방식을 확인하세요.")
+        args = saved
+        print(f"GGUF · resume · {job.state['stage']}", flush=True)
+    elif args[:2] == ["--quality", "high"]:
+        job = Job(uuid4().hex, list(args))
+    else:
+        job = None
+    active = job
+    try:
+        try:
+            yield args
+        except SystemExit as exc:
+            if job and exc.code == 3:
+                job.finish()
+            raise
+        else:
+            if job and "identity" in job.state:
+                job.finish()
+    finally:
+        active = None
+
+
+def encoder_progress(file, plan, tuning):
+    """Continue only the current, uncommitted candidate. The incumbent stays immutable."""
+    if active is None or not getattr(tuning, "resume_encoder", False):
+        return None
+    digest = hashlib.sha256(json.dumps(plan["plan"], sort_keys=True).encode()).hexdigest()
+    key = [active.state["encoding"], digest]
+    path = active.path("encoder.json")
+    prior = {}
+    if path.is_file() and path.stat().st_size:
+        prior = json.loads(path.read_bytes())
+    valid = prior.get("key") == key and prior["offset"] <= os.fstat(file.fileno()).st_size
+    if valid:
+        print(f"GGUF · resume tensor {prior['count']}", flush=True)
+    else:
+        prior = {"count": 0, "offset": 0, "audit": {}}
+    file.seek(0)
+    file.truncate(prior["offset"])
+    def commit(count, audit):
+        file.flush()
+        os.fsync(file.fileno())
+        _json(path, dict(key=key, count=count, offset=file.tell(), audit=audit))
+    return prior, commit

@@ -94,7 +94,8 @@ class QuantizationTests(TestCase):
         self.output.mkdir()
         self.quant = self.root / "quantization"
         self.enterContext(patch.multiple(q, ROOT=self.root, MODEL=self.root / "models",
-                                         OUTPUT=self.output, QUANTIZATION=self.quant))
+                                         OUTPUT=self.output, QUANTIZATION=self.quant,
+                                         CACHE=self.root / "cache" / "gsq31"))
         for name in q.TOKEN_FILES:
             (self.output / name).write_text("{}", encoding="utf-8")
         (self.output / "model.safetensors.index.json").write_text("{}")
@@ -143,6 +144,7 @@ class QuantizationTests(TestCase):
     def test_direct_no_adapter_and_offload_retry(self):
         path, meta = self.put_file()
         engine = chat.Engine()
+        self.addCleanup(lambda: engine.gguf_guard and engine.gguf_guard.close())
         req = {"gguf": meta["id"], "trial": 0, "kv":"Q8", "context":16384, "activation":"fp4"}
         fake_tokenizer = MagicMock()
         self.enterContext(patch.dict("sys.modules", transformers=SimpleNamespace(AutoTokenizer=fake_tokenizer)))

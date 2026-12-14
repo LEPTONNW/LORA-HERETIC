@@ -206,7 +206,7 @@ def _examples():
 
 
 @torch.inference_mode()
-def quality_report(path, *, label="GGUF"):
+def quality_report(path, *, label="GGUF", reference=None):
     import dense31 as d
     from quality_data31 import SELECTION, REPORT
     from capture_dense31 import (Gemma4RMSNorm, Gemma4TextConfig, Gemma4TextDecoderLayer,
@@ -239,6 +239,16 @@ def quality_report(path, *, label="GGUF"):
     mask = torch.full((1,1,length,length),torch.finfo(d.bf).min,dtype=d.bf,device=device).triu(1)
     rope = Gemma4TextRotaryEmbedding(config,device=device)
     angles = {t:rope(x[0],pos,t) for t in set(config.layer_types)}
+    # A job-local CPU cache avoids repeating the BF16 forward pass. Keep only
+    # answer positions, never the full context, optimizer state or GPU tensors.
+    reference_key = (d.store.signature, hashes["selection"], hashes["report"], str(device))
+    needed = int(answers.sum()) * width * x[0].element_size() * 61
+    if needed > 2*1024**3:
+        reference = None
+    cached = reference is not None and reference.get("key") == reference_key
+    if reference is not None and not cached:
+        reference.clear()
+        reference["hidden"] = []
     drift = []
     for i in range(60):
         w.begin()
@@ -246,7 +256,7 @@ def quality_report(path, *, label="GGUF"):
         for local,key in d.paths(i).items():
             states[0][local], states[1][local] = w.pair(key,i)
         w.end(i)
-        for j in range(2):
+        for j in range(int(cached), 2):
             with torch.device('meta'):
                 block = Gemma4TextDecoderLayer(config,i)
             block.load_state_dict(states[j],strict=True,assign=True)
@@ -257,7 +267,10 @@ def quality_report(path, *, label="GGUF"):
                                   attention_mask=mask,position_ids=pos,shared_kv_states=KVSharingDict(None)))
             del block
         del states
-        actual, decoded = (v[answers].float() for v in x)
+        actual = reference["hidden"][i].to(device) if cached else x[0][answers]
+        if reference is not None and not cached:
+            reference["hidden"].append(actual.cpu())
+        actual, decoded = actual.float(), x[1][answers].float()
         error = (actual-decoded).square().mean(-1)/actual.square().mean(-1).clamp_min(1e-20)
         if not torch.isfinite(error).all():
             raise ValueError(f"Invalid residual stream at layer {i}")
@@ -266,8 +279,14 @@ def quality_report(path, *, label="GGUF"):
     w.begin()
     norm = Gemma4RMSNorm(width,eps=config.rms_norm_eps).to(device,d.bf)
     for j,v in enumerate(w.pair(d.pre+"norm.weight",60)):
-        norm.weight.copy_(v)
-        x[j] = norm(x[j][answers])
+        if cached and j == 0:
+            x[0] = reference["norm"].to(device)
+        else:
+            norm.weight.copy_(v)
+            x[j] = norm(x[j][answers])
+    if reference is not None and not cached:
+        reference["norm"] = x[0].cpu()
+        reference["key"] = reference_key
     values = _distributions(w,x,head,config.final_logit_softcapping)
     w.end(60)
     metrics = _metrics(values,report)

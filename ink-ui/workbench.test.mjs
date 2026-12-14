@@ -206,3 +206,35 @@ test('keyboard selection, name editing and stop confirmation never launch a job 
   key('',{tab:true,shift:true})
   assert.equal(ui.tab,5)
 })
+
+test('tab 5 quality preset is localized and reaches export only for mixed profiles',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.setTab(4)
+  tool.qIndex=1
+  tool.input('',{downArrow:true})
+  assert.equal(tool.qIndex,tool.qualityRow)
+  for(const [quality,key] of [['balanced','rightArrow'],['high','return'],['fast','rightArrow'],['high','leftArrow']]){
+    tool.input('',{[key]:true})
+    assert.equal(tool.quality,quality)
+    for(const language of languages){
+      ui.t=translator(language)
+      const text=Screen({ui,columns:120,rows:30}).props.children
+        .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+      assert.ok(text.includes(ui.t('qMode_'+quality)))
+    }
+  }
+  const calls=[]
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  await tool.quant(false)
+  assert.deepEqual(calls[0].slice(0,2),['--quality','high'])
+  tool.job.emit('close',0)
+  await tool.quant(true)
+  assert.ok(!calls[1].includes('--quality'))
+  tool.job.emit('close',0)
+  tool.format='NVFP4'
+  assert.equal(tool.quality,'fast')
+  assert.ok(!tool.quantRows.includes(tool.qualityRow))
+  await tool.quant(false)
+  assert.ok(!calls[2].includes('--quality'))
+  tool.job.emit('close',0)
+})

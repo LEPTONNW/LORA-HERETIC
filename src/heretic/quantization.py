@@ -274,7 +274,12 @@ def calibrate(work, *, scan_only=False, profile=None):
     print(f"GSQ · RCO OK · {work}")
 
 
-def run(source, profile, name, *, prior=None):
+def run(source, profile, name, *, prior=None, quality_mode="fast"):
+    from time import monotonic
+    started = monotonic()
+    if quality_mode not in ("fast", "balanced", "high") or (quality_mode != "fast" and profile not in RCO):
+        raise ValueError("Choose Fast for fixed formats and sensitivity-only runs.")
+    print(f"GGUF · quality mode {quality_mode}", flush=True)
     from .tui_status import in_use
     if in_use():
         raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
@@ -311,6 +316,7 @@ def run(source, profile, name, *, prior=None):
     sys.path.insert(0, str(TOOLS))
     print(f"{source} · {profile} · {store.signature[:12]}")
     repair = baseline = None
+    reference = {} if quality_mode != "fast" else None
     plan_work = work
     if prior:
         from .quant_repair import rescan
@@ -319,7 +325,7 @@ def run(source, profile, name, *, prior=None):
         if previous != prior:
             raise ValueError("승인한 기존 GGUF 정보가 변경되었습니다.")
         print("GGUF · 기존 파일을 동일 답변 기준으로 측정 중", flush=True)
-        baseline = quality_report(previous_path,label="previous")
+        baseline = quality_report(previous_path,label="previous",reference=reference)
         reuse = (work/"sensitivity.json").is_file()
         calibrate(work, scan_only=True)
         plan_work, repair = rescan(work, prior, reuse, baseline)
@@ -336,7 +342,8 @@ def run(source, profile, name, *, prior=None):
     try:
         if profile in RCO or repair:
             from .quant_selection import choose
-            result = choose(tmp,profile,name,plan_work,prior=prior,repair=repair,baseline=baseline)
+            result = choose(tmp,profile,name,plan_work,prior=prior,repair=repair,baseline=baseline,
+                            quality_mode=quality_mode, started=started, reference=reference)
             if result is None:
                 return None
         else:
@@ -346,7 +353,8 @@ def run(source, profile, name, *, prior=None):
             result["quality"] = quality_report(tmp)
         if Checkpoint(folder).signature != store.signature:
             raise ValueError("저장 중 입력 파일이 변경되었습니다.")
-        result.update(model="gemma4-31b", profile=profile, source=source,
+        result.update(quality_mode=quality_mode, elapsed_seconds=round(monotonic()-started,3),
+                      model="gemma4-31b", profile=profile, source=source,
                       signature=store.signature, tokenizer=retain_tokenizer(folder),
                       size=tmp.stat().st_size)
         # Publish the catalog record last so incomplete artifacts cannot be served.
@@ -405,14 +413,22 @@ def main():
     from threading import Thread
 
     Thread(target=listen_for_cancel, daemon=True, name="quant-cancel").start()
+    args = sys.argv[1:]
+    quality_mode = "fast"
+    if args[:1] == ["--quality"]:
+        if len(args) < 2 or args[1] not in ("fast", "balanced", "high"):
+            raise ValueError("--quality fast | balanced | high")
+        quality_mode, args = args[1], args[2:]
     with lease():
-        if sys.argv[1:2] == ["--replace-approved"]:
+        if args[:1] == ["--replace-approved"]:
             from .quant_repair import rebuild
-            if not rebuild(*sys.argv[2:]):
+            if not rebuild(*args[1:], quality_mode=quality_mode):
                 raise SystemExit(3)
             return
-        print(f"{sys.argv[2]} · {sys.argv[1]} · 작업 환경 준비 중", flush=True)
-        run(*sys.argv[1:])
+        if len(args) != 3:
+            raise ValueError("Missing quantization arguments.")
+        print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
+        run(*args, quality_mode=quality_mode)
 
 
 if __name__ == "__main__":

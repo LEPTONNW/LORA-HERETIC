@@ -86,16 +86,25 @@ def write_native(file, pool, reader, rows, cols, kind, h):
             file.write(job.result())
 
 
-def write_lattice(file, reader, entry, kind, axes):
+def write_lattice(file, reader, entry, kind, axes, policy=None):
     x,h,z = axes
     rows,cols = entry.shape
     totals = torch.zeros(6,device=dev,dtype=torch.float64)
-    for start in range(0,rows,1024):
-        count = min(1024,rows-start)
+    joint = policy is not None and kind in (Q.IQ2_S, Q.IQ3_S)
+    # Bound the expanded codebook by tile size even on wide MLP projections.
+    tile = max(1, min(1024, (4*2**20)//cols)) if joint else 1024
+    iterations = []
+    for start in range(0,rows,tile):
+        count = min(tile,rows-start)
         buf = bytearray(reader.read(count*cols*2))
         chunk = torch.frombuffer(buf,dtype=bf).reshape(count,cols).to(dev)
         w = chunk.float()
-        y,raw,stats = cand(w,h,z,kind)
+        if joint:
+            from heretic.quant_joint import encode
+            y,raw,stats,steps = encode(w,h,z,2 if kind == Q.IQ2_S else 3,policy)
+            iterations.append(steps)
+        else:
+            y,raw,stats = cand(w,h,z,kind)
         if start == 0:
             unpack_check(raw,y,kind)
         file.write(raw.cpu().numpy())
@@ -106,11 +115,15 @@ def write_lattice(file, reader, entry, kind, axes):
     before,after,nrows,ncodes,numer,denom = totals.tolist()
     if not math.isfinite(after+numer+denom) or denom <= 0 or after > before*1.000001:
         raise ValueError("GSQ reconstruction error check failed.")
-    return dict(initial=before,final=after,rows=int(nrows),codes=int(ncodes),validation_nmse=numer/denom)
+    result = dict(initial=before,final=after,rows=int(nrows),codes=int(ncodes),validation_nmse=numer/denom)
+    if joint:
+        result.update(choices=policy["choices"], requested_steps=policy["steps"],
+                      tile_steps=iterations)
+    return result
 
 
 @torch.inference_mode()
-def write_mix(file, profile, name, *, plan=None, reuse=None):
+def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
     writer, source, plan = prepare(profile,name,Path(file.name),plan)
     shared = {} if reuse is None else {t.name:t for t in gguf.GGUFReader(reuse).tensors}
     if shutil.disk_usage(work).free < plan['bytes'] + 64*2**20:
@@ -155,7 +168,8 @@ def write_mix(file, profile, name, *, plan=None, reuse=None):
                         if t.dtype in EXTRA:
                             write_native(file,pool,reader,*entry.shape,t.dtype,cache[tag][1])
                         else:
-                            audit[key] = write_lattice(file,reader,entry,t.dtype,cache[tag])
+                            policy = tuning.policy(orig) if tuning is not None else None
+                            audit[key] = write_lattice(file,reader,entry,t.dtype,cache[tag],policy)
             if file.tell()-pos != t.nbytes:
                 raise IOError(f"Incomplete {key}")
             writer.write_padding(file,t.nbytes)
@@ -163,7 +177,10 @@ def write_mix(file, profile, name, *, plan=None, reuse=None):
                 report(file.tell()-start,plan['bytes'])
                 last = time.monotonic()
     suffix = "-alternative" if reuse is not None else ""
-    savejson(work/f'errors-{profile}{suffix}.json',audit)
+    if tuning is None:
+        savejson(work/f'errors-{profile}{suffix}.json',audit)
+    else:
+        tuning.audit = audit
     report(plan['bytes'],plan['bytes'])
 
 
@@ -215,9 +232,9 @@ def inspect(path, profile):
                 layer_bytes=layers,lookup=lookup)
 
 
-def write_candidate(file, profile, name, *, plan=None, reuse=None):
+def write_candidate(file, profile, name, *, plan=None, reuse=None, tuning=None):
     if profile in RCO:
-        write_mix(file,profile,name,plan=plan,reuse=reuse)
+        write_mix(file,profile,name,plan=plan,reuse=reuse,tuning=tuning)
     else:
         stream = SimpleNamespace(store=store,layers=range(60),cache=SimpleNamespace(safe_mode=False))
         write_base(stream,library(),file,profile,progress=report,export_name=name)

@@ -4,6 +4,7 @@ Optimize a nonlinear projection reconstruction proxy under a hard GGUF byte budg
 from dense31 import *
 from heretic.quant_budget import check_iq2_plan, iq2_floors
 from heretic.quantization import allocator_signature
+from heretic.quant_search import transport
 from quality_data31 import RCO_STEPS, SEED
 import collections
 torch.set_num_threads(1)
@@ -14,7 +15,13 @@ nt=sum(math.prod(v['shape']) for k,v in hdr.items() if k.startswith(pre))+256
 assert len(set(names))==411 and nt==30697345596 and n.sum()==30696013824
 assert names[-1]==pre+'embed_tokens.weight'
 fixed=int(4*(nt-n.sum()))
-def solve(qt, target, *, drift=None, plan_dir=None):
+def solve(qt, target, *, drift=None, plan_dir=None, search=None):
+    # In-depth searches are ephemeral. Never overwrite the Fast/repair plans.
+    rows = search["records"] if search is not None else R
+    if [row["name"] for row in rows] != names:
+        raise ValueError("Sensitivity rows are out of order")
+    advanced = search is not None
+    steps = search["steps"] if advanced else RCO_STEPS
     from iq31 import types
     all_types = [t.name for t in types]
     original = ['IQ2_S','IQ3_S','Q4_0','Q5_0','Q8_0']
@@ -26,27 +33,29 @@ def solve(qt, target, *, drift=None, plan_dir=None):
         'IQ3_S': original,
         'Q4_K_M': ['Q4_K','Q6_K'],
     }[qt]
-    torch.manual_seed(SEED)
+    torch.manual_seed(SEED + (search['round_no'] if advanced else 0))
     sizes=np.array([gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType[k]] for k in T])
     cost=(n[:,None]//sizes[:,0])*sizes[:,1]
     unit=int(np.gcd.reduce((cost-cost[:,:1]).flatten()))
     inc=(cost-cost[:,:1])//unit
     idxs=np.arange(len(R))
     tc=torch.tensor(cost,dtype=torch.float64)/1.e7
-    batches=torch.tensor([[s['train_batches'][all_types.index(q)] for q in T] for s in R],dtype=torch.float64)
-    avg=torch.tensor([[s['types'][q]['nmse'] for q in T] for s in R],dtype=torch.float64)
-    scale=torch.tensor([(s['n']/44040192)**0.70 * (0.55+0.45*min(1.5,s['influence'])) for s in R],dtype=torch.float64)
+    batches=torch.tensor([[s['train_batches'][all_types.index(q)] for q in T] for s in rows],dtype=torch.float64)
+    avg=torch.tensor([[s['types'][q]['nmse'] for q in T] for s in rows],dtype=torch.float64)
+    scale=torch.tensor([(s['n']/44040192)**0.70 * (0.55+0.45*min(1.5,s['influence'])) for s in rows],dtype=torch.float64)
     scale[-1]*=2
     # Balance the layer residual impact and observed reconstruction errors across input groups.
     D=(.70*batches+.30*avg.clamp(max=.5)[:,:,None])*scale[:,None,None]*100
-    development=torch.tensor([[s['types'][q]['validation'] for q in T] for s in R],dtype=torch.float64)
+    development=torch.tensor([[s['types'][q]['validation'] for q in T] for s in rows],dtype=torch.float64)
     if not torch.isfinite(development).all() or not torch.isfinite(D).all():
         raise ValueError("Nonfinite sensitivity estimate")
     # The final answer set is never used by this optimizer.
     generalization=(development-batches.mean(2)).clamp_min(0)
     risk=(development+.30*generalization)*scale[:,None]*100
     D=.55*D+.45*risk[:,:,None]
-    which=torch.tensor([s['layer'] for s in R])
+    if advanced:
+        D = D * torch.tensor(search["weights"], dtype=D.dtype)[:, None, None]
+    which=torch.tensor([s['layer'] for s in rows])
     def objective(decision):
         group=(D*decision.unsqueeze(2)).sum(1)
         per_layer=group.new_zeros((61,group.shape[-1])).index_add(0,which,group)
@@ -102,6 +111,17 @@ def solve(qt, target, *, drift=None, plan_dir=None):
         return result
     def proj(x):
         lo=-200;hi=200
+        # Wide proxy ranges can put the cost root outside the Fast bracket.
+        if advanced:
+            for _ in range(24):
+                left = (x+tc*lo).masked_fill(~allowed,-1e10).softmax(1)
+                right = (x+tc*hi).masked_fill(~allowed,-1e10).softmax(1)
+                if float((left*tc).sum()) <= B+1e-8 and float((right*tc).sum()) >= B-1e-8:
+                    break
+                lo *= 2
+                hi *= 2
+            else:
+                raise ValueError("Could not bracket the requested byte budget")
         for _ in range(50):
             mid=(lo+hi)/2
             cur=((x+tc*mid).masked_fill(~allowed,-1e10)).softmax(1)
@@ -119,19 +139,23 @@ def solve(qt, target, *, drift=None, plan_dir=None):
     best=float(objective(hard(picked)))
     initial=best
     best_y=picked.copy()
+    origin = "initial_dp"
     logits=proj(-D.mean(2)*3.0)
     history=[]
     # Project the relaxed gradient onto the cost tangent, then retract after Adam scaling.
     avg1=avg2=0.
-    for i in range(RCO_STEPS):
-        temp=.075**(i/(RCO_STEPS-1))
+    novel, novel_loss = None, float("inf")
+    for i in range(steps):
+        if advanced and i and search["expired"]():
+            break
+        temp=.075**(i/(steps-1))
         logit=logits.detach().requires_grad_(True)
         g=-torch.log(-torch.rand_like(logit).clamp_min(1.e-15).log())
-        pert=logit+temp*g
-        soft=(pert/max(.42,temp)).softmax(1)
+        pert=(logit+g)/temp if advanced else logit+temp*g
+        soft=pert.softmax(1) if advanced else (pert/max(.42,temp)).softmax(1)
         # Exact knapsack on checkpoints. Keep all candidates within the same
         # byte ceiling while using relaxed updates in between checkpoints.
-        checkpoint=(i+1)%6==0 or i==RCO_STEPS-1
+        checkpoint=advanced or (i+1)%6==0 or i==steps-1
         if checkpoint:
             choice=dp(-pert)
             x=hard(choice)+soft-soft.detach()
@@ -141,25 +165,34 @@ def solve(qt, target, *, drift=None, plan_dir=None):
         l.backward()
         if checkpoint and l.item()<best:
             best=l.item();best_y=choice.copy()
+            origin = "projected_step"
+        if advanced and l.item()<novel_loss and not np.array_equal(choice,picked):
+            novel, novel_loss = choice.copy(), l.item()
         p=logits.softmax(1)
         normal=p*(tc-(p*tc).sum(1,keepdim=True))
         def tangent(x):return x-normal*((x*normal).sum()/normal.square().sum().clamp_min(1e-16))
         tg=tangent(logit.grad)
         avg1=.85*avg1+.15*tg
         avg2=.97*avg2+.03*tg.square()
-        logits=proj(logits-(.55-.38*i/(RCO_STEPS-1))*tangent(avg1/(avg2.sqrt()+1e-7)))
+        logits=proj(logits-(.55-.38*i/(steps-1))*tangent(avg1/(avg2.sqrt()+1e-7)))
+        if advanced:
+            # Transport Adam's first moment to the new budget tangent (RCO, A.5).
+            avg1 = transport(avg1, logits, tc)
         if checkpoint:
             history.append(round(l.item(),6))
         if (i+1)%30==0:
-            print(f"RCO · {qt} · {i+1}/{RCO_STEPS} · {best:.5f}",flush=True)
+            print(f"RCO · {qt} · {i+1}/{steps} · {best:.5f}",flush=True)
     # Further exact-budget discrete improvement of the coupled reconstruction objective.
     for _ in range(8):
+        if advanced and search["expired"]():
+            break
         x=hard(best_y).requires_grad_(True)
         objective(x).backward()
         y=dp(x.grad)
         test=float(objective(hard(y)))
         if test>=best-1e-7:break
         best_y=y;best=test
+        origin = "dp_refinement"
     def describe(choice):
         assignment={k:T[v] for k,v in zip(names,choice)}
         if qt == 'IQ2_S_M':
@@ -177,6 +210,12 @@ def solve(qt, target, *, drift=None, plan_dir=None):
                     validation_weighted_relative_mse=weighted,
                     objective=float(objective(hard(choice))))
 
+    if advanced:
+        return dict(initial=dict(describe(picked), origin="initial_dp"),
+                    best=dict(describe(best_y), origin=origin),
+                    checkpoint=(dict(describe(novel), origin="projected_step")
+                                if novel is not None else None),
+                    steps=len(history), objectives=history)
     data=describe(best_y)
     data.update(allocator_signature=allocator_signature(),
                 objective_before=initial,objective_after=best,objectives=history,
@@ -185,7 +224,7 @@ def solve(qt, target, *, drift=None, plan_dir=None):
     # weight on large MLP errors and layers where the previous stream drift grew.
     focus=torch.tensor([1.8 if '.mlp.' in name else 1. for name in names],dtype=torch.float64)
     if drift:
-        for i,r in enumerate(R):
+        for i,r in enumerate(rows):
             focus[i]*=1.+min(1.,max(0.,drift.get(r['layer'],0.)))
     alternate=dp(risk*focus[:,None])
     if np.array_equal(alternate,best_y):

@@ -15,6 +15,14 @@ export class Workbench {
     this.options=options
   }
   qIndex=0
+  selectedQuality='fast'
+  get quality(){return this.profile?.rco?this.selectedQuality:'fast'}
+  get qualityRow(){return 5}
+  get quantRows(){
+    const rows=[0,1,2,3,4]
+    if(this.profile?.rco)rows.splice(2,0,this.qualityRow)
+    return rows
+  }
   webIndex=0
   format='Q4_K_M'
   sourcePath=''
@@ -83,8 +91,11 @@ export class Workbench {
     this.format=file.profile
     this.ui.setTab(4)
     this.qIndex=4
-    this.approval={...file,output:this.name}
+    this.approval={...file,quality:this.quality,output:this.name}
     this.confirming='repair'
+  }
+  launchQuant(args){
+    return spawn(this.python,['-u','-m','heretic.quantization',...args],this.options)
   }
   async quant(measure,approved=null){
     if(this.preparing || this.job)return
@@ -96,13 +107,14 @@ export class Workbench {
     if(this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
     if(!this.source || !this.profile || this.repair && !approved ||
         approved && (approved.id!==this.repair?.id || approved.receipt!==this.repair?.receipt ||
-          approved.output!==this.name || approved.profile!==this.format)){
+          approved.quality!==this.quality || approved.output!==this.name || approved.profile!==this.format)){
       ui.notice=ui.t('qMissing');ui.dirty=true;return
     }
     const profile=measure?'GSQ':this.profile.profile
     const args=approved?['--replace-approved',approved.id,approved.receipt,approved.output]:
       [this.source.folder,profile,this.name]
-    const job=this.job=spawn(this.python,['-u','-m','heretic.quantization',...args],this.options)
+    if(!measure && this.quality!=='fast')args.unshift('--quality',this.quality)
+    const job=this.job=this.launchQuant(args)
     this.jobStatus='toolWorking'
     this.detail=profile+' · '+this.source.folder
     this.since=Date.now()
@@ -198,9 +210,9 @@ export class Workbench {
     }
     const q=ui.tab===4
     const index=q?'qIndex':'webIndex'
-    const len=q?5:4
     if(key.downArrow || key.upArrow){
-      this[index]=(this[index]+(key.upArrow?-1:1)+len)%len
+      const order=q?this.quantRows:[0,1,2,3]
+      this[index]=order[next(order,order.indexOf(this[index]),key.upArrow?-1:1)]
       return true
     }
     if(!key.return && !key.leftArrow && !key.rightArrow)return false
@@ -208,6 +220,11 @@ export class Workbench {
     const i=this[index]
     if(q){
       if(this.job || this.preparing)return true
+      if(i===this.qualityRow){
+        const modes=['fast','balanced','high']
+        if(this.profile?.rco)this.selectedQuality=modes[next(modes,modes.indexOf(this.quality),delta)]
+        return true
+      }
       if(i===0 && this.sources.length){
         this.sourcePath=this.sources[next(this.sources,this.sources.indexOf(this.source),delta)].folder
         if(this.repair)this.format=this.repair.profile

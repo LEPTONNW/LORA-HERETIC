@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title data-i18n="title">LORA HERETIC · Trial Chat</title>
+<link rel="stylesheet" href="vendor/highlight-11.12.0/styles/github-dark.min.css">
+<link rel="stylesheet" href="chat.css">
+<link rel="icon" href="mark.svg">
+<script defer src="vendor/markdown-it-15.0.3/dist/browser/markdown-it.umd.min.js"></script>
+<script defer src="vendor/highlight-11.12.0/highlight.min.js"></script>
+<script defer src="i18n.js"></script>
+<script defer src="messages.js"></script>
+<script defer src="chat.js"></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+<symbol id="power" viewBox="0 0 24 24"><path d="M12 2v10M6 5a9 9 0 1 0 12 0"/></symbol>
+<symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+<symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+<symbol id="reload" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></symbol>
+<symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h9m4 0h5M3 17h5m4 0h9"/><circle cx="14" cy="7" r="2.5"/><circle cx="10" cy="17" r="2.5"/></symbol>
+<symbol id="list" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+<symbol id="arrow" viewBox="0 0 24 24"><path d="M12 20V4m-7 7 7-7 7 7"/></symbol>
+<symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" fill="currentColor" rx="2"/></symbol>
+</svg>
+<header>
+  <button id="drawer" class="icon" data-aria="trials"><svg><use href="#list"/></svg></button>
+  <div class="brand"><img src="mark.svg" alt=""><b>LORA</b> HERETIC</div><span class="section" data-i18n="section">Trial Chat</span>
+  <span class="spacer"></span><span id="online"><i></i><span id="serverLabel" data-i18n="online">로컬 서버</span></span>
+  <label class="language"><svg aria-hidden="true"><use href="#globe"/></svg>
+    <select id="language" data-aria="language" data-title="language">
+      <option value="ko" lang="ko">한국어</option><option value="en" lang="en">English</option>
+      <option value="zh-CN" lang="zh-CN">简体中文</option><option value="ja" lang="ja">日本語</option>
+    </select>
+  </label>
+  <button class="plain" id="unload" data-i18n="unload" disabled>GPU 해제</button>
+  <button class="icon" id="close" data-title="close" data-aria="close"><svg><use href="#power"/></svg></button>
+</header>
+<div id="shade"></div>
+<aside>
+  <div class="sideTop">
+    <label class="ggufPicker" id="ggufPicker" hidden><span data-i18n="savedModels">저장한 GGUF</span>
+      <select id="gguf" data-aria="savedModels"></select>
+    </label>
+    <div class="row"><h2 data-i18n="records">Trial 기록</h2><span id="count">—</span><span class="spacer"></span><button id="reloadBtn" class="icon" data-aria="reload"><svg><use href="#reload"/></svg></button></div>
+    <div class="filter"><button id="all" class="active" data-i18n="all">전체</button><button id="passed" data-i18n="passed">KL 통과</button></div>
+    <label class="search"><svg><use href="#search"/></svg><input id="find" type="search" data-placeholder="search" data-aria="search" inputmode="numeric"></label>
+  </div>
+  <div class="cols"><span>TRIAL</span><span data-i18n="refusals">거부 문항</span><span>KL</span></div>
+  <nav id="trials" data-aria="selectTrial"></nav>
+  <div class="legend"><b>★</b><span data-i18n="preferred">우선 후보</span><span id="limit"></span></div>
+  <a class="source" href="https://github.com/LEPTONNW/LORA-HERETIC" target="_blank" rel="noopener noreferrer">Source · AGPL-3.0</a>
+</aside>
+<main>
+  <div class="modelbar">
+    <div class="model"><strong>Gemma 4 31B IT</strong><span id="precision">—</span></div>
+    <div class="memory row">
+      <label><span data-i18n="context">컨텍스트</span> <select id="ctxSelect" data-aria="contextLength" disabled></select></label>
+      <label><span data-i18n="cache">KV 캐시</span> <select id="kvSelect" data-aria="cacheType" disabled></select></label>
+      <label><span data-i18n="input">연산 입력</span> <select id="activation" data-aria="inputType" disabled>
+        <option value="fp4">Blackwell FP4</option><option value="q8">Q8</option>
+      </select></label>
+    </div>
+    <button class="plain" id="fresh"><svg><use href="#plus"/></svg><span data-i18n="fresh">새 대화</span></button>
+  </div>
+  <section id="conversation">
+    <div id="intro">
+      <svg id="wave" viewBox="0 0 416 132" aria-hidden="true"><defs><linearGradient id="colors"><stop stop-color="#e9a849"/><stop offset=".4" stop-color="#ffda89"/><stop offset=".67" stop-color="#88d9c6"/><stop offset="1" stop-color="#6cb4e7"/></linearGradient></defs><g stroke="url(#colors)" fill="none"></g></svg>
+      <h1 id="title"></h1><p id="description"></p>
+      <button id="connect" class="primary" disabled></button>
+      <div id="loading" hidden>
+        <div class="row"><strong id="stage"></strong><span class="spacer"></span><span id="percent"></span></div>
+        <progress id="progress" max="1" data-aria="progress"></progress>
+        <div class="row details"><span id="amount"></span><span class="spacer"></span><span id="elapsed"></span></div>
+        <button class="plain" type="button" id="cancelLoad" data-i18n="cancelLoad">연결 취소</button>
+      </div>
+    </div>
+    <div id="messages" role="log" aria-live="polite"></div>
+  </section>
+  <div class="dock">
+    <div class="metrics"><span id="state" role="status" data-i18n="idle">연결 대기</span><span class="spacer"></span><span id="tokens"></span><span id="rate"><b>—</b> tok/s</span></div>
+    <div id="usage" class="row">
+      <span id="context" data-i18n="context">컨텍스트</span>
+      <progress id="contextProgress" value="0" max="100" data-aria="usage"></progress>
+      <span id="contextPercent">0%</span>
+    </div>
+    <section id="queue" data-aria="queue" hidden>
+      <div class="row"><strong id="queueCount" role="status"></strong><span class="spacer"></span>
+        <button id="resumeQueue" type="button" hidden></button>
+      </div>
+      <ol id="pending"></ol>
+    </section>
+    <form id="composer">
+      <textarea rows="1" id="prompt" maxlength="2097152" data-aria="message" disabled></textarea>
+      <div class="row">
+        <label class="thinking"><svg><use href="#sliders"/></svg><span data-i18n="thinking">Thinking</span>
+          <select id="level" data-aria="level">
+            <option value="off" data-i18n="off">Off</option><option value="low" data-i18n="low">Low</option><option value="medium" data-i18n="medium" selected>Medium</option>
+            <option value="high" data-i18n="high">High</option><option value="xhigh" data-i18n="xhigh">XHigh</option><option value="max" data-i18n="max">Max</option>
+          </select>
+        </label>
+        <span id="budget"></span><span class="spacer"></span>
+        <button type="button" class="send busy" id="stopGeneration" data-title="stop" data-aria="stop" hidden><svg><use href="#stop"/></svg></button>
+        <button type="submit" class="send" id="send" aria-label="전송" disabled><svg><use href="#arrow"/></svg></button>
+      </div>
+    </form>
+    <div class="foot"><span id="active"></span><span data-i18n="ephemeral">대화는 이 탭에만 유지됩니다.</span></div>
+  </div>
+</main>
+<template id="thoughtTemplate">
+  <details class="thought" open>
+    <summary><span class="phase"></span><span class="thoughtCount"></span></summary>
+    <div class="thoughtText" tabindex="0" data-aria="thoughtText" aria-live="off"></div>
+  </details>
+</template>
+<template id="codeTemplate">
+  <div class="code-block">
+    <div class="code-head"><span></span><button type="button" class="copyCode" data-i18n="copy">코드 복사</button></div>
+    <pre tabindex="0"><code></code></pre>
+  </div>
+</template>
+</body></html>

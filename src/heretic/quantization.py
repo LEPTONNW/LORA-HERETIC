@@ -1,0 +1,393 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Local Gemma 4 31B quantization jobs and the catalog shared with Spring Boot."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+
+from .project_paths import MODEL, OUTPUT, QUANTIZATION, QUANT_TOOLS, ROOT
+
+TOOLS = QUANT_TOOLS / "gsq31"
+MODELSIZE = 30697345596
+MATRIXSIZE = 30696013824
+CACHE = ROOT / "cache" / "gsq31"
+# Repeated repairs double the sampled rows. The XS worker accepts this full request.
+MAX_REPAIR_ROWS = 1536
+PROFILES = {
+    "IQ2_XS": "IQ2_XS", "IQ2_S": "IQ2_S", "IQ3_XS": "IQ3_XS", "IQ3_S": "IQ3_S",
+    "Q4_K_M": "Q4", "Q5_K_M": "Q5", "Q6_K": "Q6", "Q8_0": "Q8", "NVFP4": "NVFP4",
+}
+TARGETS = {"IQ2_XS": 2.50, "IQ2_S": 2.75, "IQ3_XS": 3.30, "IQ3_S": 3.50,
+           "Q4_K_M": 4.85, "NVFP4": 4.50, "Q6_K": 6.5625, "Q8_0": 8.50}
+RCO = ("IQ2_XS", "IQ2_S", "IQ3_XS", "IQ3_S", "Q4_K_M")
+CALIBRATED = RCO
+TOKEN_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json",
+               "chat_template.jinja", "generation_config.json")
+
+
+def plain(path):
+    return not path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
+def sources():
+    candidates = [OUTPUT]
+    if OUTPUT.is_dir() and plain(OUTPUT):
+        candidates.extend(sorted(OUTPUT.iterdir()))
+    candidates.append(MODEL)
+    result = []
+    for folder in candidates:
+        if not folder.is_dir() or not plain(folder) or folder.resolve() != folder:
+            continue
+        if not all((folder / f).is_file() for f in ("config.json", "tokenizer.json")):
+            continue
+        if not any((folder / f).is_file() for f in ("model.safetensors", "model.safetensors.index.json")):
+            continue
+        name = "Gemma-4-31B-it"
+        if folder != MODEL:
+            name += "-Heretic"
+            log = folder / "layerwise-ara.json"
+            if log.is_file():
+                try:
+                    meta = json.loads(log.read_bytes())
+                    name += f"-Trial-{int(meta['trial']):03d}"
+                except (KeyError, ValueError, TypeError):
+                    pass
+        result.append(dict(folder=folder.relative_to(ROOT).as_posix(), name=name))
+    return result
+
+
+def destination(name, profile):
+    if (not name or len(name) > 128 or name != name.strip() or name.endswith(".")
+            or not re.fullmatch(r"[\w .()+-]+", name) or Path(name).is_reserved()
+            or name.lower().endswith(".gguf")):
+        raise ValueError("파일 이름만 입력하세요. 확장자와 경로는 자동으로 붙습니다.")
+    folder = QUANTIZATION / PROFILES[profile]
+    for path in (QUANTIZATION, folder):
+        if path.resolve() != path or (path.exists() and (not plain(path) or not path.is_dir())):
+            raise ValueError(f"일반 폴더가 필요합니다. {path}")
+    return folder / (name + ".gguf")
+
+
+def file_key(path):
+    info = path.stat()
+    identity = f"{path.relative_to(QUANTIZATION).as_posix()}|{info.st_size}|{info.st_mtime_ns}"
+    return hashlib.sha256(identity.encode()).hexdigest()[:32]
+
+
+def _loop_file(key):
+    if not re.fullmatch("[a-f0-9]{32}", key):
+        raise ValueError("Invalid GGUF id")
+    path = CACHE / "loops" / (key + ".log")
+    if path.resolve() != path or (path.exists() and (not plain(path) or path.stat().st_nlink != 1)):
+        raise ValueError("Invalid loop counter")
+    return path
+
+
+def loop_count(key):
+    try:
+        return _loop_file(key).stat().st_size
+    except (OSError, ValueError):
+        return 0
+
+
+def record_loop(key, activation):
+    # One byte per affected request, no prompts, generated tokens or chat text.
+    path = _loop_file(key)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as out:
+        out.write(b'4' if activation == 'fp4' else b'8')
+    return loop_count(key)
+
+
+def models():
+    """Only offer finalized files emitted by this project. Do not accept paths over HTTP."""
+    if not QUANTIZATION.is_dir() or not plain(QUANTIZATION):
+        return
+    for profile, sub in PROFILES.items():
+        directory = QUANTIZATION / sub
+        if not directory.is_dir() or not plain(directory):
+            continue
+        for path in sorted(directory.glob("*.gguf")):
+            sidecar = path.with_suffix(".gguf.json")
+            try:
+                if not path.is_file() or not plain(path) or not sidecar.is_file() or not plain(sidecar):
+                    continue
+                if sidecar.stat().st_size > 4*1024**2:
+                    continue
+                raw = sidecar.read_bytes()
+                meta = json.loads(raw)
+                if (meta["profile"] != profile or meta["size"] != path.stat().st_size
+                        or meta["id"] != file_key(path) or meta["model"] != "gemma4-31b"):
+                    continue
+                yield dict(id=meta["id"], name=path.stem, profile=profile, size=meta["size"],
+                           loops=loop_count(meta["id"]), receipt=hashlib.sha256(raw).hexdigest(),
+                           folder=path.relative_to(ROOT).as_posix()), path, meta
+            except (OSError, ValueError, TypeError, KeyError):
+                continue
+
+
+def resolve_model(key):
+    for item, path, meta in models():
+        if key == item["id"]:
+            return path, meta
+    raise ValueError("GGUF 파일 또는 저장 정보가 변경되었습니다. 목록을 새로 고쳐 주세요.")
+
+
+def guard_model(key, path):
+    with lease():
+        if resolve_model(key)[0] != path:
+            raise ValueError("GGUF 파일이 변경되었습니다.")
+        return path.open("rb")
+
+
+def tokenizer_hash(folder):
+    digest = hashlib.sha256()
+    for name in TOKEN_FILES:
+        path = folder / name
+        if path.is_file():
+            digest.update(name.encode())
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def tokenizer_folder(key):
+    if not re.fullmatch(r"[0-9a-f]{64}", key):
+        raise ValueError("Invalid tokenizer fingerprint.")
+    folder = QUANTIZATION / ".tokenizers" / key
+    if folder.resolve() != folder:
+        raise ValueError("Invalid tokenizer directory.")
+    return folder
+
+
+def retain_tokenizer(source):
+    # One copy per distinct template/tokenizer. Never copy any model shards.
+    key = tokenizer_hash(source)
+    folder = tokenizer_folder(key)
+    if not folder.exists():
+        tmp = folder.with_name(key + "." + uuid4().hex + ".partial")
+        tmp.mkdir(parents=True)
+        for name in TOKEN_FILES:
+            src = source / name
+            if src.is_file():
+                shutil.copyfile(src, tmp / name)
+        if tokenizer_hash(tmp) != key:
+            raise ValueError("토크나이저 복사 중 입력이 변경되었습니다.")
+        tmp.rename(folder)
+    elif tokenizer_hash(folder) != key:
+        raise ValueError("저장된 토크나이저 정보가 원본과 다릅니다.")
+    return key
+
+
+def work_dir(signature):
+    h = hashlib.sha256(signature.encode())
+    for path in sorted(TOOLS.iterdir()):
+        if path.suffix in {".py", ".cu", ".jsonl", ".txt"}:
+            h.update(path.name.encode())
+            h.update(path.read_bytes())
+    return CACHE / h.hexdigest()
+
+
+@contextmanager
+def lease():
+    import msvcrt
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with (CACHE / "job.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError("이미 다른 창에서 양자화 작업을 실행 중입니다.") from exc
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def calibrate(work, *, scan_only=False, profile=None):
+    import torch
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        raise RuntimeError("GSQ에는 선택된 RTX GPU 한 대가 필요합니다.")
+    captured = [work / f"activation-{i:02}.safetensors" for i in range(60)]
+    captured.extend([work / "head.safetensors", work / "capture.json"])
+    if not all(p.is_file() and p.stat().st_size for p in captured):
+        if shutil.disk_usage(work).free < 26 * 2**30:
+            raise OSError("GSQ 보정 캐시에 약 26 GiB의 여유 공간이 필요합니다.")
+        print("GSQ · calibration 0/61", flush=True)
+        import capture_dense31
+        capture_dense31.main()
+    else:
+        print("GSQ · calibration cache 61/61")
+    import iq31
+    if not (work / "sensitivity.json").is_file():
+        torch.manual_seed(314159)
+        print("GSQ · sensitivity 0/411")
+        iq31.scan()
+    else:
+        print("GSQ · sensitivity cache 411/411")
+    if scan_only:
+        return
+    import allocate31
+    for tag in ((profile,) if profile in RCO else RCO):
+        target = TARGETS[tag]
+        if not (work / f"plan-{tag}.json").is_file():
+            print(f"RCO · {tag} · {target} bpw")
+            allocate31.solve(tag, target)
+    print(f"GSQ · RCO OK · {work}")
+
+
+def run(source, profile, name, *, prior=None):
+    from .tui_status import in_use
+    if in_use():
+        raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
+    if not any(s["folder"] == source for s in sources()):
+        raise ValueError("선택한 입력 모델을 찾을 수 없습니다.")
+    folder = ROOT / source
+    target = None
+    if profile != "GSQ":
+        target = destination(name, profile)
+        if os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json")):
+            raise FileExistsError(f"같은 이름의 결과물이 있습니다. 다른 이름을 입력하세요. {target}")
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    os.environ["HERETIC_CHAT_SOURCE"] = str(QUANT_TOOLS / "llama.cpp-b12977")
+    if prior or profile in CALIBRATED or profile == "GSQ":
+        from .trial_runtime import ensure_torch
+        ensure_torch()
+    from .layer_stream import Checkpoint
+    store = Checkpoint(folder)
+    if prior and (prior["signature"] != store.signature or prior["source"] != source or
+                  prior["profile"] != profile or prior["tokenizer"] != tokenizer_hash(folder)):
+        raise ValueError("GGUF에 기록된 원본 safetensors 또는 토크나이저와 현재 입력이 다릅니다.")
+    text = [e for k, e in store.entries.items() if k.startswith("model.language_model.")]
+    cfg = json.loads((folder / "config.json").read_bytes())
+    if (len(text) != 832 or any(e.dtype != "BF16" for e in text)
+            or cfg.get("model_type") != "gemma4" or cfg["text_config"]["num_hidden_layers"] != 60):
+        raise ValueError("Gemma 4 31B Dense의 병합된 BF16 safetensors가 필요합니다.")
+    work = work_dir(store.signature)
+    if work.resolve() != work:
+        raise ValueError("Invalid calibration cache directory")
+    work.mkdir(parents=True, exist_ok=True)
+    os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
+                      HERETIC_GSQ_SIGNATURE=store.signature)
+    sys.path.insert(0, str(TOOLS))
+    print(f"{source} · {profile} · {store.signature[:12]}")
+    repair = baseline = None
+    plan_work = work
+    if prior:
+        from .quant_repair import rescan
+        from .quant_report import quality_report
+        previous_path, previous = resolve_model(prior["id"])
+        if previous != prior:
+            raise ValueError("승인한 기존 GGUF 정보가 변경되었습니다.")
+        print("GGUF · 기존 파일을 동일 답변 기준으로 측정 중", flush=True)
+        baseline = quality_report(previous_path,label="previous")
+        reuse = (work/"sensitivity.json").is_file()
+        calibrate(work, scan_only=True)
+        plan_work, repair = rescan(work, prior, reuse, baseline)
+    elif profile in CALIBRATED or profile == "GSQ":
+        calibrate(work,profile=profile)
+    if not target:
+        return
+    import export31
+    if repair:
+        # Only allocate/export use the new plan. iq31 reads the source capture.
+        export31.work = plan_work
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(f".{uuid4().hex}.partial")
+    try:
+        if profile in RCO or repair:
+            from .quant_selection import choose
+            result = choose(tmp,profile,name,plan_work,prior=prior,repair=repair,baseline=baseline)
+            if result is None:
+                return None
+        else:
+            from .quant_report import quality_report
+            with tmp.open("x+b") as file:
+                result = export31.write_candidate(file,profile,name)
+            result["quality"] = quality_report(tmp)
+        if Checkpoint(folder).signature != store.signature:
+            raise ValueError("저장 중 입력 파일이 변경되었습니다.")
+        result.update(model="gemma4-31b", profile=profile, source=source,
+                      signature=store.signature, tokenizer=retain_tokenizer(folder),
+                      size=tmp.stat().st_size)
+        # Publish the catalog record last so incomplete artifacts cannot be served.
+        with tmp.open("r+b") as file:
+            os.fsync(file.fileno())
+        tmp.rename(target)
+        result["id"] = file_key(target)
+        manifest = tmp.with_suffix(".partial.json")
+        with manifest.open("x", encoding="utf8") as f:
+            json.dump(result, f, ensure_ascii=False, indent=2, allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        manifest.rename(target.with_suffix(".gguf.json"))
+        print(f"GGUF OK · {target} · {result['size']/2**30:.2f} GiB")
+        return result
+    finally:
+        if tmp.exists():
+            print(f"저장 중단 · 미완성 파일은 서빙 목록에 표시되지 않습니다. {tmp}")
+
+
+def listen_for_cancel():
+    """Do not hold the Windows CRT stdin lock during native DLL imports."""
+    import _thread
+    import ctypes as C
+    import msvcrt
+    import time
+    from ctypes import wintypes as W
+
+    if sys.stdin is None or sys.stdin.isatty():
+        return
+    fd = sys.stdin.fileno()
+    handle = msvcrt.get_osfhandle(fd)
+    peek = C.WinDLL("kernel32", use_last_error=True).PeekNamedPipe
+    peek.argtypes = [W.HANDLE, W.LPVOID, W.DWORD, W.LPVOID, C.POINTER(W.DWORD), W.LPVOID]
+    peek.restype = W.BOOL
+    available = W.DWORD()
+    pending = b""
+    while peek(handle, None, 0, None, C.byref(available), None):
+        if not available.value:
+            time.sleep(.1)
+            continue
+        data = os.read(fd, min(available.value, 64))
+        if not data:
+            return
+        pending += data
+        while b"\n" in pending:
+            command, pending = pending.split(b"\n", 1)
+            if command.strip() == b"cancel":
+                _thread.interrupt_main()
+                return
+        if len(pending) > 64:
+            return
+
+
+def main():
+    from threading import Thread
+
+    Thread(target=listen_for_cancel, daemon=True, name="quant-cancel").start()
+    with lease():
+        if sys.argv[1:2] == ["--replace-approved"]:
+            from .quant_repair import rebuild
+            if not rebuild(*sys.argv[2:]):
+                raise SystemExit(3)
+            return
+        print(f"{sys.argv[2]} · {sys.argv[1]} · 작업 환경 준비 중", flush=True)
+        run(*sys.argv[1:])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("양자화 작업을 중단했습니다.")
+        raise SystemExit(130)

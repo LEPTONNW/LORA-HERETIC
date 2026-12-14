@@ -1,7 +1,7 @@
 [project]
 name = "heretic-llm"
 version = "2.1.0"
-description = "Training-free language model modification"
+description = "LORA HERETIC — Windows layerwise ARA, GGUF quantization and local Trial chat"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 authors = [
@@ -53,11 +53,11 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://heretic-project.org"
-Documentation = "https://heretic-project.org/tutorial"
-Repository = "https://github.com/p-e-w/heretic.git"
-Issues = "https://github.com/p-e-w/heretic/issues"
-Changelog = "https://github.com/p-e-w/heretic/releases"
+Homepage = "https://github.com/LEPTONNW/LORA-HERETIC"
+Documentation = "https://github.com/LEPTONNW/LORA-HERETIC/blob/main/docs/guide-ko.md"
+Repository = "https://github.com/LEPTONNW/LORA-HERETIC.git"
+Issues = "https://github.com/LEPTONNW/LORA-HERETIC/issues"
+Upstream = "https://github.com/p-e-w/heretic"
 
 [project.scripts]
 heretic = "heretic.main:main"

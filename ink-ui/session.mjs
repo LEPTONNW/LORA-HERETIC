@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import {Workbench} from './workbench.mjs'
+import {spawn} from 'node:child_process'
+import {readdirSync} from 'node:fs'
+import {homedir} from 'node:os'
+import {dirname, join, sep} from 'node:path'
+import {createInterface} from 'node:readline'
+import {fileURLToPath} from 'node:url'
+import {clock, clean, Logs} from './logs.mjs'
+import {languages, promptText, readLanguage, saveLanguage, translator} from './i18n.mjs'
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)))
+const python = join(root,'.venv','Scripts','python.exe')
+const childOptions = {cwd:root, windowsHide:true, env:{
+  ...process.env, NO_COLOR:'1', COLUMNS:'160', PYTHONUTF8:'1', PYTHONIOENCODING:'utf-8',
+  PYTHONPATH:join(root,'src'), HF_HOME:join(root,'cache'),
+  HERETIC_CONFIG_FILE:join(root,'config.layerwise.toml'), HERETIC_DEVICE_MAP:'layer-stream'
+}}
+delete childOptions.env.FORCE_COLOR
+
+function lines(stream, callback, invalid) {
+  createInterface({input:stream, crlfDelay:Infinity}).on('line', line => {
+    let msg
+    try { msg = JSON.parse(line) } catch { invalid(line); return }
+    if (msg && typeof msg === 'object') callback(msg)
+    else invalid(line)
+  })
+}
+function expand(path) { return path.trim().replace(/^"|"$/g,'').replace(/^~(?=[\\/]|$)/,homedir()) }
+
+export class Session {
+  tools = new Workbench(this,python,childOptions)
+  language = readLanguage()
+  t = translator(this.language)
+  languageIndex = languages.indexOf(this.language)
+  stats = {}
+  study = {scores:[], details:{}}
+  worker = null
+  monitor = null
+  question = null
+  auto = ''
+  tab = 0
+  index = 0
+  historyIndex = null
+  historyStart = null
+  openingChat = false
+  eligible = false
+  checked = new Set()
+  phase = ''
+  speed = ''
+  startTime = 0
+  ready = false
+  issue = ''
+  notice = ''
+  safe = null
+  text = ''
+  cursor = 0
+  closing = false
+  stopping = false
+  page = 8
+  logs = new Logs(name => {this.phase = name; this.speed = ''}, () => this.t)
+  dirty = true
+  get observer() { return !this.worker && !!this.stats.busy }
+  get home() { return !this.worker && !this.observer && this.ready }
+  get editing() { return ['password','text','path'].includes(this.question?.kind) }
+  get options() {
+    const t = this.t
+    if (this.stopping) return [t('keepRunning'),t('stop')]
+    if (this.home) return [t('resume'),t('start'),t('exit')]
+    if (this.question?.kind === 'confirm') return [t('keep'),t('reset')]
+    return this.question?.labels.map(label=>promptText(label,t,this.language)) ?? []
+  }
+  get menuTitle() {
+    if (this.stopping) return this.t('stopPrompt')
+    if (this.question?.kind === 'confirm') return this.t('resetPrompt')
+    return promptText(this.question?.message || '',this.t,this.language)
+  }
+  setTab(tab) {
+    this.tools.confirming=''
+    this.tools.editing=false
+    this.tab=tab
+    if(tab>=4)this.tools.refresh()
+    if (tab===3) this.languageIndex=languages.indexOf(this.language)
+  }
+  get historyRows() {
+    const {scores,kl_limit}=this.study
+    return this.eligible ? scores.filter(row=>row[2]<=(kl_limit ?? 0.1)) : scores
+  }
+  historyWindow(length) {
+    const focus=Math.min(this.historyIndex ?? length-1,length-1)
+    const lastStart=Math.max(0,length-this.page)
+    const wanted=this.historyStart ?? focus-Math.floor(this.page/2)
+    const start=Math.max(0,focus-this.page+1,Math.min(wanted,focus,lastStart))
+    return {focus,start,lastStart}
+  }
+  scrollHistory(delta) {
+    const length=this.historyRows.length
+    if (!length) return
+    this.notice=''
+    const {focus,start,lastStart}=this.historyWindow(length)
+    // Shift the viewport immediately, including when focus is on the last row.
+    const next=Math.max(0,Math.min(length-1,focus+delta))
+    this.historyIndex=next===length-1 ? null : next
+    this.historyStart=this.historyIndex===null ? null : Math.max(0,Math.min(lastStart,start+delta))
+  }
+  openTrialChat() {
+    if (this.openingChat) return
+    const list=this.historyRows
+    const row=list[this.historyWindow(list.length).focus]
+    if (!row) {this.notice=this.t('noResults');return}
+    if (!this.study.staged || this.study.precision==='BF16') {this.notice=this.t('chatFormat');return}
+    this.notice=this.t('chatOpening',row[0])
+    this.tools.web('open',row[0])
+  }
+  applyLanguage() {
+    this.language=languages[this.languageIndex]
+    this.t=translator(this.language)
+    try {
+      saveLanguage(this.language)
+      this.notice=this.t('languageSaved')
+    } catch {
+      this.notice=this.t('languageFailed')
+    }
+  }
+  start(flag) {
+    this.tools.start()
+    const monitor = this.monitor = spawn(python,['-u','-m','heretic.ink_status'],childOptions)
+    monitor.stdin.end()
+    monitor.stderr.setEncoding('utf8').on('data', data => this.logs.feed(data))
+    lines(monitor.stdout, msg => {
+      const first = !this.ready
+      this.accept(msg)
+      if (!first || !this.home || this.issue) return
+      if (flag === '--resume' && this.study.precision) this.launch(true)
+      if (flag === '--start-nvfp4' && (!this.study.precision || msg.legacy)) {
+        this.auto = 'NVFP4'
+        this.launch(false)
+      }
+    }, line => this.logs.add(line,'WARN'))
+    monitor.once('error', e => this.logs.add(e.message,'ERROR'))
+    monitor.once('close', () => {
+      if (this.closing) return
+      this.issue = 'monitorError'
+      this.logs.add(t=>t('monitorError'),'ERROR')
+      this.dirty = true
+    })
+  }
+  accept(msg) {
+    const {study, ...stats} = msg
+    const before = this.observer
+    this.stats = stats
+    this.tools.sync()
+    if (this.issue !== 'checkpointError' && msg.problem) this.logs.add(msg.problem,'WARN')
+    this.issue = msg.problem ? 'checkpointError' : ''
+    if (study) {
+      const prev = this.study
+      this.study = study
+      const changed = prev.run_id !== study.run_id
+      if (changed) {this.historyIndex = this.historyStart = null; this.eligible = false}
+      const from = changed ? 0 : prev.scores.length
+      if (changed) this.logs.highlights.length = 0
+      let best = null, stage = 0
+      for (const [i,[id,count,kl]] of study.scores.entries()) {
+        const d=study.details[id]
+        const stamp=d?.end ? clock(new Date(d.end*1000)) : '—'
+        if (d?.stage && d.stage!==stage) {
+          stage=d.stage
+          if (i>=from) this.logs.add(t=>t('stageStart',d.stage)+'   ·   '+t('stage'+d.stage), 'STAGE',
+            clock(new Date((d.end-d.seconds)*1000)))
+        }
+        if (i>=from && !this.worker) this.logs.add(t=>'#'+id+'    '+t('count')+' '+count+'    KL '+kl.toFixed(6),'TRIAL',stamp)
+        const n=Number.parseInt(count,10)
+        if (kl<=study.kl_limit && (!best || n<best.n || (n===best.n && kl<best.kl))) {
+          if (i>=from) {
+            const delta=best ? best.n-n : 0
+            const key=best?'updatedBest':'newBest'
+            this.logs.add(t=>t(key)+'   #'+id+'   '+t('count')+' '+count+'   KL '+kl.toFixed(6)
+              +(delta>0?'   ·   '+t('fewer',delta):''),'BEST',stamp)
+          }
+          best={n,kl}
+        }
+      }
+      if (study.finished && !prev.finished) this.logs.add(t=>t('selectResult'),'STAGE')
+    }
+    if (!this.ready || before !== this.observer) {
+      this.index = this.study.precision ? 0 : 1
+      if (this.observer) this.logs.add(t=>t('watching'),'TUI')
+    }
+    this.ready = true
+    this.dirty = true
+  }
+  launch(resume) {
+    if (this.tools.job || this.tools.preparing){this.notice=this.t('qBusy');return}
+    if (!this.home || this.issue) return
+    if (resume && !this.study.precision) { this.notice = this.t('noResume'); return }
+    const s = this.stats
+    const p = this.worker = spawn(python, [
+      '-u','-c','from heretic.tui_bridge import worker; raise SystemExit(worker())',
+      '--model',s.model,'--study-checkpoint-dir',resume ? s.journal : s.fresh,
+      '--checkpoint-action',resume ? 'continue' : 'restart',
+    ],childOptions)
+    this.safe = null
+    this.phase = t=>t('starting')
+    this.speed = ''
+    this.startTime = Date.now()
+    this.logs.anchor = null
+    this.logs.add(t=>t(resume?'restoring':'newSearch'),'TUI')
+    this.index = 0
+    p.stderr.setEncoding('utf8').on('data', data => {this.logs.feed(data); this.dirty = true})
+    p.stdin.on('error', e => this.logs.add(e.message,'ERROR'))
+    lines(p.stdout, msg => this.event(msg), line => this.logs.add(line))
+    p.once('error', e => this.logs.add(e.message,'ERROR'))
+    p.once('close', code => {
+      this.logs.feed('',true)
+      this.logs.add(t=>t('exitCode',code),code === 0 ? 'TUI' : 'ERROR')
+      this.worker = null
+      this.auto = ''
+      this.stopping = false
+      this.safe = null
+      this.phase = this.speed = ''
+      this.clearPrompt()
+      this.notice = code === 0 ? this.t('ended') : this.t('exitCode',code)+'   '+this.t('seeLogs')
+      this.dirty = true
+    })
+  }
+  event(msg) {
+    this.dirty = true
+    if (msg.event === 'phase') {this.phase = msg.text; this.speed = ''}
+    if (msg.event === 'safe') this.safe = [msg.gpu,msg.ram]
+    if (msg.event === 'generation') {
+      const name = {314:'eval',200:'prefix'}[msg.total] || 'generate'
+      this.phase = t=>t(name)+'   '+t('prompts',msg.done+' / '+msg.total)+'   × '+msg.slots
+      this.speed = Number(msg.rate).toFixed(1)+' tok/s'
+    }
+    if (msg.event !== 'ask') return
+    const auto = this.auto
+    this.auto = ''
+    if (auto && msg.kind === 'select' && msg.message.startsWith('새 탐색의 거부율')) {
+      const index = msg.labels.findIndex(s => s.trim().split(/\s+/)[0] === auto)
+      if (index >= 0) {this.send({answer:index}); return}
+    }
+    this.clearPrompt()
+    this.stopping = false
+    this.question = {...msg, message:clean(msg.message), labels:msg.labels.map(clean)}
+    this.index = msg.kind === 'confirm' ? 0 : msg.index
+    if (this.tab!==3) this.tab = 0
+    if (this.editing) {
+      this.text = String(msg.initial ?? '')
+      this.cursor = Array.from(this.text).length
+    }
+  }
+  clearPrompt() {
+    this.question = null
+    this.index = this.cursor = 0
+    this.text = ''
+    this.matches = null
+    this.checked.clear()
+  }
+  send(data) {
+    if (this.worker?.stdin.writable) this.worker.stdin.write(JSON.stringify(data)+'\n')
+  }
+  choose(exit) {
+    if (this.stopping) {
+      if (this.index === 1) {
+        this.send({interrupt:true})
+        this.phase = t=>t('stopping')
+        this.logs.add(t=>t('stopMessage'),'WARN')
+      }
+      this.index = 0
+      this.stopping = false
+      return
+    }
+    if (this.home) {
+      if (this.index === 2 && this.tools.job){this.setTab(4);this.tools.confirming='cancel';return}
+      if (this.index === 2) return exit()
+      this.launch(this.index === 0)
+      return
+    }
+    if (!this.question) return
+    const {kind} = this.question
+    let answer = this.text
+    if (kind === 'select') answer = this.index
+    if (kind === 'checkbox') answer = [...this.checked].sort((a,b)=>a-b)
+    if (kind === 'confirm') answer = this.index === 1
+    if (kind === 'path') answer = expand(this.text)
+    if (kind === 'select') {
+      const label=this.question.labels[this.index]
+      this.logs.add(t=>promptText(label,t,this.language),'TUI')
+    }
+    if (kind === 'confirm') this.logs.add(t=>t(answer?'reset':'keep'),'TUI')
+    this.send({answer})
+    this.clearPrompt()
+  }
+  completePath(back) {
+    if (!this.matches) {
+      const path = expand(this.text).replaceAll('/','\\')
+      const n = path.lastIndexOf('\\')+1
+      const prefix = path.slice(0,n)
+      const start = path.slice(n).toLowerCase()
+      try {
+        this.matches = readdirSync(prefix || root,{withFileTypes:true})
+          .filter(d=>d.isDirectory() && d.name.toLowerCase().startsWith(start))
+          .map(d=>prefix+d.name+sep)
+        this.match = -1
+      } catch {this.notice = this.t('badFolder'); return}
+    }
+    if (!this.matches.length) {this.notice = this.t('noFolder'); return}
+    this.match = (this.match + (back?-1:1)+this.matches.length)%this.matches.length
+    this.text = this.matches[this.match]
+    this.cursor = Array.from(this.text).length
+  }
+  edit(input, key) {
+    if (key.tab && this.question.kind === 'path') { this.completePath(key.shift); return }
+    this.matches = null
+    const chars = Array.from(this.text)
+    if (key.leftArrow) this.cursor = Math.max(0,this.cursor-1)
+    else if (key.rightArrow) this.cursor = Math.min(chars.length,this.cursor+1)
+    else if (key.home) this.cursor = 0
+    else if (key.end) this.cursor = chars.length
+    else if (key.backspace && this.cursor) chars.splice(--this.cursor,1)
+    else if (key.delete) chars.splice(this.cursor,1)
+    else if (input && !key.ctrl && !key.meta) {
+      const data = Array.from(clean(input.replace(/\r?\n/g,' ')))
+      chars.splice(this.cursor,0,...data)
+      this.cursor += data.length
+    }
+    this.text = chars.join('')
+  }
+  input(value,key,exit) {
+    this.dirty = true
+    this.notice = ''
+    const c = value.toLowerCase()
+    const interrupt = key.ctrl && c === 'c'
+    if (this.tab>=4 && this.tools.input(value,key))return
+    if (this.tools.job && (interrupt || (!this.tab && (key.escape || c==='q')))){
+      this.setTab(4); this.tools.confirming='cancel';return
+    }
+    if (key.escape || interrupt) {
+      if (this.tab && !interrupt) this.tab = 0
+      else if (this.stopping) {this.stopping=false; this.index=0}
+      else if (this.question) {this.send({answer:null}); this.clearPrompt()}
+      else if (!this.worker) exit()
+      else if (interrupt) {this.stopping=true; this.tab=0; this.index=0}
+      return
+    }
+    if (!this.stopping && key.ctrl && c==='s') {this.setTab(this.tab===3?0:3);return}
+    if (key.return && this.tab === 0) {this.choose(exit); return}
+    if (!this.stopping && (key.expandLog || (key.ctrl && c==='l'))) {
+      this.tab=this.tab===2 ? 0:2
+      return
+    }
+    if (!this.stopping && key.filterLog) {this.tab=2; this.logs.cycle(); return}
+    if (this.editing && !this.tab) {this.edit(value,key); return}
+    if (this.tools.job && c==='q') {this.setTab(4);this.tools.confirming='cancel';return}
+    if (!this.worker && c === 'q') {exit();return}
+    if (this.stopping && !key.leftArrow && !key.rightArrow && !key.upArrow && !key.downArrow) return
+    if (key.tab) {this.setTab((this.tab+(key.shift?5:1))%6); return}
+    if (/^[123456]$/.test(c)) {this.setTab(Number(c)-1);return}
+    if (c==='f') {this.tab=2; this.logs.cycle(); return}
+    if (c==='l') {this.tab=this.tab===2 ? 0:2; return}
+    const dir = key.upArrow || key.leftArrow ? -1 : key.downArrow || key.rightArrow ? 1 : 0
+    const scroll = key.pageUp ? -1 : key.pageDown ? 1 : 0
+    if (this.tab>=4)return
+    if (this.tab===3) {
+      if (dir) this.languageIndex=(this.languageIndex+dir+languages.length)%languages.length
+      else if (key.home) this.languageIndex=0
+      else if (key.end) this.languageIndex=languages.length-1
+      else if (key.return) this.applyLanguage()
+      return
+    }
+    if (this.tab === 1) {
+      if (c==='w') {this.openTrialChat();return}
+      if (c==='k') {this.eligible=!this.eligible;this.historyIndex=this.historyStart=null;return}
+      const list = this.historyRows
+      const last = list.length-1
+      if (c==='b') {
+        const i=list.findIndex(row=>row[0]===this.study.preferred)
+        if (i>=0) {this.historyIndex=i; this.historyStart=null}
+        else this.notice=this.t('none')
+        return
+      }
+      if (!key.home && !key.end && !scroll && !dir) return
+      const pos = key.home ? 0 : key.end ? last : (this.historyIndex ?? last) + dir + scroll*this.page
+      this.historyIndex = pos >= last ? null : Math.max(0,pos)
+      if (key.home || this.historyIndex===null) this.historyStart=null
+      else if (this.historyStart!==null) this.historyStart=this.historyWindow(list.length).start
+    } else if (this.tab===2 || scroll || key.home || key.end || !this.options.length) {
+      if (scroll || dir || key.home || key.end) {
+        this.tab=2
+        this.logs.scroll(key.home ? -Infinity : key.end ? Infinity : dir+scroll*this.logs.page)
+      }
+    } else if (value === ' ' && this.question?.kind === 'checkbox') {
+      if (this.checked.has(this.index)) this.checked.delete(this.index)
+      else this.checked.add(this.index)
+    } else if (dir) this.index = (this.index+dir+this.options.length)%this.options.length
+  }
+  close() {
+    this.closing = true
+    this.tools.close()
+    this.monitor?.kill()
+    this.worker?.stdin.end()
+  }
+}

@@ -4,6 +4,7 @@
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, TypeAlias, cast
 
 import torch
@@ -29,7 +30,10 @@ from transformers.generation import (
 )
 
 from .config import QuantizationMethod, Settings
+from .layer_cache import is_oom
+from .gemma4_cpu_gpu import load_model
 from .system import empty_cache
+from .tui_bridge import send
 from .utils import Prompt, batchify, format_exception, print
 
 
@@ -141,9 +145,10 @@ class Model:
     # Whether the model's chat template accepts a system role (see __init__).
     supports_system_role: bool
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, defer_layer_cache: bool = False):
         self.settings = settings
         self.needs_reload = False
+        self.layer_stream = None
 
         self.revision_kwargs = {}
         if settings.model_commit is not None:
@@ -163,12 +168,21 @@ class Model:
         )
 
         # Multimodal models have a processor we'll want to save.
+        # For text-only modifications (ARA, abliteration), the processor is
+        # not strictly needed — only the tokenizer matters. If loading the
+        # processor fails (e.g. missing preprocessor_config.json for a model
+        # that has vision/audio sub-processors but we only do text work),
+        # gracefully skip it.
         self.processor = None
         if get_model_class(settings.model) == AutoModelForImageTextToText:
-            self.processor = AutoProcessor.from_pretrained(
-                settings.model,
-                **self.revision_kwargs,
-            )
+            try:
+                self.processor = AutoProcessor.from_pretrained(
+                    settings.model,
+                    **self.revision_kwargs,
+                )
+            except Exception as e:
+                print(f"[heretic] WARNING: Could not load processor ({e}).")
+                print(f"[heretic]         Continuing without processor (text-only mode).")
 
         # Fallback for tokenizers that don't declare a special pad token.
         if self.tokenizer.pad_token is None:
@@ -193,6 +207,24 @@ class Model:
 
         self.trusted_models = set()
 
+        if settings.device_map == "layer-stream":
+            from .layer_stream import LayerStream
+
+            if settings.quantization != QuantizationMethod.NONE or settings.dtypes != ["bfloat16"]:
+                raise ValueError("layer-stream expects unquantized BF16 weights.")
+            if len(settings.modifiers) != 1 or settings.modifiers[0].plugin not in {
+                "heretic.modifiers.layerwise_ara.LayerwiseARA",
+                "heretic.modifiers.staged_ara.StagedARA",
+            }:
+                raise ValueError("Use the LayerwiseARA or StagedARA modifier with layer-stream.")
+            self.layer_stream = LayerStream(
+                get_model_class(settings.model), settings, defer_cache=defer_layer_cache
+            )
+            self.model = self.layer_stream.net
+            self.dtype = self.layer_stream.dtype
+            print(f"* Streaming {len(self.get_layers())} decoder layers from local shards")
+            return
+
         for dtype in settings.dtypes:
             print(f"* Trying dtype [bold]{dtype}[/]...")
 
@@ -205,7 +237,8 @@ class Model:
                 if quantization_config is not None:
                     extra_kwargs["quantization_config"] = quantization_config
 
-                self.model = get_model_class(settings.model).from_pretrained(
+                self.model = load_model(
+                    get_model_class(settings.model),
                     settings.model,
                     dtype=dtype,
                     device_map=settings.device_map,
@@ -314,6 +347,9 @@ class Model:
         # self.peft_config is a LoraConfig object rather than a dictionary,
         # so the result is a PeftModel rather than a PeftMixedModel.
         self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
+        if self.layer_stream is not None:
+            self.layer_stream.bind_adapters(self)
+            self.model.eval()
 
         # PEFT initializes A randomly from the global RNG. B is zero, so this doesn't
         # change the model, but zeroing A too keeps saved adapters reproducible.
@@ -350,6 +386,8 @@ class Model:
         return None
 
     def get_merged_model(self) -> PreTrainedModel:
+        if self.layer_stream is not None:
+            raise RuntimeError("Use local streaming export for a merged model, or export the adapter.")
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
 
@@ -411,6 +449,17 @@ class Model:
         Returns True if the fast path was taken.
         """
 
+        if self.layer_stream is not None:
+            if self.layer_stream.store.root != Path(self.settings.model).resolve():
+                from .layer_stream import LayerStream
+
+                self.layer_stream.cache.clear()
+                self.layer_stream = LayerStream(get_model_class(self.settings.model), self.settings)
+                self.model = self.layer_stream.net
+                return False
+            self._zero_lora_weights()
+            return True
+
         # If a prior model load was interrupted/cancelled mid-process, self.model will be None.
         current_model = None
         if self.model is not None:
@@ -436,7 +485,8 @@ class Model:
         if quantization_config is not None:
             extra_kwargs["quantization_config"] = quantization_config
 
-        self.model = get_model_class(self.settings.model).from_pretrained(
+        self.model = load_model(
+            get_model_class(self.settings.model),
             self.settings.model,
             dtype=self.dtype,
             device_map=self.settings.device_map,
@@ -588,11 +638,7 @@ class Model:
             result.append({"role": "user", "content": "\n\n".join(pending)})
         return result
 
-    def generate(
-        self,
-        prompts: list[Prompt],
-        **kwargs: Any,
-    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+    def encode_prompts(self, prompts: list[Prompt]) -> BatchEncoding:
         chats = [
             self._apply_system_role(
                 [
@@ -623,21 +669,35 @@ class Model:
                 prompt + self.settings.response_prefix for prompt in chat_prompts
             ]
 
-        inputs = self.tokenizer(
+        return self.tokenizer(
             chat_prompts,
             return_tensors="pt",
             padding=True,
             return_token_type_ids=False,
-        ).to(self.model.device)
+        )
 
-        # FIXME: The type checker has been disabled here because of the extremely complex
-        #        interplay between different generate() signatures and dynamic delegation.
-        outputs = self.model.generate(
-            **inputs,
-            **kwargs,
-            pad_token_id=self.tokenizer.pad_token_id,
-            do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
-        )  # ty:ignore[call-non-callable]
+    def generate(
+        self,
+        prompts: list[Prompt],
+        **kwargs: Any,
+    ) -> tuple[BatchEncoding, GenerateDecoderOnlyOutput | LongTensor]:
+        device = self.layer_stream.device if self.layer_stream else self.model.device
+        while True:
+            try:
+                inputs = self.encode_prompts(prompts).to(device)
+                outputs = self.model.generate(
+                    **inputs,
+                    **kwargs,
+                    pad_token_id=self.tokenizer.pad_token_id,
+                    do_sample=False,  # Use greedy decoding to ensure deterministic outputs.
+                )  # ty:ignore[call-non-callable]
+                break
+            except (MemoryError, RuntimeError, OSError) as error:
+                if len(prompts) != 1 or self.layer_stream is None or not is_oom(error):
+                    raise
+                inputs = None
+            if not self.layer_stream.cache.recover("BF16 생성"):
+                raise MemoryError("Not enough memory to generate a single BF16 response.")
 
         return inputs, outputs
 
@@ -659,6 +719,28 @@ class Model:
             skip_special_tokens=skip_special_tokens,
         )
 
+    def _evaluation_batches(self, prompts: list[Prompt], evaluate: Callable):
+        """Retry only failed streamed batches, preserving prompt order and count."""
+        size = self.settings.batch_size
+        if size < 1:
+            raise ValueError("Choose a batch size before evaluation.")
+        offset = 0
+        while offset < len(prompts):
+            batch = prompts[offset : offset + size]
+            try:
+                result = evaluate(batch)
+            except (MemoryError, RuntimeError, OSError) as error:
+                if self.layer_stream is None or len(batch) == 1 or not is_oom(error):
+                    raise
+                size = len(batch) // 2
+                print(f"* CUDA memory limit at prompt {offset + 1}. Retrying with batch size {size}.")
+            else:
+                yield result
+                offset += len(batch)
+                continue
+            # Free the exception traceback and its references before retrying.
+            self.layer_stream.cache.recover("BF16 배치 평가")
+
     def get_responses_batched(
         self,
         prompts: list[Prompt],
@@ -666,13 +748,12 @@ class Model:
     ) -> list[str]:
         responses = []
 
-        for batch in batchify(prompts, self.settings.batch_size):
-            responses.extend(
-                self.get_responses(
-                    batch,
-                    skip_special_tokens=skip_special_tokens,
-                )
-            )
+        for result in self._evaluation_batches(
+            prompts, lambda batch: self.get_responses(batch, skip_special_tokens=skip_special_tokens)
+        ):
+            responses.extend(result)
+            if self.layer_stream is not None:
+                send("phase", text=f"BF16 응답 생성   {len(responses)}/{len(prompts)}문항")
 
         return responses
 
@@ -959,10 +1040,12 @@ class Model:
         return logits
 
     def get_logits_batched(self, prompts: list[Prompt]) -> Tensor:
-        logits = []
+        if self.layer_stream is not None:
+            from .layer_capture import layerwise_logits
 
-        for batch in batchify(prompts, self.settings.batch_size):
-            logits.append(self.get_logits(batch))
+            return layerwise_logits(self, prompts)
+
+        logits = list(self._evaluation_batches(prompts, self.get_logits))
 
         return torch.cat(logits, dim=0)
 
@@ -983,7 +1066,7 @@ class Model:
             chat_prompt,
             return_tensors="pt",
             return_token_type_ids=False,
-        ).to(self.model.device)
+        ).to(self.layer_stream.device if self.layer_stream else self.model.device)
 
         streamer = TextStreamer(
             # The TextStreamer constructor annotates this parameter with the AutoTokenizer

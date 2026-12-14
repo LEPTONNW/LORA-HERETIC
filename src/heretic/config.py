@@ -200,6 +200,17 @@ def _config_path() -> str:
     return path
 
 
+class LayerWeightCacheSettings(BaseModel, extra="forbid"):
+    """Local hardware policy. A missing cap uses available memory after reserves."""
+
+    ram_target_percent: int = Field(default=90, ge=1, le=100)
+    vram_target_percent: int = Field(default=90, ge=1, le=100)
+    oom_target_percent: int = Field(default=85, ge=1, le=100)
+    kl_activation_ram_mib: NonNegativeInt = 1024
+    ram_limit_mib: NonNegativeInt | None = None
+    vram_limit_mib: NonNegativeInt | None = None
+
+
 class Settings(BaseSettings):
     model: str = Field(description="Hugging Face model ID, or path to model on disk.")
 
@@ -267,6 +278,22 @@ class Settings(BaseSettings):
     device_map: str | dict[str, int | str] = Field(
         default="auto",
         description="Device map to pass to Accelerate when loading the model.",
+    )
+
+    trial_format: Literal["Q8_0", "NVFP4", "Q6_K", "Q4_K_M", "BF16"] | None = Field(
+        default=None,
+        description="Gemma 4 31B evaluation and merged export base. BF16 uses the original shards.",
+    )
+
+    trial_batch_size: NonNegativeInt = Field(
+        default=0, le=256,
+        description="Quantized sequences per batch (0 = auto). Independent of BF16 batch_size.",
+    )
+    layer_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+
+    layer_weight_cache: LayerWeightCacheSettings = Field(
+        default_factory=LayerWeightCacheSettings,
+        exclude=True,  # Honor the current machine and config when resuming a study.
     )
 
     max_memory: dict[str, str] | None = Field(
@@ -614,6 +641,24 @@ class Settings(BaseSettings):
         `exclude=True` (such as `save_directory`) are left out of serialized
         settings, so they are taken from `current`.
         """
+        # Read the effective settings from the most recent journal record.
+        # Older studies predate the unified format and batch fields.
+        values = values.copy()
+        nvfp4 = values.pop("trial_nvfp4", False)
+        q4 = values.pop("trial_q4", False)
+        nv_batch = values.pop("nvfp4_batch_size", 0)
+        q4_batch = values.pop("q4_batch_size", 0)
+        if "trial_format" not in values:
+            if nvfp4 and q4:
+                raise ValueError("Ambiguous trial format in the selected checkpoint.")
+            if nvfp4:
+                values.update(trial_format="NVFP4", trial_batch_size=nv_batch)
+            elif q4:
+                if not q4_batch and values.get("response_prefix") is not None:
+                    q4_batch = min(8, values.get("batch_size") or 8)
+                values.update(trial_format="Q4_K_M", trial_batch_size=q4_batch)
+            elif values.get("device_map") == "layer-stream":
+                values.update(trial_format="BF16", trial_batch_size=0)
         excluded = {
             name: getattr(current, name)
             for name, field in cls.model_fields.items()

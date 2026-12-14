@@ -1,0 +1,218 @@
+"""Port of the original 31B exporter. Stream one selected profile from indexed BF16."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+import shutil
+
+from iq31 import *
+from native31 import EXTRA, encode_xs, encoder, importance, library
+from heretic.quantization import TARGETS, RCO, MODELSIZE, MATRIXSIZE
+from heretic.trial_gguf import _attach, write_base
+
+
+def report(done, total):
+    print(f"GGUF {100*done/max(total,1):.1f}% · {done/2**30:.2f} / {total/2**30:.2f} GiB", flush=True)
+
+
+def prepare(profile, name, target, plan=None):
+    if plan is None:
+        plan = json.loads((work/f'plan-{profile}.json').read_bytes())
+    if plan['profile'] != profile or plan['target'] != TARGETS[profile]:
+        raise ValueError("잘못된 배분 계획입니다.")
+    model = Gemma4Model(cfg, gguf.LlamaFileType.MOSTLY_BF16, target, model_name=name,
+                        hparams=json.loads((cfg/'config.json').read_bytes()))
+    model.prepare_tensors()
+    model.prepare_metadata(vocab_only=False)
+    writer = model.gguf_writer
+    tensors, = writer.tensors
+    source = {}
+    for k in hdr:
+        if not k.startswith(pre):
+            continue
+        filtered = model._source_tensor_names[k]
+        key = model.map_tensor_name(filtered)
+        if model.norm_shift(filtered) != 0 or key in source:
+            raise ValueError(k)
+        source[key] = k
+    if set(tensors) != set(source) | {'rope_freqs.weight'} or len(source) != 832:
+        raise ValueError("Unexpected Gemma 4 tensor mapping.")
+    writer.kv_data[0]['general.file_type'].value = int(getattr(gguf.LlamaFileType,'MOSTLY_'+profile))
+    writer.add_string('gsq.source_signature',store.signature)
+    writer.add_string('gsq.method','Activation-weighted lattice refinement and projection sensitivity')
+    writer.add_string('rco.method','Projected assignment with exact byte-budget DP')
+    writer.add_float32('rco.text_bpw',plan['payload_bpw'])
+    for key, original in source.items():
+        t = tensors[key]
+        if tuple(t.shape) != store.entries[original].shape:
+            raise ValueError(key)
+        if t.dtype == Q.F32 and original not in plan['plan']:
+            continue
+        if t.dtype != Q.BF16 or len(t.shape) != 2:
+            raise ValueError(original)
+        t.dtype = Q[plan['plan'][original]]
+        block, size = gguf.GGML_QUANT_SIZES[t.dtype]
+        if t.shape[-1] % block:
+            raise ValueError(key)
+        t.nbytes = math.prod(t.shape)//block*size
+    if sum(t.nbytes for t in tensors.values()) != plan['bytes']:
+        raise ValueError("배분 계획과 실제 저장 크기가 다릅니다.")
+    return writer, source, plan
+
+
+def write_native(file, pool, reader, rows, cols, kind, h):
+    weights = importance(h)
+    if kind in (Q.IQ2_XS, Q.IQ3_XXS):
+        for start in range(0, rows, 1024):
+            count = min(1024, rows-start)
+            buf = reader.read(count*cols*2)
+            if len(buf) != count*cols*2:
+                raise EOFError("XS matrix")
+            file.write(encode_xs(buf, count, cols, kind, weights))
+        return
+    convert = encoder(kind)
+    block = max(1,min(2**21//cols, math.ceil(rows/10)))
+    while rows:
+        jobs = []
+        for _ in range(10):
+            if not rows:
+                break
+            count = min(block, rows)
+            jobs.append(pool.submit(convert,reader.read(count*cols*2),count,cols,kind,1,weights))
+            rows -= count
+        for job in jobs:
+            file.write(job.result())
+
+
+def write_lattice(file, reader, entry, kind, axes):
+    x,h,z = axes
+    rows,cols = entry.shape
+    totals = torch.zeros(6,device=dev,dtype=torch.float64)
+    for start in range(0,rows,1024):
+        count = min(1024,rows-start)
+        buf = bytearray(reader.read(count*cols*2))
+        chunk = torch.frombuffer(buf,dtype=bf).reshape(count,cols).to(dev)
+        w = chunk.float()
+        y,raw,stats = cand(w,h,z,kind)
+        if start == 0:
+            unpack_check(raw,y,kind)
+        file.write(raw.cpu().numpy())
+        if stats is not None:
+            totals[:4] += stats
+        totals[4] += (x[SAMPLES:]@(y-w).to(bf).T).float().square().sum()
+        totals[5] += (x[SAMPLES:]@chunk.T).float().square().sum()
+    before,after,nrows,ncodes,numer,denom = totals.tolist()
+    if not math.isfinite(after+numer+denom) or denom <= 0 or after > before*1.000001:
+        raise ValueError("GSQ reconstruction error check failed.")
+    return dict(initial=before,final=after,rows=int(nrows),codes=int(ncodes),validation_nmse=numer/denom)
+
+
+@torch.inference_mode()
+def write_mix(file, profile, name, *, plan=None, reuse=None):
+    writer, source, plan = prepare(profile,name,Path(file.name),plan)
+    shared = {} if reuse is None else {t.name:t for t in gguf.GGUFReader(reuse).tensors}
+    if shutil.disk_usage(work).free < plan['bytes'] + 64*2**20:
+        raise OSError("Not enough free space for GGUF.")
+    _attach(writer,file,WriterState)
+    writer.write_ti_data_to_file()
+    writer.write_padding(file,file.tell())
+    start = file.tell()
+    last = 0
+    current = None
+    audit = {}
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        for key,t in writer.tensors[0].items():
+            pos = file.tell()
+            # The second assignment only needs new codes for changed formats.
+            # Copy after row refinement, so all common tensors are byte-identical.
+            previous = shared.get(key)
+            if previous is not None and previous.tensor_type == t.dtype and previous.n_bytes == t.nbytes:
+                raw = memoryview(previous.data).cast('B')
+                for offset in range(0,len(raw),32*2**20):
+                    file.write(raw[offset:offset+32*2**20])
+                del raw
+            elif key == 'rope_freqs.weight':
+                file.write(np.asarray(t.tensor,dtype='<f4').tobytes())
+            else:
+                orig = source[key]
+                entry = store.entries[orig]
+                if t.dtype == Q.F32:
+                    file.write(read(orig,'cpu').float().numpy())
+                else:
+                    i = 60 if orig==pre+'embed_tokens.weight' else int(orig.split('.')[3])
+                    if i != current:
+                        current = i
+                        cache = {}
+                        act = get_act(i)
+                    tag = slot(orig)
+                    if tag not in cache:
+                        cache[tag] = imp_x(act,tag)
+                    torch.cuda.manual_seed(int(hashlib.sha256(orig.encode()).hexdigest()[:8],16))
+                    with entry.reader() as reader:
+                        reader.seek(entry.offset)
+                        if t.dtype in EXTRA:
+                            write_native(file,pool,reader,*entry.shape,t.dtype,cache[tag][1])
+                        else:
+                            audit[key] = write_lattice(file,reader,entry,t.dtype,cache[tag])
+            if file.tell()-pos != t.nbytes:
+                raise IOError(f"Incomplete {key}")
+            writer.write_padding(file,t.nbytes)
+            if time.monotonic()-last >= 1:
+                report(file.tell()-start,plan['bytes'])
+                last = time.monotonic()
+    suffix = "-alternative" if reuse is not None else ""
+    savejson(work/f'errors-{profile}{suffix}.json',audit)
+    report(plan['bytes'],plan['bytes'])
+
+
+def inspect(path, profile):
+    reader = gguf.GGUFReader(path)
+    types = Counter()
+    layers = [0]*61
+    matrices = payload = elements = 0
+    names = {}
+    scales = {}
+    for t in reader.tensors:
+        kind = t.tensor_type
+        types[kind.name] += 1
+        if t.name.endswith('.scale'):
+            scales[t.name] = float(t.data[0])
+            if not math.isfinite(scales[t.name]) or scales[t.name] <= 0:
+                raise ValueError(t.name)
+        else:
+            elements += int(t.n_elements)
+            payload += int(t.n_bytes)
+        if kind != Q.F32:
+            matrices += int(t.n_bytes)
+            names[t.name] = kind.name
+        idx = int(t.name.split('.')[1]) if t.name.startswith("blk.") else 60
+        layers[idx] += int(t.n_bytes)
+        if t.name == 'token_embd.weight':
+            lookup = int(t.n_bytes)
+    if len(names)!=411 or elements!=MODELSIZE or len(reader.tensors)!=(1244 if profile=='NVFP4' else 833):
+        raise ValueError("Unexpected exported GGUF layout.")
+    if profile == 'NVFP4':
+        if (types['NVFP4'] != 411 or scales.get('token_embd.scale')!=1 or
+                set(scales)!={n.removesuffix('.weight')+'.scale' for n in names}):
+            raise ValueError("Invalid NVFP4 tied embedding or scale table.")
+    matrix_bpw = 8*matrices/MATRIXSIZE
+    payload_bpw = 8*payload/elements
+    actual = payload_bpw if profile in RCO else matrix_bpw
+    target = TARGETS.get(profile)
+    if target is not None and abs(actual-target) >= .001:
+        raise ValueError(f"{profile} BPW {actual} ≠ {target}")
+    print(f"{profile} · {actual:.5f} bpw · matrices {matrix_bpw:.5f} · payload {payload_bpw:.5f}")
+    size = os.fstat(path.fileno()).st_size if hasattr(path,"fileno") else path.stat().st_size
+    return dict(target_bpw=target,actual_bpw=actual,matrix_bpw=matrix_bpw,payload_bpw=payload_bpw,
+                file_bpw=8*size/elements,types=dict(types),plan=names,
+                layer_bytes=layers,lookup=lookup)
+
+
+def write_candidate(file, profile, name, *, plan=None, reuse=None):
+    if profile in RCO:
+        write_mix(file,profile,name,plan=plan,reuse=reuse)
+    else:
+        stream = SimpleNamespace(store=store,layers=range(60),cache=SimpleNamespace(safe_mode=False))
+        write_base(stream,library(),file,profile,progress=report,export_name=name)
+    file.flush()
+    os.fsync(file.fileno())
+    return inspect(file,profile)

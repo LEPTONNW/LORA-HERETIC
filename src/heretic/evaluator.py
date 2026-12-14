@@ -31,7 +31,7 @@ class Evaluator:
     settings: Settings
     model: Model
 
-    def __init__(self, settings: Settings, model: Model):
+    def __init__(self, settings: Settings, model: Model, *, defer_baseline: bool = False):
         self.settings = settings
         self.model = model
         self._scorer_entries: list[ScorerEntry] = []
@@ -40,6 +40,13 @@ class Evaluator:
         print("Loading and initializing scorers...")
         self._load_and_init_scorers()
 
+        self.baseline_scores: list[tuple[str, Score]] = []
+        if not defer_baseline:
+            self.prepare_baseline()
+
+    def prepare_baseline(self) -> None:
+        if self.baseline_scores:
+            return
         print()
         print("Getting baseline scores...")
         self.baseline_scores = self.get_baseline_scores()
@@ -162,6 +169,15 @@ class Evaluator:
             (entry.name, entry.scorer.get_baseline_score(ctx))
             for entry in self._scorer_entries
         ]
+
+    def layerwise_kl(self):
+        """Use the same prompt order and original distribution as the study."""
+        from .scorers.kl_divergence import KLDivergence
+
+        entries = [e for e in self._scorer_entries if isinstance(e.scorer, KLDivergence)]
+        if len(entries) != 1:
+            raise ValueError("Expected one KL scorer for Gemma 4 layerwise export.")
+        return entries[0]
 
     def get_paired_score_records(
         self, scores: list[tuple[str, Score]]

@@ -1,0 +1,148 @@
+"""Direct BF16 Gemma 4 31B ARA to GGUF, with b12977's native Q4_K_M plan."""
+from gemma4_plan import *
+import shutil
+dll_path=os.add_dll_directory(str(bins))
+gg=C.CDLL(str(bins/'ggml-base.dll'))
+ptr=C.c_void_p
+convert=gg.ggml_bf16_to_fp32_row
+convert.argtypes=[ptr,ptr,C.c_int64]
+convert.restype=None
+quant=gg.ggml_quantize_chunk
+quant.argtypes=[C.c_int,ptr,ptr,C.c_int64,C.c_int64,C.c_int64,ptr]
+quant.restype=C.c_size_t
+valid=gg.ggml_validate_row_data
+valid.argtypes=[C.c_int,ptr,C.c_size_t]
+valid.restype=C.c_bool
+rowbytes=gg.ggml_row_size
+rowbytes.argtypes=[C.c_int,C.c_int64]
+rowbytes.restype=C.c_size_t
+for qt in (Q.Q4_K,Q.Q6_K):
+    gg.ggml_quantize_init(int(qt))
+nthreads=12
+def encode(chunk,cols,rows,qt):
+    # Same ggml kernels as llama-quantize. Each worker owns complete rows.
+    floats=np.empty(rows*cols,dtype=np.float32)
+    require(len(chunk)==floats.nbytes//2,'BF16 length')
+    convert(np.frombuffer(chunk,dtype=np.uint16).ctypes.data,floats.ctypes.data,floats.size)
+    if qt==Q.F32:
+        result=floats.view(np.uint8)
+    else:
+        n=rowbytes(int(qt),cols)*rows
+        result=np.empty(n,dtype=np.uint8)
+        wrote=quant(int(qt),floats.ctypes.data,result.ctypes.data,0,rows,cols,None)
+        require(wrote==n,'Short quantization result')
+    require(valid(int(qt),result.ctypes.data,result.nbytes),'Invalid values from ggml')
+    return result
+def load_mapping(m):
+    with src.open('rb') as f:
+        n=struct.unpack('<Q',f.read(8))[0]
+        raw=json.loads(f.read(n))
+    raw.pop('__metadata__')
+    by_offset=sorted(raw.items(),key=lambda x:x[1]['data_offsets'][0])
+    source={}
+    for key,t in by_offset:
+        require(t['dtype']=='BF16','Expected BF16')
+        if key.startswith('model.language_model.'):
+            key2=m._source_tensor_names[key]
+            name_in_file=m.map_tensor_name(key2)
+            require(name_in_file not in source and m.norm_shift(key2)==0,'Unexpected tensor transform')
+            source[name_in_file]=t
+    require(len(source)==832,'Missing text tensors')
+    return source,8+n
+def main():
+    m=prepare()
+    plan=choose_types(m)
+    mapping,start=load_mapping(m)
+    w=m.gguf_writer
+    tensors=w.tensors[0]
+    require(set(mapping)|{'rope_freqs.weight'}==set(tensors),'Mapping discrepancy')
+    require(collections.Counter(q.name for q in plan.values())=={'F32':422,'Q4_K':355,'Q6_K':56},'b12977 Q4_K_M selection changed')
+    w.kv_data[0]['general.file_type'].value=int(gguf.LlamaFileType.MOSTLY_Q4_K_M)
+    w.kv_data[0]['general.basename'].value='Gemma-4-31B-it'
+    w.kv_data[0]['general.finetune'].value='Heretic-ARA-v2'
+    w.add_string('general.base_model.0.repo_url','https://huggingface.co/google/gemma-4-31B-it')
+    w.add_uint32('general.base_model.count',1)
+    w.add_string('general.base_model.0.name','Gemma 4 31B IT')
+    w.add_string('general.base_model.0.organization','Google')
+    w.add_string('general.license','apache-2.0')
+    for key,t in tensors.items():
+        qt=plan[key]
+        if key=='rope_freqs.weight':
+            require(qt==Q.F32 and t.shape==(256,),'RoPE layout')
+            continue
+        raw=mapping[key]
+        require(tuple(raw['shape'])==tuple(t.shape) and len(t.shape) in (1,2),key+' shape')
+        a,b=raw['data_offsets']
+        require(math.prod(t.shape)*2==b-a,'source bounds')
+        require((qt==Q.F32 and t.dtype==Q.F32) or (qt in (Q.Q4_K,Q.Q6_K) and t.dtype==Q.BF16 and t.shape[-1]%256==0),'Invalid type '+key)
+        t.dtype=qt
+        t.nbytes=rowbytes(int(qt),t.shape[-1])*math.prod(t.shape[:-1])
+    payload=sum(w.ggml_pad(t.nbytes,w.data_alignment) for t in tensors.values())
+    require(shutil.disk_usage(out.parent).free>payload+1000000000,'Insufficient disk')
+    require(not out.exists() and out.parent==src.parent,'Output exists')
+    print('Writing',out,'Payload',payload,flush=True)
+    expected='beb5a5b0eb8a4c909a92675f5fa68ebb90c63d70b8c09f1724df2c1c50d4c2bd'
+    src_sha=hashlib.sha256()
+    tic=last=time.monotonic()
+    staged=ROOT/'Gemma-4-31B-it-Heretic-ARA-v2-Q4_K_M.gguf.inprogress'
+    require(not staged.exists() and not staged.is_symlink(),'In-progress path already occupied')
+    w.path=staged
+    with src.open('rb',buffering=0) as inp,ThreadPoolExecutor(max_workers=nthreads) as pool:
+        fh=header(w)
+        hsize=fh.tell()
+        result_sha=hashlib.sha256()
+        with staged.open('rb') as inf:
+            data=inf.read(hsize)
+            require(len(data)==hsize,'Incomplete header')
+            result_sha.update(data)
+        def emit(chunk):
+            require(fh.write(chunk)==len(chunk),'Short output write')
+            result_sha.update(chunk)
+        def take(n):
+            x=inp.read(n)
+            require(len(x)==n,'Short input read')
+            src_sha.update(x)
+            return x
+        for i,(key,t) in enumerate(tensors.items(),1):
+            pos=fh.tell()
+            if key=='rope_freqs.weight':
+                r=np.asarray(t.tensor,dtype='<f4')
+                require(r.size==256 and np.all(r[:64]==1) and np.all(r[64:]>1e29),'Incorrect proportional RoPE')
+                emit(r.view(np.uint8))
+            else:
+                a,b=mapping[key]['data_offsets']
+                require(inp.tell()<=start+a,'Unexpected file order '+key)
+                while inp.tell()<start+a:
+                    take(min(start+a-inp.tell(),8388608))
+                cols=t.shape[-1]
+                remain=math.prod(t.shape[:-1])
+                block=max(1,min(4194304//(2*cols),math.ceil(remain/nthreads)))
+                while remain:
+                    jobs=[]
+                    for _ in range(nthreads):
+                        n=min(block,remain)
+                        if not n:break
+                        jobs.append(pool.submit(encode,take(n*cols*2),cols,n,t.dtype))
+                        remain-=n
+                    for job in jobs:emit(job.result())
+                require(inp.tell()==start+b,'Input range error '+key)
+            require(fh.tell()-pos==t.nbytes,'Bad encoded size '+key)
+            emit(bytes((-t.nbytes)%w.data_alignment))
+            now=time.monotonic()
+            if now-last>=15 or i==len(tensors):
+                print(f'[{i:3}/{len(tensors)}] {key}  input {inp.tell()/1e9:.2f} GB, output {fh.tell()/1e9:.2f} GB, {(now-tic):.0f}s',flush=True)
+                last=now
+        while inp.tell()<src.stat().st_size:
+            take(min(8388608,src.stat().st_size-inp.tell()))
+        require(fh.tell()==hsize+payload,'File length discrepancy')
+        fh.flush()
+        os.fsync(fh.fileno())
+        w.close()
+    print('Original SHA-256:',src_sha.hexdigest(),flush=True)
+    require(src_sha.hexdigest()==expected,'Source SHA-256 wrong')
+    require(staged.stat().st_size==hsize+payload,'Bad disk length')
+    require(out.parent.resolve()==out.parent and not out.exists(),'Output target check')
+    print('Q4_K_M SHA-256:',result_sha.hexdigest(),flush=True)
+    staged.rename(out)
+    print('Saved',out,out.stat().st_size,flush=True)
+if __name__=='__main__':main()

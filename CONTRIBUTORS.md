@@ -1,0 +1,40 @@
+# 기여자와 출처
+
+## 1. [p-e-w](https://github.com/p-e-w) · Philipp Emanuel Weidmann
+
+**Heretic 원작자이자 이 프로젝트의 기반을 만든 첫 번째 기여자다.** LORA HERETIC은 [p-e-w/heretic](https://github.com/p-e-w/heretic)의 소스를 가져와 수정한 독립 파생 프로젝트다. 모델 수정 인터페이스, ARA, 자동 탐색, 평가와 저장의 기반을 제공한 원작자와 [Heretic 기여자들](https://github.com/p-e-w/heretic/graphs/contributors)에게 감사드린다.
+
+- [출발점이 된 Heretic 2.1.0 소스](https://github.com/p-e-w/heretic/tree/4f89482c0d63f2552a582215939910f9f45a3e5f) · [원본 README](https://github.com/p-e-w/heretic/blob/4f89482c0d63f2552a582215939910f9f45a3e5f/README.md) · [원본 라이선스](https://github.com/p-e-w/heretic/blob/4f89482c0d63f2552a582215939910f9f45a3e5f/LICENSE)
+- Copyright © 2025–2026 Philipp Emanuel Weidmann and contributors. 원본 소스의 저작권 고지와 Git 이력을 유지했다.
+
+## 2. 연구와 구현에 기여한 프로젝트
+
+| 출처 | 기여한 내용 |
+| --- | --- |
+| [IST-DASLab / GSQ](https://github.com/IST-DASLab/GSQ) | Gumbel-Softmax를 이용한 저비트 양자화 연구. [GSQ 논문](https://arxiv.org/abs/2604.18556)의 저자는 Alireza Dadgarnia, Soroush Tabesh, Mahdi Nikdan, Michael Helcig, Eldar Kurtic, Maximilian Kleinegger, Dan Alistarh다. |
+| [IST-DASLab / RCO](https://github.com/IST-DASLab/RCO) | 제약된 비트 예산에서 배분을 최적화하는 연구. [RCO 논문](https://arxiv.org/abs/2605.00649)의 저자는 Michael Helcig와 Dan Alistarh다. |
+| [Georgi Gerganov](https://github.com/ggerganov)와 [llama.cpp 기여자들](https://github.com/ggml-org/llama.cpp/graphs/contributors) | GGML, GGUF, Gemma 변환기 및 CPU·CUDA 추론. 이 버전의 기준은 [b12977](https://github.com/ggml-org/llama.cpp/releases/tag/b12977)과 [해당 소스](https://github.com/ggml-org/llama.cpp/tree/1579b02545274244eb159d204218d8dfab37baf0)다. [MIT 고지](docs/LICENSE-llama.cpp)를 함께 제공한다. |
+| [OpenAI Codex](https://openai.com/codex/) | 소프트웨어 개발 도구로서 구현, 문제 분석, 코드 정리와 문서 작성을 보조했다. |
+
+[Gemma 4 31B 양자화 코드](양자화도구/gsq31/)는 위 연구를 참고해 이 프로젝트의 행렬 표본 측정, GGML 블록 및 용량 제약에 맞게 구성했다. 이 저장소의 실험 수치는 LORA HERETIC에서 측정했다. 연구 및 도구 출처의 표시는 해당 저자들의 직접 참여나 보증을 의미하지 않는다.
+
+## 3. LORA HERETIC 개발과 실험
+
+[LEPTONNW](https://github.com/LEPTONNW) · [RoundRobin237](https://huggingface.co/RoundRobin237)
+
+Windows용 레이어별 처리 방식과 평가 절차를 설계하고 RTX 5090 Laptop에서 Gemma 4 31B IT 탐색, 양자화와 웹 채팅을 진행했다.
+
+**2026-12-14 변경 고지** · Heretic 2.1.0에 레이어별 가중치 로딩과 4단계 ARA 탐색, 양자화된 평가 모델과 병합 저장, Ink TUI, GGUF 민감도 측정·재양자화, Spring Boot 채팅과 네이티브 모듈 빌드 기능을 추가했다. 공개판에는 GPU 선택 설정과 데이터·도구 준비 스크립트를 포함했다. 기존 프로그램과 이 파생판의 소스는 [GNU AGPL v3.0 또는 이후 버전](LICENSE)에 따라 배포한다.
+
+## 4. 데이터와 웹 라이브러리
+
+| 출처 | 사용 범위 |
+| --- | --- |
+| [Google Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) | 실험에 사용한 원본 모델. 모델 파일은 별도로 준비한다. |
+| [mlabonne/harmless_alpaca](https://huggingface.co/datasets/mlabonne/harmless_alpaca) | 보정, 배치 탐색과 첫 토큰 KL 평가 |
+| [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors) | 보정과 거부율 평가의 앞 100문항 |
+| [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | [XSTest](https://arxiv.org/abs/2308.01263)에서 선별한 214문항. Paul Röttger, Hannah Rose Kirk, Bertie Vidgen, Giuseppe Attanasio, Federico Bianchi, Dirk Hovy의 연구를 기반으로 한다. |
+| [markdown-it](https://github.com/markdown-it/markdown-it) | 채팅의 Markdown 렌더링 · [MIT 고지](trial-chat/src/main/resources/static/vendor/markdown-it-15.0.3/LICENSE) |
+| [highlight.js](https://github.com/highlightjs/highlight.js) | 코드 구문 강조 · [BSD 고지](trial-chat/src/main/resources/static/vendor/highlight-11.12.0/LICENSE) |
+
+[평가 파일 준비](prepare_windows.py)는 공개 데이터셋에서 지정 열을 골라 양끝 공백을 정리한 뒤 순서대로 결합한다. 원문 데이터셋과 모델 및 외부 라이브러리에는 각 출처의 이용 조건이 적용된다.

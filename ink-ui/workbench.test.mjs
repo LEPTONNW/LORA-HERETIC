@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {EventEmitter} from 'node:events'
+import {PassThrough} from 'node:stream'
+import {Session} from './session.mjs'
+import {Screen,tabAt} from './view.mjs'
+import {languages,translator} from './i18n.mjs'
+
+function session(){
+  const ui=new Session()
+  ui.tools.refresh=async()=>{}
+  ui.stats={sources:[{name:'Trial-096',folder:'output'},{name:'Gemma4',folder:'models'}],
+    formats:[{profile:'Q4_K_M',bpw:4.85,sub:'Q4',rco:true},{profile:'NVFP4',bpw:4.5,sub:'NVFP4'}],
+    ggufs:[{id:'f'.repeat(32),name:'Model',profile:'Q4_K_M',size:1024**3}]}
+  ui.tools.sync()
+  ui.ready=true
+  return ui
+}
+
+function launcher(){
+  const child=new EventEmitter()
+  child.stdin=new PassThrough()
+  for(const name of ['stdout','stderr']){
+    child[name]=new PassThrough()
+    child[name].unref=()=>{child[name].unreferenced=true}
+  }
+  return child
+}
+
+test('server start unlocks on PowerShell exit while Java holds its pipes',async()=>{
+  const ui=session(), tool=ui.tools, launches=[]
+  tool.launchWeb=args=>{
+    const child=launcher()
+    launches.push({args,child})
+    return child
+  }
+  tool.refresh=async()=>{tool.server.online=true}
+  const start=tool.web('start')
+  assert.equal(tool.pending,'start')
+  await tool.web('open')
+  assert.equal(launches.length,1)
+  const first=launches[0].child
+  assert.ok(launches[0].args.includes('-NoBrowser'))
+  first.emit('exit',0)
+  await start
+  assert.equal(tool.pending,'')
+  assert.equal(ui.openingChat,false)
+  assert.equal(ui.notice,ui.t('chatAlive'))
+  assert.ok(tool.server.online && first.stdout.unreferenced && first.stderr.unreferenced)
+  tool.fileId=tool.files[0].id
+  const open=tool.web('open')
+  assert.deepEqual(launches[1].args.slice(-2),['-Gguf',tool.fileId])
+  first.emit('close',0)
+  assert.equal(tool.pending,'open')
+  launches[1].child.emit('exit',0)
+  await open
+  const stop=tool.web('stop')
+  assert.ok(launches[2].args.includes('-StopServer'))
+  launches[2].child.emit('exit',0)
+  await stop
+  assert.equal(ui.notice,ui.t('chatIdle'))
+})
+
+test('failed server launch releases controls even if no exit is emitted',async()=>{
+  const ui=session(), tool=ui.tools
+  for(const event of ['error','exit']){
+    const child=launcher()
+    tool.launchWeb=()=>child
+    const start=tool.web('start')
+    child.emit(event,event==='error'?new Error('spawn failed'):1)
+    await start
+    assert.equal(tool.pending,'')
+    assert.equal(ui.openingChat,false)
+    assert.equal(ui.notice,ui.t('qFailed'))
+  }
+})
+
+test('six mouse regions fit in every supported language and viewport',()=>{
+  const ui=session()
+  for(const lang of languages){
+    ui.language=lang
+    ui.t=translator(lang)
+    for(const columns of [59,66,74,80,101,140,210]){
+      for(const rows of [15,22,48]){
+        for(const n of [4,5]){
+          ui.setTab(n)
+          const tree=Screen({ui,columns,rows})
+          const lines=tree.props.children
+          assert.equal(lines.length,rows-1)
+          const y=lines.findIndex(r=>r.props.data.spans.some(s=>s.text.includes('1') && s.fill==='#54DFC2' ||
+              s.fill==='#54DFC2' && s.text.trim().startsWith(String(n+1))))+1
+          const visible=new Set()
+          for(let x=1;x<columns;x++){
+            const hit=tabAt(ui,columns,rows,x,y)
+            if(hit>=0)visible.add(hit)
+          }
+          assert.deepEqual([...visible],[0,1,2,3,4,5],lang+' '+columns+'x'+rows)
+        }
+      }
+    }
+  }
+})
+
+test('keyboard selection, name editing and stop confirmation never launch a job by accident',()=>{
+  const ui=session()
+  const calls=[]
+  ui.tools.web=(...args)=>calls.push(args)
+  ui.tools.quant=measure=>calls.push(['quant',measure])
+  const key=(value='',opts={})=>ui.input(value,opts,()=>assert.fail('premature exit'))
+  const press=name=>key('',{[name]:true})
+  key('5')
+  press('rightArrow')
+  assert.equal(ui.tools.sourcePath,'models')
+  press('downArrow')
+  press('rightArrow')
+  assert.equal(ui.tools.format,'NVFP4')
+  press('downArrow')
+  press('return')
+  key('u',{ctrl:true})
+  key('Trial 56')
+  press('return')
+  assert.equal(ui.tools.name,'Trial 56')
+  press('downArrow')
+  press('return')
+  press('downArrow')
+  press('return')
+  assert.deepEqual(calls,[['quant',true],['quant',false]])
+  press('tab')
+  assert.equal(ui.tab,5)
+  press('rightArrow')
+  assert.equal(ui.tools.file.name,'Model')
+  for(let j=0;j<3;j++){press('downArrow');press('return')}
+  assert.deepEqual(calls.slice(2),[['start'],['open']])
+  ui.tools.server.online=true
+  press('return')
+  press('escape')
+  assert.equal(calls.length,4)
+  press('return')
+  press('return')
+  assert.deepEqual(calls.at(-1),['stop'])
+  press('tab')
+  assert.equal(ui.tab,0)
+  key('',{tab:true,shift:true})
+  assert.equal(ui.tab,5)
+})

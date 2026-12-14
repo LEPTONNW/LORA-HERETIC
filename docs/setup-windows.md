@@ -11,6 +11,8 @@
 
 이미 `Heretic_TUI.bat`을 열었다면 화면에 표시된 프로젝트 경로와 누락 항목을 확인한다. 같은 PC에 다른 사본이 있어도 현재 실행한 폴더를 기준으로 검사한다.
 
+이전 버전에서 한글 경로 때문에 `UnicodeDecodeError` 또는 `계속하려면 아무 키나 누르십시오`만 보였다면 최신 버전의 `Heretic_TUI.bat`을 다시 연다. 실행기가 Python 3.11의 패키지 초기화 전에 이 프로젝트의 `heretic_llm.pth` 경로를 상대 경로로 바꾼다. 기존 `.venv`를 그대로 사용할 수 있다.
+
 | 표시된 경로 | 해결 방법 |
 | --- | --- |
 | Python 3.11 x64 | Windows용 64비트 Python 3.11을 설치하고 실행기를 다시 연다. |
@@ -47,7 +49,7 @@ py -3.11 -m venv .venv
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --index-url https://download.pytorch.org/whl/cu132
-.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -I -S -X utf8 .\prepare_windows.py --startup
 ```
 
 프로젝트를 편집 가능한 상태로 설치하면 `heretic-llm` 패키지 메타데이터와 현재 폴더의 소스가 연결된다. 배치 파일은 프로젝트 안의 `.venv\Scripts\python.exe`를 사용한다. 기존 Heretic과 가상환경을 분리한다.

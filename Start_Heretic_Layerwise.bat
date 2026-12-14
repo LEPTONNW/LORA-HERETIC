@@ -47,25 +47,25 @@ set "PYTHON_MANAGER_AUTOMATIC_INSTALL=false"
 set "PROBE=import sys; sys.exit(0 if sys.implementation.name=='cpython' and sys.version_info[:2]==(3,11) and sys.maxsize.bit_length()==63 else 1)"
 set "BASE_PY="
 if exist "%PY%" (
-    "%PY%" -I -c "%PROBE%" >nul 2>nul
+    "%PY%" -I -S -c "%PROBE%" >nul 2>nul
     if not errorlevel 1 set "BASE_PY=%PY%"
 )
 if defined BASE_PY goto :prepare
 where.exe py.exe >nul 2>nul
 if not errorlevel 1 (
-    py.exe -3.11 -I -c "%PROBE%" >nul 2>nul
+    py.exe -3.11 -I -S -c "%PROBE%" >nul 2>nul
     if not errorlevel 1 goto :prepare_launcher
 )
 for %%P in ("%LocalAppData%\Programs\Python\Python311\python.exe" "%ProgramFiles%\Python311\python.exe") do (
     if not defined BASE_PY if exist "%%~P" (
-        "%%~P" -I -c "%PROBE%" >nul 2>nul
+        "%%~P" -I -S -c "%PROBE%" >nul 2>nul
         if not errorlevel 1 set "BASE_PY=%%~P"
     )
 )
 if defined BASE_PY goto :prepare
 for /f "delims=" %%P in ('where.exe python.exe python3.exe 2^>nul ^| findstr.exe /i /v /l /c:"\Microsoft\WindowsApps\python"') do (
     if not defined BASE_PY (
-        "%%P" -I -c "%PROBE%" >nul 2>nul
+        "%%P" -I -S -c "%PROBE%" >nul 2>nul
         if not errorlevel 1 set "BASE_PY=%%P"
     )
 )
@@ -75,16 +75,15 @@ echo [!] Python 3.11 x64 is required. Install it and reopen Heretic_TUI.bat.
 echo     Python 3.11 64비트를 찾지 못했습니다. Python을 설치한 뒤 Heretic_TUI.bat을 다시 여세요.
 echo     https://www.python.org/downloads/windows/
 echo(
-if defined PREVIOUS_CP chcp %PREVIOUS_CP% >nul
-goto :failed
+goto :setup_pause
 
 :prepare_launcher
-py.exe -3.11 -I -X utf8 -u "%CD%\prepare_windows.py" --startup
+py.exe -3.11 -I -S -X utf8 -u "%CD%\prepare_windows.py" --startup
 if not "%ERRORLEVEL%"=="0" goto :setup_failed
 goto :prepared
 
 :prepare
-"%BASE_PY%" -I -X utf8 -u "%CD%\prepare_windows.py" --startup
+"%BASE_PY%" -I -S -X utf8 -u "%CD%\prepare_windows.py" --startup
 if not "%ERRORLEVEL%"=="0" goto :setup_failed
 
 :prepared
@@ -94,8 +93,7 @@ goto :select_gpu
 :setup_failed
 echo [!] Setup failed. Check the error above and reopen Heretic_TUI.bat to retry.
 echo     설치를 완료하지 못했습니다. 위 오류를 확인한 뒤 다시 실행하세요.
-if defined PREVIOUS_CP chcp %PREVIOUS_CP% >nul
-goto :failed
+goto :setup_pause
 
 :tui
 where.exe node.exe >nul 2>nul
@@ -111,14 +109,18 @@ set "NO_COLOR="
 set "FORCE_COLOR=3"
 node.exe "%CD%\ink-ui\app.mjs" %2
 set "RC=%ERRORLEVEL%"
-if not "%RC%"=="0" pause
-exit /b %RC%
+goto :tui_exit
 
 :classic
 echo Ink requires Node.js 22+ and the bundled packages. Opening the Python console.
 "%PY%" -m heretic.tui %2
 set "RC=%ERRORLEVEL%"
-if not "%RC%"=="0" pause
+
+:tui_exit
+if not "%RC%"=="0" (
+    echo [!] LORA HERETIC TUI exited with code %RC%. Check the error above.
+    pause
+)
 exit /b %RC%
 
 :missing
@@ -149,7 +151,12 @@ echo   Keep output\ for saved models.    output 폴더는 결과물 저장용입
 echo   EN  README.md  /  Quick start      KO  docs\setup-windows.md
 echo   After setup, reopen Heretic_TUI.bat.    준비 후 Heretic_TUI.bat을 다시 여세요.
 echo(
+:setup_pause
+rem Changing the console code page can clear the visible error. Wait first.
+pause
 if defined PREVIOUS_CP chcp %PREVIOUS_CP% >nul
+exit /b 1
+
 :failed
 pause
 exit /b 1

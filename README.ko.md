@@ -1,0 +1,151 @@
+<p align="left">
+  <a href="README.md"><img src="docs/images/nav-en.svg" alt="README (EN)" width="100" height="30"></a>
+  <a href="README.ko.md"><img src="docs/images/nav-ko.svg" alt="한국어 (KO)" width="94" height="30"></a>
+  <a href="LICENSE"><img src="docs/images/nav-license.svg" alt="AGPL-3.0" width="82" height="30"></a>
+</p>
+
+<div align="center">
+
+# LORA HERETIC
+
+**Windows에서 레이어별 ARA 탐색부터 GGUF 양자화와 로컬 웹 채팅까지**
+
+![Windows x64](https://img.shields.io/badge/Windows-x64-2674CE?style=flat-square)
+![Gemma 4 31B IT](https://img.shields.io/badge/Gemma_4-31B_IT-6657C3?style=flat-square)
+![NVIDIA RTX](https://img.shields.io/badge/NVIDIA-RTX-76B900?style=flat-square)
+
+[![Hugging Face · RoundRobin237](https://img.shields.io/badge/Hugging_Face-RoundRobin237-FFD21E?style=for-the-badge&logo=huggingface&logoColor=FFD21E&labelColor=202632)](https://huggingface.co/RoundRobin237)
+[![PayPal로 후원하기](https://img.shields.io/badge/PayPal-Support-0070BA?style=for-the-badge&logo=paypal&logoColor=white&labelColor=003087)](https://www.paypal.com/ncp/payment/7BQPECZLT3R9A)
+
+[설치](docs/setup-windows.md) · [사용 설명서](docs/guide-ko.md) · [Gemma 4 실험 기록](docs/gemma4-31b/README.md) · [기여자와 출처](CONTRIBUTORS.md)
+
+</div>
+
+## 왜 만들었나요?
+
+Gemma 4 31B IT를 제 RTX 5090 Laptop에서 돌려 보니 BF16 가중치만 약 58 GiB였습니다. VRAM은 24 GiB였고, 가중치를 나눠 올리면 이번에는 시스템 RAM이 빠듯했습니다. 100개 후보를 놓고 같은 평가를 반복하려면 모델을 메모리에 올리는 방식부터 바꿔야 했습니다. 그래서 **필요한 레이어를 차례로 읽고, 양자화한 모델에도 Heretic ARA의 변경을 적용해 평가하고 저장할 수 있도록** 만들었습니다.
+
+저는 로컬에서 모델을 쓰는 분들 대부분이 결국 양자화된 모델을 필요로 한다고 생각합니다. 원본과 정밀도가 조금 달라지더라도 내 장비에서 실제로 쓸 모델을 직접 비교하고 고를 수 있다면 감수할 만한 차이라고 봤습니다. 어느 정도 달라지는지 직접 판단할 수 있도록 거부율, KL 다이버전스와 양자화 전후의 토큰 일치율도 기록합니다.
+
+> **원작자 [p-e-w · Philipp Emanuel Weidmann](https://github.com/p-e-w)**<br>
+> LORA HERETIC은 [p-e-w/heretic](https://github.com/p-e-w/heretic)의 [2.1.0 소스](https://github.com/p-e-w/heretic/tree/4f89482c0d63f2552a582215939910f9f45a3e5f)를 가져와 확장한 독립 프로젝트입니다. 원본의 Git 이력과 저작권 고지를 유지했습니다.
+
+> [!TIP]
+> **실행 방법** — [처음 설치](docs/setup-windows.md)를 마친 뒤 Windows 파일 탐색기에서 프로젝트 폴더의 **`Heretic_TUI.bat`을 더블클릭**하세요. 첫 화면에서 `Start 새 탐색` 또는 `Resume 이어하기`를 고르고 Enter를 누르면 됩니다.
+
+![LORA HERETIC 개요 화면. Trial 100회 완료, 추천 후보 96번과 거부율 추이](docs/images/01-overview.jpg)
+
+## RTX 5090 Laptop에서 측정한 Gemma 4 31B IT
+
+**100회 중 45회가 KL 기준을 통과했습니다.** 그중 거부 수가 가장 적은 Trial 96을 골랐습니다. 변경 전 126/314건(40.13%)에서 46/314건(14.65%)으로 줄었고, BF16 첫 토큰 KL은 0.069198이었습니다. 이 후보는 Attention 18개 층과 MLP 2개 층에 변경을 적용했습니다.
+
+| 작업 | 경과 시간 | 측정 범위 |
+| --- | ---: | --- |
+| Heretic ARA 탐색 전체 | **약 4시간 57분 10초** | 초기 준비를 포함해 Trial 100회 완료까지 |
+| 그중 Trial 1–100 | **3시간 55분 16초** | 1회 평균 2분 21초 |
+| Trial 96 저장 | 약 4분 9초 | 첫 safetensors 샤드 생성부터 병합본 KL 기록까지 |
+| GSQ·RCO IQ2_S | **약 31분 11초** | 새 보정, 민감도 측정, 재양자화와 품질 보고서 |
+| GSQ·RCO IQ3_S | **약 15분 27초** | 기존 측정값과 배정 계획 재사용, GGUF 생성과 품질 보고서 |
+
+Trial 시간은 Optuna 기록에서 계산했습니다. 나머지는 파일 생성·기록 시각으로 추정했습니다. IQ2_S와 IQ3_S의 준비 범위가 달라 형식별 속도 비교에는 주의가 필요합니다.
+
+### 양자화 전후 전체 일치율
+
+| 결과물 | 실제 bpw | 파일 크기 | 일치한 토큰 위치 | 전체 Top-1 일치율 | 평균 KL ↓ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ2_S | 2.7500 | 9.84 GiB | 1,155 / 1,344 | **85.9375%** | 0.406608 |
+| IQ3_S | 3.5000 | 12.52 GiB | 1,239 / 1,344 | **92.1875%** | 0.110920 |
+
+**비교 원본은 GGUF를 만들 때 사용한 Trial 96 병합 safetensors입니다.** NVFP4 기반 텍스트 가중치를 BF16으로 복원하고 LoRA를 병합한 파일입니다. 24개 고정 답변의 각 위치에서 같은 문맥을 주고 두 모델이 가장 높은 확률로 예측한 다음 토큰을 비교했습니다. 이 비율은 문항 정답률이나 Google 배포 원본과의 직접 일치율을 나타내지 않습니다.
+
+[단계별 시간과 언어별 결과](docs/gemma4-31b/README.md) · [100회 전체 기록 CSV](docs/gemma4-31b/trials.csv) · [411개 행렬별 비트 배정 CSV](docs/gemma4-31b/matrix-types.csv) · [측정값 JSON](docs/gemma4-31b/metrics.json)
+
+## 처음 시작하기
+
+Windows x64, Python 3.11, CUDA용 PyTorch와 NVIDIA RTX, Node.js 22 이상을 사용합니다. 웹 채팅은 JDK 17과 Gradle 8.10.2로 빌드합니다. **현재 레이어별 탐색과 양자화는 Gemma 4 31B IT Dense에 맞춰져 있습니다.**
+
+1. [Windows 설치 안내](docs/setup-windows.md)에 따라 가상환경과 CUDA용 PyTorch, 프로젝트 의존성을 설치합니다.
+2. `.\.venv\Scripts\python.exe .\prepare_windows.py`로 평가 문항과 llama.cpp b12977 양자화 도구를 준비합니다.
+3. [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 원본 BF16 샤드와 설정, 토크나이저를 `models\`에 넣습니다. `models\config.json`이 바로 보여야 합니다.
+4. 웹 채팅을 쓰려면 `gradle.bat -p .\trial-chat bootJar`로 서버를 빌드합니다.
+5. 파일 탐색기에서 **`Heretic_TUI.bat`을 더블클릭**합니다. 처음에는 `Start 새 탐색`을, 기존 기록을 이어가거나 완료한 Trial을 저장할 때는 `Resume 이어하기`를 선택합니다.
+
+모델 가중치와 개인 체크포인트는 별도로 준비합니다. 이 저장소의 Trial 96 기록은 실험 결과를 살펴보는 용도입니다. 같은 번호를 선택해 모델을 불러오려면 해당 실행의 로컬 체크포인트와 후보 가중치가 필요합니다.
+
+## 여섯 개의 탭으로 작업하기
+
+| 탭 | 할 수 있는 일 |
+| --- | --- |
+| **1 개요** | 새 탐색과 이어하기, 메모리 사용량, 추천 후보, 진행률 확인 |
+| **2 Trial 기록** | 마우스 휠로 탐색, `K`로 KL 통과 후보 필터, `B`로 우선 후보 이동, `W`로 웹에서 선택 |
+| **3 실행 로그** | Python과 llama.cpp 로그 확인, `F`로 출력 필터 전환 |
+| **4 설정** | 한국어, English, 简体中文, 日本語 중 화면 언어 선택 |
+| **5 양자화** | 민감도 측정, 비트 배정, GGUF 생성과 재양자화 |
+| **6 서빙** | Trial 또는 GGUF 선택, Spring Boot 서버 시작·종료와 웹 채팅 열기 |
+
+### 1–4 · 레이어를 탐색하고 Trial 고르기
+
+`Start`에서 **BF16 · Q8 · Q6 · Q4 · NVFP4** 중 평가 방식을 고릅니다. `Resume`은 이전 설정을 복구합니다. 기존 기록이 있는 상태로 새 탐색을 승인하기 전에 초기화 범위를 확인하세요.
+
+기본 구성은 구간 탐색 20회, Attention과 MLP 비교 20회, ARA 재최적화 30회, 층별 조정 30회입니다. 레이어 후보 최적화와 탐색 중 KL 평가는 BF16으로 진행합니다. 양자화 모드에서는 선택한 형식의 임시 모델에 후보 변경을 적용해 거부율을 평가합니다. VRAM과 RAM 사용 목표는 각각 90%이며 메모리 부족 복구 시 85%로 낮출 수 있습니다.
+
+![Trial 51–100의 거부 수, KL과 변경 레이어 비교](docs/images/02-trials.jpg)
+
+<details>
+<summary>실행 로그와 4개 언어 설정 화면 보기</summary>
+
+![실행 로그에서 확인하는 GSQ 민감도와 RCO 배정](docs/images/03-log.jpg)
+
+![한국어, 영어, 중국어 간체, 일본어 선택과 미리보기](docs/images/04-settings.jpg)
+
+</details>
+
+**저장하려면** 탐색 완료 후 결과 메뉴에서 원하는 Trial을 선택하고 `로컬 폴더에 저장` → `LoRA 병합 후 전체 모델 저장`을 누릅니다. 기본 위치는 `output\`입니다. 양자화 모드에서 저장한 파일명의 정밀도는 기반 모델의 형식을 뜻합니다. 복원 후 병합한 텍스트는 BF16으로 저장합니다. 원본과 병합본의 차이는 `kl-divergence.json`에서 확인할 수 있습니다.
+
+[레이어별 탐색 원리](LAYERWISE_ARA.md) · [추가 탐색과 모델 저장](docs/guide-ko.md)
+
+### 5 · GSQ·RCO로 GGUF 만들기
+
+![양자화 화면에서 output의 Trial 96 병합본을 선택하고 IQ2_S 민감도 측정](docs/images/05-quantization.jpg)
+
+1. `models`는 원본, `output`은 저장한 병합본입니다. ARA를 적용한 모델을 양자화하려면 해당 병합본을 선택하세요.
+2. `가중치 민감도 측정`은 행렬별 오차를 추정하고 비트 배정을 계산합니다. `GGUF로 양자화`를 바로 선택해도 필요한 측정을 먼저 진행합니다.
+3. 형식과 파일 이름을 고릅니다. GGUF와 레이어별 배정·품질 보고서를 `quantization\<형식 폴더>\`에 함께 저장합니다.
+
+| 형식 | 목표 bpw | 형식 | 목표 bpw |
+| --- | ---: | --- | ---: |
+| IQ2_XS | 2.50 | IQ2_S | 2.75 |
+| IQ3_XS | 3.30 | IQ3_S | 3.50 |
+| NVFP4 | 4.50 | Q4_K_M | 4.85 |
+| Q5_K_M | 행렬별 혼합 | Q6_K | 6.5625 |
+| Q8_0 | 8.50 | | |
+
+혼합 형식은 전체 텍스트 가중치의 예산을 맞추고 고정 형식은 행렬 블록 기준을 사용합니다. IQ3_XS는 이 프로젝트의 혼합 프로필 이름입니다. 실제 블록 종류는 `.gguf.json`의 `plan`에서 확인하세요.
+
+> [!WARNING]
+> **다른 형식을 추가할 때는 같은 safetensors를 다시 선택하세요.** `quantization`의 기존 GGUF를 입력으로 고르면 같은 형식을 개선하는 재양자화로 들어갑니다. `Y`로 교체를 승인하고 새 파일이 개선 기준을 통과하면 기존 GGUF와 짝이 되는 JSON이 **영구 삭제**됩니다. [교체 기준과 보관 방법](QUANTIZATION.md)을 먼저 확인하세요.
+
+### 6 · 브라우저에서 직접 대화하기
+
+`6 서빙`에서 테스트 대상 선택 → `ON 서버 켜기` → `WEB 웹 채팅 열기` 순서로 진행합니다. 기본 주소는 [127.0.0.1:18761](http://127.0.0.1:18761/)입니다. 웹에서 `연결하기`를 누를 때 모델을 적재합니다.
+
+![서빙 탭의 대상 선택과 서버 시작, 웹 채팅 열기, 서버 종료](docs/images/06-serving.jpg)
+
+- **연결 전** 컨텍스트 16K·32K·64K·128K·160K·256K와 KV 캐시 Q4·NVFP4·Q8·FP16을 고릅니다. 처음에는 16K와 Q8로 시작해 보세요.
+- **대화 중** 사고 수준을 Off부터 Max까지 조절하고 사고 표시를 접거나 펼칠 수 있습니다. 실시간 tok/s, 컨텍스트 사용률, 질문 대기열, 코드와 표 렌더링을 지원합니다. 긴 대화는 이전 내용을 요약해 이어갑니다.
+- **연결 종료** 금색 `GPU 해제`는 모델을 내립니다. 서버까지 닫으려면 `OFF 서버 끄기`를 선택합니다. 브라우저 탭을 닫거나 새로고침하면 해당 탭의 대화가 사라집니다.
+
+![IQ2_S 로컬 웹 채팅과 사고 표시, 실시간 생성 속도 및 컨텍스트 사용률](docs/images/07-chat.jpg)
+
+웹 채팅은 양자화 모드에서 완료한 Trial과 이 프로젝트가 생성한 GGUF를 지원합니다. NVFP4 KV, 공유 임베딩 NVFP4 GGUF 로더, Blackwell FP4 프리필은 [추가 빌드](docs/setup-windows.md)가 필요합니다. 컨텍스트 길이와 처리 속도는 사용 가능한 메모리 및 CPU 오프로딩에 따라 달라집니다.
+
+## 기여자와 라이선스
+
+1. **[p-e-w](https://github.com/p-e-w) · Philipp Emanuel Weidmann**와 [Heretic 기여자들](https://github.com/p-e-w/heretic/graphs/contributors)이 원본 Heretic과 ARA 구현의 기반을 만들었습니다.
+2. [GSQ](https://arxiv.org/abs/2604.18556)의 Alireza Dadgarnia, Soroush Tabesh, Mahdi Nikdan, Michael Helcig, Eldar Kurtic, Maximilian Kleinegger, Dan Alistarh와 [RCO](https://arxiv.org/abs/2605.00649)의 Michael Helcig, Dan Alistarh의 연구를 참고했습니다.
+3. [Georgi Gerganov](https://github.com/ggerganov)와 [llama.cpp 기여자들](https://github.com/ggml-org/llama.cpp)이 GGML, GGUF와 추론 엔진을 제공했습니다.
+4. 이 파생판을 개발하고 실험한 저는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), Hugging Face에서 [RoundRobin237](https://huggingface.co/RoundRobin237)이라는 이름으로 활동합니다. [OpenAI Codex](https://openai.com/codex/)는 코드 구현, 분석과 문서 작성을 도왔습니다.
+
+2026-12-14에 공개한 수정판입니다. 원본의 [GNU AGPL v3.0 또는 이후 버전](LICENSE)을 유지합니다. [기여자별 역할과 외부 라이선스](CONTRIBUTORS.md)에서 세부 사항을 확인할 수 있습니다.
+
+**[Hugging Face에서 RoundRobin237 보기](https://huggingface.co/RoundRobin237) · [PayPal로 개발 후원하기](https://www.paypal.com/ncp/payment/7BQPECZLT3R9A)**

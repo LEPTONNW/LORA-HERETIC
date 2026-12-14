@@ -96,7 +96,7 @@ def _dispose_pair(path, side, receipt, identities):
         raise OSError("기존 파일 삭제를 완료하지 못했습니다.")
 
 
-def rebuild(key, receipt, name, *, quality_mode="fast"):
+def rebuild(key, receipt, name, *, fresh=False, quality_mode="fast"):
     path, side, meta = _approved_pair(key, receipt)
     _idle(key)
     identities = [(p.stat().st_dev, p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns)
@@ -106,7 +106,7 @@ def rebuild(key, receipt, name, *, quality_mode="fast"):
     target = q.destination(name, meta["profile"])
     if target == path:
         raise ValueError("새 GGUF에는 다른 파일 이름이 필요합니다.")
-    result = q.run(meta["source"], meta["profile"], name, prior=meta, quality_mode=quality_mode)
+    result = q.run(meta["source"], meta["profile"], name, prior=meta, fresh=fresh, quality_mode=quality_mode)
     if result is None:
         return False
     _idle(key)
@@ -132,7 +132,9 @@ def _paths(work, prior):
     if previous is not None and not re.fullmatch("[0-9a-f]{32}", previous):
         raise ValueError("Invalid sensitivity cache id")
     prev = work/"repairs"/previous if previous else work
-    if prev.resolve() != prev or not (prev/"sensitivity.json").is_file():
+    if (prev.resolve() != prev or not (prev/"sensitivity.json").is_file()
+            or (prev != work and (work/"sensitivity.json").is_file()
+                and (prev/"sensitivity.json").stat().st_mtime_ns < (work/"sensitivity.json").stat().st_mtime_ns)):
         prev = work
     dest = work/"repairs"/uuid4().hex
     if dest.resolve() != dest:
@@ -203,7 +205,7 @@ def _served_error(iq, tensor, scale, key, rows, activations):
                 validation=float(loss[iq.SAMPLES:].mean()))
 
 
-def rescan(work, prior, reused, baseline):
+def rescan(work, prior, reused, baseline, *, fresh=False):
     import torch
     import dense31 as d
     import iq31 as iq
@@ -212,7 +214,7 @@ def rescan(work, prior, reused, baseline):
     capture = json.loads((work/"capture.json").read_bytes())
     if capture["signature"] != prior["signature"] or capture["signature"] != d.store.signature:
         raise ValueError("민감도 캐시의 원본 모델이 다릅니다.")
-    prev, dest = _paths(work, prior)
+    prev, dest = _paths(work, {} if fresh else prior)
     drift = {}
     last = 0.
     for layer in baseline["layers"]:
@@ -229,7 +231,7 @@ def rescan(work, prior, reused, baseline):
              for r in original}
     if set(names.values()) != set(prior["plan"]):
         raise ValueError("기존 411개 행렬의 형식 기록이 원본과 맞지 않습니다.")
-    ranks, legacy = _historical_ranks(work,prior,names)
+    ranks, legacy = ({}, None) if fresh else _historical_ranks(work, prior, names)
     if legacy:
         print(f"GSQ · 이전 민감도 순위 참고 · {legacy[:12]} · 새 보정값으로 계산",flush=True)
     old, _ = q.resolve_model(prior["id"])

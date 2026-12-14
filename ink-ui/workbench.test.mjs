@@ -185,6 +185,9 @@ test('keyboard selection, name editing and stop confirmation never launch a job 
   assert.equal(ui.tools.name,'Trial 56')
   press('downArrow')
   press('return')
+  assert.equal(ui.tools.confirming,'measure')
+  assert.deepEqual(calls,[])
+  press('return')
   press('downArrow')
   press('return')
   assert.deepEqual(calls,[['quant',true],['quant',false]])
@@ -263,5 +266,91 @@ test('quantization resume selects a stored job and confirms its save mode',async
   tool.input('',{return:true})
   await new Promise(resolve=>setImmediate(resolve))
   assert.deepEqual(calls,[['--resume-replace','b'.repeat(32)]])
+  tool.job.emit('close',0)
+})
+
+test('measurement menu defaults to reuse, cancels safely and resets only the chosen scan',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.setTab(4)
+  tool.qIndex=3
+  tool.selectedQuality='high'
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  const press=key=>ui.input('',{[key]:true},()=>assert.fail('unexpected exit'))
+  press('return')
+  press('downArrow')
+  for(const language of languages){
+    ui.t=translator(language)
+    for(const columns of [59,90]){
+      const text=Screen({ui,columns,rows:15}).props.children
+        .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+      for(const key of ['qReuse','qFresh','qFreshHint','qFreshScope','qSharedScan']){
+        assert.ok(text.includes(ui.t(key)),language+' '+columns+' '+key)
+      }
+    }
+  }
+  press('escape')
+  assert.deepEqual(calls,[])
+  press('return')
+  assert.equal(tool.measurement.fresh,false)
+  press('return')
+  await Promise.resolve()
+  assert.deepEqual(calls,[['output','GSQ','Trial-096']])
+  tool.job.emit('close',0)
+  press('return')
+  press('rightArrow')
+  press('return')
+  await Promise.resolve()
+  assert.deepEqual(calls[1],['--fresh-measurements','output','GSQ','Trial-096'])
+  tool.job.emit('close',130)
+  press('return')
+  assert.equal(tool.measurement.fresh,false)
+  press('escape')
+  press('downArrow')
+  press('return')
+  await Promise.resolve()
+  assert.deepEqual(calls[2],['--quality','high','output','Q4_K_M','Trial-096'])
+  tool.job.emit('close',0)
+})
+
+test('a changed source invalidates the measurement choice, including during refresh',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.setTab(4)
+  tool.launchQuant=()=>assert.fail('unexpected job')
+  tool.qIndex=3
+  for(const during of [false,true]){
+    tool.sourcePath='output'
+    tool.input('',{return:true})
+    tool.input('',{downArrow:true})
+    if(during)tool.refresh=async()=>{tool.sourcePath='models'}
+    else tool.sourcePath='models'
+    tool.input('',{return:true})
+    await Promise.resolve()
+    assert.equal(tool.confirming,'')
+    assert.equal(tool.job,null)
+    assert.equal(ui.notice,ui.t('qMissing'))
+    ui.notice=''
+  }
+})
+
+test('fresh GGUF remeasurement waits for the existing save approval',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/Q4/Model.gguf',receipt:'receipt'})
+  ui.setTab(4)
+  tool.sourcePath=file.folder
+  tool.selectedQuality='high'
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  for(const cancel of [true,false]){
+    tool.qIndex=3
+    tool.input('',{return:true})
+    tool.input('',{downArrow:true})
+    tool.input('',{return:true})
+    assert.equal(tool.confirming,'repair')
+    assert.equal(tool.approval.fresh,true)
+    assert.equal(calls.length,0)
+    if(cancel)tool.input('',{escape:true})
+    else tool.input('y',{})
+  }
+  await Promise.resolve()
+  assert.deepEqual(calls[0].slice(0,6),['--quality','high','--fresh-measurements','--replace-approved',file.id,file.receipt])
   tool.job.emit('close',0)
 })

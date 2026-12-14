@@ -8,8 +8,10 @@ import re
 import shutil
 import stat
 from pathlib import Path
+from uuid import uuid4
 
 from .project_paths import ROOT
+from .win_recycle import recycle
 
 _ID = re.compile(r"[0-9a-f]{64}")
 _LAYERS = {f"activation-{i:02}" for i in range(60)} | {"head"}
@@ -48,6 +50,50 @@ def _manifest(folder):
             or not _ID.fullmatch(str(data.get("signature")))):
         raise ValueError(f"Invalid capture manifest: {path}")
     return data["signature"]
+
+
+def recycle_measurements(work: Path, signature: str, profiles) -> int:
+    """Reset only the selected capture's shared measurements and derived plans under lease."""
+    _check_directory(work)
+    if _manifest(work) != signature or not _complete(_files(work)):
+        raise ValueError(f"민감도 기록과 원본 모델을 확인할 수 없습니다. {work}")
+
+    names = {"sensitivity.json", *(f"sensitivity-{i:02}.json" for i in range(61))}
+    names.update(f"plan-{profile}.json" for profile in profiles)
+    # Only direct children, never saved GGUF reports or per-job repair directories.
+    selected = {p.name: _regular(p) for p in work.iterdir() if p.name in names}
+    if not selected:
+        return 0
+
+    bundle = work / f"GSQ-{work.name[:12]}-{uuid4().hex}"
+    bundle.mkdir()
+    moved = []
+    try:
+        for name in selected:
+            (work / name).rename(bundle / name)
+            moved.append(name)
+        _check_directory(work)
+        if (bundle.resolve(strict=True) != bundle
+                or bundle.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or {p.name for p in bundle.iterdir()} != selected.keys()):
+            raise ValueError(f"Invalid measurement bundle: {bundle}")
+        for name, previous in selected.items():
+            now = _regular(bundle / name)
+            if (not os.path.samestat(previous, now) or previous.st_size != now.st_size
+                    or previous.st_mtime_ns != now.st_mtime_ns or os.path.lexists(work / name)):
+                raise ValueError(f"GSQ measurement changed during reset: {name}")
+        recycle(bundle)
+        if os.path.lexists(bundle):
+            raise OSError(f"휴지통 이동을 확인할 수 없습니다. {bundle}")
+    except BaseException:
+        if os.path.lexists(bundle) and bundle.resolve() == bundle:
+            for name in reversed(moved):
+                if not os.path.lexists(work / name):
+                    (bundle / name).rename(work / name)
+            if not any(bundle.iterdir()):
+                bundle.rmdir()
+        raise
+    return len(selected)
 
 
 def _files(folder):

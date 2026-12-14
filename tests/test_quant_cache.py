@@ -2,13 +2,15 @@
 """Use one-byte capture fixtures in an isolated cache. No model or GPU needed."""
 import json
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from heretic import quant_cache as cache
+from heretic import quant_resume, quantization as q
 
 
 @skipUnless(os.name == "nt", "Windows cache files")
@@ -86,3 +88,113 @@ class CaptureRetentionTests(TestCase):
         cache.ensure_capture(self.work, self.signature, lambda: self.fail("Unexpected rebuild"))
         self.assertTrue(linked.exists())
         self.assertEqual((unknown / "head.safetensors").read_bytes(), b"keep")
+
+    def test_fresh_recycles_only_shared_measurements_for_this_source(self):
+        self.capture(self.work)
+        names = {"sensitivity.json", *(f"sensitivity-{i:02}.json" for i in range(61)),
+                 *(f"plan-{p}.json" for p in q.RCO)}
+        keep = ["plan-unknown.json", "sensitivity-61.json", "errors-IQ2_S.json",
+                "manual/test/plan-IQ2_S.json", "repairs/test/sensitivity.json", "file.gguf"]
+        for name in [*names, *keep]:
+            path = self.work / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"old")
+        other = self.old / "sensitivity.json"
+        other.write_bytes(b"other")
+        trash = cache.ROOT / "mock-bin"
+        with patch.object(cache, "recycle", side_effect=lambda p: p.rename(trash)) as move:
+            self.assertEqual(cache.recycle_measurements(self.work, self.signature, q.RCO), 68)
+            self.assertEqual(cache.recycle_measurements(self.work, self.signature, q.RCO), 0)
+            move.assert_called_once()
+        self.assertEqual({p.name for p in trash.iterdir()}, names)
+        self.assertFalse(any((self.work / name).exists() for name in names))
+        self.assertTrue(all((self.work / name).read_bytes() == b"old" for name in keep))
+        self.assertEqual(other.read_bytes(), b"other")
+        self.assertTrue(cache._complete(cache._files(self.work)))
+        self.assertEqual(cache._manifest(self.work), self.signature)
+
+    def test_failed_recycle_rolls_back_and_unsafe_records_never_move(self):
+        self.capture(self.work)
+        a, b = self.work / "sensitivity-01.json", self.work / "plan-IQ2_S.json"
+        a.write_bytes(b"a")
+        b.write_bytes(b"b")
+        before = set(self.work.iterdir())
+        with patch.object(cache, "recycle", side_effect=OSError("bin unavailable")) as move:
+            with self.assertRaisesRegex(OSError, "bin unavailable"):
+                cache.recycle_measurements(self.work, self.signature, q.RCO)
+            self.assertEqual(set(self.work.iterdir()), before)
+            with self.assertRaises(ValueError):
+                cache.recycle_measurements(self.work, "0" * 64, q.RCO)
+            with self.assertRaises(ValueError):
+                cache.recycle_measurements(self.work.parent, self.signature, q.RCO)
+            (self.old / "linked").hardlink_to(b)
+            with self.assertRaises(ValueError):
+                cache.recycle_measurements(self.work, self.signature, q.RCO)
+            move.assert_called_once()
+        self.assertEqual((a.read_bytes(), b.read_bytes()), (b"a", b"b"))
+
+    def fake_calibration(self):
+        self.capture(self.work)
+        self.enterContext(patch.dict(os.environ, HERETIC_GSQ_SIGNATURE=self.signature))
+        self.enterContext(patch("torch.cuda.is_available", return_value=True))
+        self.enterContext(patch("torch.cuda.device_count", return_value=1))
+        self.enterContext(patch("torch.manual_seed"))
+        scan, solve = Mock(), Mock()
+        self.enterContext(patch.dict(sys.modules, iq31=SimpleNamespace(scan=scan),
+                                    allocate31=SimpleNamespace(solve=solve)))
+        trash = cache.ROOT / "mock-bin"
+        move = self.enterContext(patch.object(cache, "recycle", side_effect=lambda p: p.rename(trash)))
+        return scan, solve, move
+
+    def test_reuse_and_fresh_calibration_have_different_effects(self):
+        scan, solve, move = self.fake_calibration()
+        summary = self.work / "sensitivity.json"
+        summary.write_bytes(b"old")
+        partial = self.work / "sensitivity-26.json"
+        partial.write_bytes(b"old")
+        q.calibrate(self.work, scan_only=True)
+        scan.assert_not_called()
+        move.assert_not_called()
+
+        def measure():
+            self.assertFalse(summary.exists() or partial.exists())
+            summary.write_bytes(b"new")
+
+        scan.side_effect = measure
+        q.calibrate(self.work, fresh=True, profile="GSQ")
+        scan.assert_called_once()
+        move.assert_called_once()
+        self.assertEqual([c.args[0] for c in solve.call_args_list], list(q.RCO))
+
+    def test_interrupted_fresh_job_resumes_with_its_new_layers(self):
+        scan, _, move = self.fake_calibration()
+        layer = self.work / "sensitivity-00.json"
+        layer.write_bytes(b"old")
+        state = {}
+        job = SimpleNamespace(state=state, save=state.update)
+
+        def partial():
+            self.assertFalse(layer.exists())
+            layer.write_bytes(b"new")
+            raise KeyboardInterrupt
+
+        with patch.object(quant_resume, "active", job):
+            scan.side_effect = partial
+            with self.assertRaises(KeyboardInterrupt):
+                q.calibrate(self.work, fresh=True, scan_only=True)
+            scan.side_effect = lambda: self.assertEqual(layer.read_bytes(), b"new")
+            q.calibrate(self.work, fresh=True, scan_only=True)
+        self.assertEqual(scan.call_count, 2)
+        move.assert_called_once()
+
+    def test_dispatch_keeps_reset_explicit(self):
+        with patch.object(q, "run") as run:
+            q._dispatch(["--fresh-measurements", "output", "GSQ", "test"])
+            self.assertTrue(run.call_args.kwargs["fresh"])
+            q._dispatch(["output", "GSQ", "test"])
+            self.assertFalse(run.call_args.kwargs["fresh"])
+        with patch("heretic.quant_repair.rebuild", return_value=True) as rebuild:
+            q._dispatch(["--quality", "high", "--fresh-measurements",
+                         "--replace-approved", "key", "receipt", "name"])
+            self.assertTrue(rebuild.call_args.kwargs["fresh"])
+            self.assertEqual(rebuild.call_args.kwargs["quality_mode"], "high")

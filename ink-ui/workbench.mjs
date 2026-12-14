@@ -88,21 +88,22 @@ export class Workbench {
     child.stdin.on('error',()=>{})
     if(quant)child.once('error',error=>this.ui.logs.add(error.message,'ERROR'))
   }
-  confirmRepair(file){
+  confirmRepair(file,fresh=false){
     if(this.job || this.preparing || !file?.receipt)return
     if(this.sourcePath!==file.folder)this.filename=''
     this.sourcePath=file.folder
     this.format=file.profile
     this.ui.setTab(4)
     this.qIndex=4
-    this.approval={...file,quality:this.quality,output:this.name}
+    this.approval={...file,fresh,quality:this.quality,output:this.name}
     this.confirming='repair'
   }
   launchQuant(args){
     return spawn(this.python,['-u','-m','heretic.quantization',...args],this.options)
   }
-  async quant(measure,approved=null){
+  async quant(measure,approved=null,fresh=approved?.fresh ?? false){
     if(this.preparing || this.job)return
+    const source=this.source
     this.preparing=true
     await this.refresh()
     this.preparing=false
@@ -110,6 +111,7 @@ export class Workbench {
     if(ui.closing)return
     if(this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
     if(!this.source || !this.profile || this.repair && !approved ||
+        fresh && (source?.folder!==this.source.folder || source.name!==this.source.name) ||
         approved && (approved.id!==this.repair?.id || approved.receipt!==this.repair?.receipt ||
           approved.quality!==this.quality || approved.output!==this.name || approved.profile!==this.format)){
       ui.notice=ui.t('qMissing');ui.dirty=true;return
@@ -117,6 +119,7 @@ export class Workbench {
     const profile=measure?'GSQ':this.profile.profile
     const args=approved?['--replace-approved',approved.id,approved.receipt,approved.output]:
       [this.source.folder,profile,this.name]
+    if(fresh)args.unshift('--fresh-measurements')
     if(!measure && this.quality!=='fast')args.unshift('--quality',this.quality)
     return this.runQuant(args,profile,approved)
   }
@@ -210,6 +213,21 @@ export class Workbench {
       return true
     }
     if(this.confirming){
+      if(this.confirming==='measure'){
+        const {source,fresh}=this.measurement
+        if(key.escape || key.ctrl && value==='c')this.confirming=''
+        else if(key.upArrow || key.downArrow || key.leftArrow || key.rightArrow){
+          this.measurement.fresh=!fresh
+        }else if(key.return){
+          this.confirming=''
+          if(!this.source || source.folder!==this.source.folder || source.name!==this.source.name ||
+             source.id!==this.source.id || source.receipt!==this.source.receipt){
+            ui.notice=ui.t('qMissing')
+          }else if(this.repair)this.confirmRepair(this.repair,fresh)
+          else this.quant(true,null,fresh)
+        }
+        return true
+      }
       if(this.confirming==='resume'){
         if(key.return){this.confirming='';this.resume(this.resumeChoice)}
         else if(key.escape || value.toLowerCase()==='n')this.confirming=''
@@ -270,9 +288,14 @@ export class Workbench {
         this.detail=this.jobStatus=''
       }
       if(i===2 && key.return){this.draft=this.name;this.editing=true}
-      if(i>=3 && key.return){
+      if(i===3 && key.return){
+        if(!this.source || !this.profile){ui.notice=ui.t('qMissing');return true}
+        this.measurement={source:{...this.source},fresh:false}
+        this.confirming='measure'
+      }
+      if(i===4 && key.return){
         if(this.repair)this.confirmRepair(this.repair)
-        else this.quant(i===3)
+        else this.quant(false)
       }
     }else{
       if(i===0){

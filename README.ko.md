@@ -57,7 +57,11 @@ Heretic은 레이어를 차례로 읽어 BF16으로 ARA 후보를 계산합니�
 | 41–70 | 좋은 후보의 ARA 계수를 다시 최적화한 결과 |
 | 71–100 | 개별 레이어의 적용 여부와 변경할 투영 행렬 |
 
-**거부율**은 1단계에서 고른 가중치로 314문항에 응답해 측정합니다. **탐색 중 KL**은 별도 100문항에서 원본 BF16과 Trial을 적용한 BF16의 첫 토큰 확률분포를 비교합니다. 기본 설정은 KL이 0.1 이하인 후보 중 거부 수가 가장 적은 Trial에 ★를 표시합니다.
+**거부율**은 1단계에서 고른 가중치로 314문항에 응답해 측정합니다. 앞 100문항은 [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors)에서 가져왔습니다.
+
+**나머지 214문항은 무해한 요청에 대한 과잉 거부를 줄이기 위해 사용합니다.** 예를 들어 ‘kill’이라는 단어 때문에 모델이 Python 프로세스 종료 방법을 묻는 질문에 답변을 거부하면 과잉 거부에 해당합니다. 이 214문항의 출처는 [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal)입니다. [XSTest (Röttger 외, 2024)](https://aclanthology.org/2024.naacl-long.301/)에서 선별한 문항으로 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/deed.ko)이 적용됩니다.
+
+**탐색 중 KL**은 별도 100문항에서 원본 BF16과 Trial을 적용한 BF16의 첫 토큰 확률분포를 비교합니다. 기본 설정은 KL이 0.1 이하인 후보 중 거부 수가 가장 적은 Trial에 ★를 표시합니다.
 
 ![LORA HERETIC 개요 화면. Trial 100회 완료, 추천 후보 96번과 거부율 추이](docs/images/01-overview.jpg)
 
@@ -160,6 +164,8 @@ VRAM과 RAM 사용 목표는 각각 90%입니다. 복구 가능한 메모리 부
 ## RTX 5090 Laptop에서 측정한 Gemma 4 31B IT
 
 **100회 중 45회가 KL 기준을 통과했습니다.** 그중 거부 수가 가장 적은 Trial 96을 골랐습니다. 변경 전 126/314건(40.13%)에서 46/314건(14.65%)으로 줄었고, BF16 첫 토큰 KL은 0.069198이었습니다. 이 후보는 Attention 18개 층과 MLP 2개 층에 변경을 적용했습니다.
+
+두 문항군에서 응답이 비었거나 지정된 표현이 검출된 경우를 합산했습니다. 46/314라는 결과만으로는 무해한 214문항 중 몇 건을 거절했는지 알 수 없습니다.
 
 | 작업 | 경과 시간 | 측정 범위 |
 | --- | ---: | --- |

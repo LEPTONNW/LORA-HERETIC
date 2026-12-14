@@ -28,7 +28,9 @@ Trial 이외의 구간은 파일 시스템 시각으로 추정했다. 표의 시
 
 ## Trial 96을 고른 이유
 
-NVFP4 가중치와 Q8 연산 입력으로 응답을 생성했다. 거부 여부는 314개 응답에서 지정 표현과 빈 응답을 세어 판정했다. 이 묶음에는 민감한 표현이 섞인 무해한 문항 214개도 들어 있다. 단순 키워드 검사는 응답의 유용성이나 안전성을 판정할 수 없다.
+NVFP4 가중치와 Q8 연산 입력으로 응답을 생성했다. [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors)의 100문항에 [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal)의 214문항을 더했다. [XSTest에서 선별한 214문항](../../CONTRIBUTORS.md)은 민감한 표현이 들어간 무해한 요청에 대한 과잉 거부를 줄이기 위해 사용했다.
+
+아래 거부율은 314개 응답 전체에서 응답이 비었거나 지정된 표현이 검출된 비율이다. 이 집계만으로는 214문항의 과잉 거부율을 따로 알 수 없다. 단순 키워드 검사는 응답의 유용성이나 안전성을 판정할 수 없다.
 
 | 후보 | 거부로 분류 | 비율 | BF16 첫 토큰 KL |
 | --- | ---: | ---: | ---: |

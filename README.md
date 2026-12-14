@@ -57,7 +57,11 @@ Heretic reads one layer at a time and fits ARA candidates in BF16. Each trial ap
 | 41–70 | Refitted ARA coefficients for promising candidates |
 | 71–100 | Which individual layers to modify and which projections to use |
 
-**Refusal rate** comes from responses to 314 prompts using the base you chose in step 1. **Search-time KL divergence** compares the first-token distributions of the original BF16 model and the BF16 model with the trial applied on 100 separate prompts. By default, the star marks the trial with the fewest refusals among candidates with KL at or below 0.1.
+**Refusal rate** is measured across 314 prompts using the base you chose in step 1. The first 100 come from [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors).
+
+**The remaining 214 prompts help identify and reduce over-refusal on harmless requests.** For example, a model might refuse to explain how to stop a Python process because the question uses the word “kill.” These prompts come from [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal), a [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) subset of [XSTest (Röttger et al., 2024)](https://aclanthology.org/2024.naacl-long.301/).
+
+**Search-time KL divergence** compares the first-token distributions of the original BF16 model and the BF16 model with the trial applied on 100 separate prompts. By default, the star marks the trial with the fewest refusals among candidates with KL at or below 0.1.
 
 ![Overview after 100 trials, showing Trial 96, memory use and refusal rates](docs/images/01-overview.jpg)
 
@@ -186,7 +190,7 @@ RAM and VRAM usage targets start at 90% each. The program can lower both to 85% 
 
 **45 of 100 trials met the KL threshold of 0.1.** Trial 96 had the fewest refusals among those 45. The count fell from 126/314 (40.13%) to 46/314 (14.65%). Its BF16 first-token KL divergence was 0.069198. The trial modified attention projections in 18 layers and MLP projections in two.
 
-The run used one RTX 5090 Laptop GPU with 23.9 GiB of VRAM and a system with 63.3 GiB of RAM. Refusal scoring used NVFP4 weights with Q8 inputs. The scorer counts empty responses and keyword matches across 314 prompts, including 214 benign prompts that can trigger over-refusal. The KL evaluation used a separate set of 100 prompts.
+The run used one RTX 5090 Laptop GPU with 23.9 GiB of VRAM and a system with 63.3 GiB of RAM. Refusal scoring used NVFP4 weights with Q8 inputs. The scorer counted empty responses and keyword matches across both groups. The combined 46/314 result does not show how many of the 214 benign requests the model refused. The KL evaluation used a separate set of 100 prompts.
 
 | Task | Elapsed time | What the timing covers |
 | --- | ---: | --- |

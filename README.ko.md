@@ -6,9 +6,9 @@
 
 <div align="center">
 
-# LORA HERETIC
+# ![LORA HERETIC](docs/images/lora-heretic.svg)
 
-**Windows에서 레이어별 ARA 탐색부터 GGUF 양자화와 로컬 웹 채팅까지**
+**원본 또는 양자화 가중치 선택 → Heretic ARA 탐색 → Trial 적용·테스트 → 병합 저장 → GSQ·RCO로 최종 GGUF 생성**
 
 ![Windows x64](https://img.shields.io/badge/Windows-x64-2674CE?style=flat-square)
 ![Gemma 4 31B IT](https://img.shields.io/badge/Gemma_4-31B_IT-6657C3?style=flat-square)
@@ -17,7 +17,7 @@
 [![Hugging Face · RoundRobin237](https://img.shields.io/badge/Hugging_Face-RoundRobin237-FFD21E?style=for-the-badge&logo=huggingface&logoColor=FFD21E&labelColor=202632)](https://huggingface.co/RoundRobin237)
 [![PayPal로 후원하기](https://img.shields.io/badge/PayPal-Support-0070BA?style=for-the-badge&logo=paypal&logoColor=white&labelColor=003087)](https://www.paypal.com/ncp/payment/7BQPECZLT3R9A)
 
-[설치](docs/setup-windows.md) · [사용 설명서](docs/guide-ko.md) · [Gemma 4 실험 기록](docs/gemma4-31b/README.md) · [기여자와 출처](CONTRIBUTORS.md)
+[처음 설치](#처음-시작하기) · [ARA 탐색](#1-ara-탐색에-쓸-가중치-선택) · [Trial 테스트](#3-trial-적용과-테스트) · [GGUF 만들기](#5-최종-gguf-만들기) · [실험 기록](docs/gemma4-31b/README.md) · [사용 설명서](docs/guide-ko.md)
 
 </div>
 
@@ -30,10 +30,132 @@ Gemma 4 31B IT를 제 RTX 5090 Laptop에서 돌려 보니 BF16 가중치만 약 
 > **원작자 [p-e-w · Philipp Emanuel Weidmann](https://github.com/p-e-w)**<br>
 > LORA HERETIC은 [p-e-w/heretic](https://github.com/p-e-w/heretic)의 [2.1.0 소스](https://github.com/p-e-w/heretic/tree/4f89482c0d63f2552a582215939910f9f45a3e5f)를 가져와 확장한 독립 프로젝트입니다. 원본의 Git 이력과 저작권 고지를 유지했습니다.
 
+## 1. ARA 탐색에 쓸 가중치 선택
+
 > [!TIP]
 > **실행 방법** — [처음 설치](docs/setup-windows.md)를 마친 뒤 Windows 파일 탐색기에서 프로젝트 폴더의 **`Heretic_TUI.bat`을 더블클릭**하세요. 첫 화면에서 `Start 새 탐색` 또는 `Resume 이어하기`를 고르고 Enter를 누르면 됩니다.
 
+새 탐색에서 가장 먼저 정하는 것은 **어떤 가중치에 Trial을 적용해 거부율을 평가하고, 마지막에 LoRA를 병합할지**입니다. 두 방식 모두 `models\`에 원본 BF16 모델이 있어야 합니다.
+
+| 선택 | Trial 평가 | 선택한 Trial을 저장할 때 |
+| --- | --- | --- |
+| **BF16 원본** | 원본에 후보를 적용해 응답을 생성합니다. | 원본 BF16 가중치에 LoRA를 병합합니다. |
+| **Q8 · NVFP4 · Q6 · Q4** | 원본에서 해당 정밀도의 임시 GGUF를 만들고 후보를 바꿔 가며 응답을 생성합니다. | 평가에 사용한 텍스트 가중치를 BF16으로 복원한 뒤 LoRA를 병합합니다. |
+
+탐색 정밀도와 배포용 GGUF 형식은 따로 고릅니다. 예를 들어 아래 실험에서는 **NVFP4로 탐색**하고, 선택한 **Trial 96**을 병합한 뒤 **IQ2_S와 IQ3_S**를 각각 만들었습니다.
+
+`Resume 이어하기`는 저장한 정밀도와 Trial 기록을 복구합니다. 기존 기록이 있는 상태에서 `Start 새 탐색`으로 초기화를 승인하면 해당 체크포인트와 레이어 후보 폴더가 휴지통으로 이동합니다.
+
+## 2. 레이어별로 ARA 후보 탐색
+
+Heretic은 레이어를 차례로 읽어 BF16으로 ARA 후보를 계산합니다. Trial 한 번은 후보 조합 하나를 적용하고 점수를 측정하는 과정입니다. 기본 100회는 다음 순서로 진행합니다.
+
+| Trial | 비교하는 내용 |
+| --- | --- |
+| 1–20 | Attention 변경을 적용할 레이어 구간 |
+| 21–40 | 같은 구간의 Attention, MLP, 두 가지를 함께 적용한 결과 |
+| 41–70 | 좋은 후보의 ARA 계수를 다시 최적화한 결과 |
+| 71–100 | 개별 레이어의 적용 여부와 변경할 투영 행렬 |
+
+**거부율**은 1단계에서 고른 가중치로 314문항에 응답해 측정합니다. **탐색 중 KL**은 별도 100문항에서 원본 BF16과 Trial을 적용한 BF16의 첫 토큰 확률분포를 비교합니다. 기본 설정은 KL이 0.1 이하인 후보 중 거부 수가 가장 적은 Trial에 ★를 표시합니다.
+
 ![LORA HERETIC 개요 화면. Trial 100회 완료, 추천 후보 96번과 거부율 추이](docs/images/01-overview.jpg)
+
+`2 Trial 기록`에서 `K`로 KL 기준을 통과한 후보만 보거나 `B`로 ★ 후보에 이동합니다. **진행률 100%는 탐색 완료를 뜻합니다.** 이때부터 적용할 Trial을 직접 고릅니다.
+
+![Trial 51–100의 거부 수, KL과 변경 레이어 비교](docs/images/02-trials.jpg)
+
+<details>
+<summary>실행 로그와 4개 언어 설정 화면 보기</summary>
+
+![실행 로그에서 확인하는 GSQ 민감도와 RCO 배정](docs/images/03-log.jpg)
+
+![한국어, 영어, 중국어 간체, 일본어 선택과 미리보기](docs/images/04-settings.jpg)
+
+</details>
+
+## 3. Trial 적용과 테스트
+
+결과 메뉴의 `적용할 Trial 선택`에서 원하는 번호를 고릅니다. 저장 메뉴에는 거부율과 KL을 함께 고려한 파레토 최적 후보만 표시되므로 저장하려는 번호가 있는지 먼저 확인하세요. 같은 질문과 설정으로 여러 후보를 비교하면 반복이나 출력 형식의 차이를 찾기 쉽습니다.
+
+- **터미널에서 확인** — BF16과 양자화 탐색 모두 `선택한 모델과 대화`를 이용할 수 있습니다. 빈 입력을 보내면 메뉴로 돌아갑니다.
+- **웹에서 확인** — 양자화 탐색은 `2 Trial 기록`에서 행을 고르고 `W`를 누른 뒤 브라우저에서 `Trial #번호 연결`을 누릅니다. `6 서빙` → `Trial 목록` → `ON 서버 켜기` → `WEB 웹 채팅 열기`로도 접근할 수 있습니다. 기본 주소는 [127.0.0.1:18761](http://127.0.0.1:18761/)입니다.
+
+![서빙 탭의 대상 선택과 서버 시작, 웹 채팅 열기, 서버 종료](docs/images/06-serving.jpg)
+
+웹에서 고른 번호는 저장 메뉴에 자동으로 전달되지 않습니다. 마음에 든 Trial 번호를 기억해 두고 `GPU 해제`를 누른 뒤 저장 메뉴에서 같은 번호를 선택하세요.
+
+## 4. 선택한 Trial을 safetensors로 병합
+
+1. 결과 메뉴에서 테스트한 Trial 번호를 선택합니다. 탐색을 종료했다면 `Resume 이어하기`로 결과 메뉴를 다시 엽니다.
+2. `로컬 폴더에 저장`을 선택하고 `output\` 또는 그 아래의 새 폴더를 지정합니다.
+3. `LoRA 병합 후 전체 모델 저장`을 선택합니다. 가중치와 `kl-divergence.json` 기록이 끝날 때까지 기다립니다.
+
+이 병합본이 최종 GGUF를 만들 때 사용할 입력입니다. 예를 들어 `model-NVFP4-*.safetensors`의 NVFP4는 탐색 때 선택한 기반 가중치의 정밀도를 뜻합니다. 복원한 텍스트는 BF16으로 저장되며 앞선 양자화 오차는 남습니다. 저장한 모델과 원본의 KL은 `kl-divergence.json`의 `original_to_saved`에서 확인합니다.
+
+[레이어별 탐색 원리](LAYERWISE_ARA.md) · [추가 탐색과 모델 저장](docs/guide-ko.md)
+
+## 5. 최종 GGUF 만들기
+
+Trial을 적용한 모델로 GGUF를 만들려면 **`5 양자화`에서 방금 저장한 `output` 병합본을 선택**합니다. `models`를 선택하면 변경 전 원본을 양자화합니다.
+
+![양자화 화면에서 output의 Trial 96 병합본을 선택하고 IQ2_S 민감도 측정](docs/images/05-quantization.jpg)
+
+1. 원하는 형식과 파일 이름을 고릅니다. 예를 들어 IQ2_S나 IQ3_S를 선택하면 GSQ·RCO로 비트를 배정할 수 있습니다.
+2. `가중치 민감도 측정`은 411개 행렬의 출력 오차를 추정하고 비트 배정 계획을 만듭니다. `GGUF로 양자화`를 바로 실행해도 필요한 측정과 배정을 먼저 수행합니다.
+3. `GGUF로 양자화`가 끝나면 `quantization\<형식 폴더>\`에 최종 GGUF와 레이어별 배정·품질 보고서 `.gguf.json`이 함께 저장됩니다.
+
+| 형식 | 목표 bpw | 형식 | 목표 bpw |
+| --- | ---: | --- | ---: |
+| IQ2_XS | 2.50 | IQ2_S | 2.75 |
+| IQ3_XS | 3.30 | IQ3_S | 3.50 |
+| NVFP4 | 4.50 | Q4_K_M | 4.85 |
+| Q5_K_M | 행렬별 혼합 | Q6_K | 6.5625 |
+| Q8_0 | 8.50 | | |
+
+혼합 형식은 전체 텍스트 가중치의 예산을 맞추고 고정 형식은 행렬 블록 기준을 사용합니다. IQ3_XS는 이 프로젝트의 혼합 프로필 이름입니다. 실제 블록 종류는 `.gguf.json`의 `plan`에서 확인하세요.
+
+## 6. 최종 GGUF 테스트와 재양자화
+
+`6 서빙` → `테스트 대상`에서 저장한 GGUF를 고르고 `ON 서버 켜기` → `WEB 웹 채팅 열기`로 이동합니다. `연결하기`를 누른 뒤 3단계에서 사용했던 질문을 다시 보내 양자화 전후를 비교하세요.
+
+- **연결 전** 컨텍스트 16K·32K·64K·128K·160K·256K와 KV 캐시 Q4·NVFP4·Q8·FP16을 고릅니다. 처음에는 16K와 Q8로 시작해 보세요.
+- **대화 중** 사고 수준을 Off부터 Max까지 조절하고 사고 표시를 접거나 펼칠 수 있습니다. 실시간 tok/s, 컨텍스트 사용률, 질문 대기열, 코드와 표 렌더링을 지원합니다. 긴 대화는 이전 내용을 요약해 이어갑니다.
+- **연결 종료** 금색 `GPU 해제`는 모델을 내립니다. 서버까지 닫으려면 `OFF 서버 끄기`를 선택합니다. 브라우저 탭을 닫거나 새로고침하면 해당 탭의 대화가 사라집니다.
+
+![IQ2_S 로컬 웹 채팅과 사고 표시, 실시간 생성 속도 및 컨텍스트 사용률](docs/images/07-chat.jpg)
+
+웹 채팅은 양자화 모드에서 완료한 Trial과 이 프로젝트가 생성한 GGUF를 지원합니다. NVFP4 KV, 공유 임베딩 NVFP4 GGUF 로더, Blackwell FP4 프리필은 [추가 빌드](docs/setup-windows.md)가 필요합니다. 컨텍스트 길이와 처리 속도는 사용 가능한 메모리 및 CPU 오프로딩에 따라 달라집니다.
+
+반복이나 출력 오류가 발견되면 `GPU 해제` 후 `5 양자화`에서 기존 GGUF를 선택해 `민감도 재측정 후 재양자화`를 검토합니다. IQ2_S와 IQ3_S는 기존 GGUF의 오차와 이전 배정 기록을 참고해 연결된 병합 safetensors에 GSQ·RCO를 다시 적용합니다. 병합본과 보고서를 함께 보관하세요.
+
+> [!WARNING]
+> **다른 형식을 추가할 때는 같은 safetensors를 다시 선택하세요.** `quantization`의 기존 GGUF를 입력으로 고르면 같은 형식을 개선하는 재양자화로 들어갑니다. `Y`로 교체를 승인하고 새 파일이 개선 기준을 통과하면 기존 GGUF와 짝이 되는 JSON이 **영구 삭제**됩니다. [교체 기준과 보관 방법](QUANTIZATION.md)을 먼저 확인하세요.
+
+## 처음 시작하기
+
+Windows x64, Python 3.11, CUDA용 PyTorch와 NVIDIA RTX, Node.js 22 이상을 사용합니다. 웹 채팅은 JDK 17과 Gradle 8.10.2로 빌드합니다. **현재 레이어별 탐색과 양자화는 Gemma 4 31B IT Dense에 맞춰져 있습니다.**
+
+1. [Windows 설치 안내](docs/setup-windows.md)에 따라 가상환경과 CUDA용 PyTorch, 프로젝트 의존성을 설치합니다.
+2. `.\.venv\Scripts\python.exe .\prepare_windows.py`로 평가 문항과 llama.cpp b12977 양자화 도구를 준비합니다.
+3. [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 원본 BF16 샤드와 설정, 토크나이저를 `models\`에 넣습니다. `models\config.json`이 바로 보여야 합니다.
+4. 웹 채팅을 쓰려면 `gradle.bat -p .\trial-chat bootJar`로 서버를 빌드합니다.
+5. 파일 탐색기에서 **`Heretic_TUI.bat`을 더블클릭**합니다. 처음에는 `Start 새 탐색`을, 기존 기록을 이어가거나 완료한 Trial을 저장할 때는 `Resume 이어하기`를 선택합니다.
+
+모델 가중치와 개인 체크포인트는 별도로 준비합니다. 이 저장소의 Trial 96 기록은 실험 결과를 살펴보는 용도입니다. 같은 번호를 선택해 모델을 불러오려면 해당 실행의 로컬 체크포인트와 후보 가중치가 필요합니다.
+
+## 여섯 개의 탭으로 작업하기
+
+| 탭 | 할 수 있는 일 |
+| --- | --- |
+| **1 개요** | 새 탐색과 이어하기, 메모리 사용량, 추천 후보, 진행률 확인 |
+| **2 Trial 기록** | 마우스 휠로 탐색, `K`로 KL 통과 후보 필터, `B`로 우선 후보 이동, `W`로 웹에서 선택 |
+| **3 실행 로그** | Python과 llama.cpp 로그 확인, `F`로 출력 필터 전환 |
+| **4 설정** | 한국어, English, 简体中文, 日本語 중 화면 언어 선택 |
+| **5 양자화** | 민감도 측정, 비트 배정, GGUF 생성과 재양자화 |
+| **6 서빙** | Trial 또는 GGUF 선택, Spring Boot 서버 시작·종료와 웹 채팅 열기 |
+
+VRAM과 RAM 사용 목표는 각각 90%입니다. 복구 가능한 메모리 부족이 발생하면 85%로 낮춰 다시 시도할 수 있습니다.
 
 ## RTX 5090 Laptop에서 측정한 Gemma 4 31B IT
 
@@ -59,85 +181,6 @@ Trial 시간은 Optuna 기록에서 계산했습니다. 나머지는 파일 생�
 **비교 원본은 GGUF를 만들 때 사용한 Trial 96 병합 safetensors입니다.** NVFP4 기반 텍스트 가중치를 BF16으로 복원하고 LoRA를 병합한 파일입니다. 24개 고정 답변의 각 위치에서 같은 문맥을 주고 두 모델이 가장 높은 확률로 예측한 다음 토큰을 비교했습니다. 이 비율은 문항 정답률이나 Google 배포 원본과의 직접 일치율을 나타내지 않습니다.
 
 [단계별 시간과 언어별 결과](docs/gemma4-31b/README.md) · [100회 전체 기록 CSV](docs/gemma4-31b/trials.csv) · [411개 행렬별 비트 배정 CSV](docs/gemma4-31b/matrix-types.csv) · [측정값 JSON](docs/gemma4-31b/metrics.json)
-
-## 처음 시작하기
-
-Windows x64, Python 3.11, CUDA용 PyTorch와 NVIDIA RTX, Node.js 22 이상을 사용합니다. 웹 채팅은 JDK 17과 Gradle 8.10.2로 빌드합니다. **현재 레이어별 탐색과 양자화는 Gemma 4 31B IT Dense에 맞춰져 있습니다.**
-
-1. [Windows 설치 안내](docs/setup-windows.md)에 따라 가상환경과 CUDA용 PyTorch, 프로젝트 의존성을 설치합니다.
-2. `.\.venv\Scripts\python.exe .\prepare_windows.py`로 평가 문항과 llama.cpp b12977 양자화 도구를 준비합니다.
-3. [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 원본 BF16 샤드와 설정, 토크나이저를 `models\`에 넣습니다. `models\config.json`이 바로 보여야 합니다.
-4. 웹 채팅을 쓰려면 `gradle.bat -p .\trial-chat bootJar`로 서버를 빌드합니다.
-5. 파일 탐색기에서 **`Heretic_TUI.bat`을 더블클릭**합니다. 처음에는 `Start 새 탐색`을, 기존 기록을 이어가거나 완료한 Trial을 저장할 때는 `Resume 이어하기`를 선택합니다.
-
-모델 가중치와 개인 체크포인트는 별도로 준비합니다. 이 저장소의 Trial 96 기록은 실험 결과를 살펴보는 용도입니다. 같은 번호를 선택해 모델을 불러오려면 해당 실행의 로컬 체크포인트와 후보 가중치가 필요합니다.
-
-## 여섯 개의 탭으로 작업하기
-
-| 탭 | 할 수 있는 일 |
-| --- | --- |
-| **1 개요** | 새 탐색과 이어하기, 메모리 사용량, 추천 후보, 진행률 확인 |
-| **2 Trial 기록** | 마우스 휠로 탐색, `K`로 KL 통과 후보 필터, `B`로 우선 후보 이동, `W`로 웹에서 선택 |
-| **3 실행 로그** | Python과 llama.cpp 로그 확인, `F`로 출력 필터 전환 |
-| **4 설정** | 한국어, English, 简体中文, 日本語 중 화면 언어 선택 |
-| **5 양자화** | 민감도 측정, 비트 배정, GGUF 생성과 재양자화 |
-| **6 서빙** | Trial 또는 GGUF 선택, Spring Boot 서버 시작·종료와 웹 채팅 열기 |
-
-### 1–4 · 레이어를 탐색하고 Trial 고르기
-
-`Start`에서 **BF16 · Q8 · Q6 · Q4 · NVFP4** 중 평가 방식을 고릅니다. `Resume`은 이전 설정을 복구합니다. 기존 기록이 있는 상태로 새 탐색을 승인하기 전에 초기화 범위를 확인하세요.
-
-기본 구성은 구간 탐색 20회, Attention과 MLP 비교 20회, ARA 재최적화 30회, 층별 조정 30회입니다. 레이어 후보 최적화와 탐색 중 KL 평가는 BF16으로 진행합니다. 양자화 모드에서는 선택한 형식의 임시 모델에 후보 변경을 적용해 거부율을 평가합니다. VRAM과 RAM 사용 목표는 각각 90%이며 메모리 부족 복구 시 85%로 낮출 수 있습니다.
-
-![Trial 51–100의 거부 수, KL과 변경 레이어 비교](docs/images/02-trials.jpg)
-
-<details>
-<summary>실행 로그와 4개 언어 설정 화면 보기</summary>
-
-![실행 로그에서 확인하는 GSQ 민감도와 RCO 배정](docs/images/03-log.jpg)
-
-![한국어, 영어, 중국어 간체, 일본어 선택과 미리보기](docs/images/04-settings.jpg)
-
-</details>
-
-**저장하려면** 탐색 완료 후 결과 메뉴에서 원하는 Trial을 선택하고 `로컬 폴더에 저장` → `LoRA 병합 후 전체 모델 저장`을 누릅니다. 기본 위치는 `output\`입니다. 양자화 모드에서 저장한 파일명의 정밀도는 기반 모델의 형식을 뜻합니다. 복원 후 병합한 텍스트는 BF16으로 저장합니다. 원본과 병합본의 차이는 `kl-divergence.json`에서 확인할 수 있습니다.
-
-[레이어별 탐색 원리](LAYERWISE_ARA.md) · [추가 탐색과 모델 저장](docs/guide-ko.md)
-
-### 5 · GSQ·RCO로 GGUF 만들기
-
-![양자화 화면에서 output의 Trial 96 병합본을 선택하고 IQ2_S 민감도 측정](docs/images/05-quantization.jpg)
-
-1. `models`는 원본, `output`은 저장한 병합본입니다. ARA를 적용한 모델을 양자화하려면 해당 병합본을 선택하세요.
-2. `가중치 민감도 측정`은 행렬별 오차를 추정하고 비트 배정을 계산합니다. `GGUF로 양자화`를 바로 선택해도 필요한 측정을 먼저 진행합니다.
-3. 형식과 파일 이름을 고릅니다. GGUF와 레이어별 배정·품질 보고서를 `quantization\<형식 폴더>\`에 함께 저장합니다.
-
-| 형식 | 목표 bpw | 형식 | 목표 bpw |
-| --- | ---: | --- | ---: |
-| IQ2_XS | 2.50 | IQ2_S | 2.75 |
-| IQ3_XS | 3.30 | IQ3_S | 3.50 |
-| NVFP4 | 4.50 | Q4_K_M | 4.85 |
-| Q5_K_M | 행렬별 혼합 | Q6_K | 6.5625 |
-| Q8_0 | 8.50 | | |
-
-혼합 형식은 전체 텍스트 가중치의 예산을 맞추고 고정 형식은 행렬 블록 기준을 사용합니다. IQ3_XS는 이 프로젝트의 혼합 프로필 이름입니다. 실제 블록 종류는 `.gguf.json`의 `plan`에서 확인하세요.
-
-> [!WARNING]
-> **다른 형식을 추가할 때는 같은 safetensors를 다시 선택하세요.** `quantization`의 기존 GGUF를 입력으로 고르면 같은 형식을 개선하는 재양자화로 들어갑니다. `Y`로 교체를 승인하고 새 파일이 개선 기준을 통과하면 기존 GGUF와 짝이 되는 JSON이 **영구 삭제**됩니다. [교체 기준과 보관 방법](QUANTIZATION.md)을 먼저 확인하세요.
-
-### 6 · 브라우저에서 직접 대화하기
-
-`6 서빙`에서 테스트 대상 선택 → `ON 서버 켜기` → `WEB 웹 채팅 열기` 순서로 진행합니다. 기본 주소는 [127.0.0.1:18761](http://127.0.0.1:18761/)입니다. 웹에서 `연결하기`를 누를 때 모델을 적재합니다.
-
-![서빙 탭의 대상 선택과 서버 시작, 웹 채팅 열기, 서버 종료](docs/images/06-serving.jpg)
-
-- **연결 전** 컨텍스트 16K·32K·64K·128K·160K·256K와 KV 캐시 Q4·NVFP4·Q8·FP16을 고릅니다. 처음에는 16K와 Q8로 시작해 보세요.
-- **대화 중** 사고 수준을 Off부터 Max까지 조절하고 사고 표시를 접거나 펼칠 수 있습니다. 실시간 tok/s, 컨텍스트 사용률, 질문 대기열, 코드와 표 렌더링을 지원합니다. 긴 대화는 이전 내용을 요약해 이어갑니다.
-- **연결 종료** 금색 `GPU 해제`는 모델을 내립니다. 서버까지 닫으려면 `OFF 서버 끄기`를 선택합니다. 브라우저 탭을 닫거나 새로고침하면 해당 탭의 대화가 사라집니다.
-
-![IQ2_S 로컬 웹 채팅과 사고 표시, 실시간 생성 속도 및 컨텍스트 사용률](docs/images/07-chat.jpg)
-
-웹 채팅은 양자화 모드에서 완료한 Trial과 이 프로젝트가 생성한 GGUF를 지원합니다. NVFP4 KV, 공유 임베딩 NVFP4 GGUF 로더, Blackwell FP4 프리필은 [추가 빌드](docs/setup-windows.md)가 필요합니다. 컨텍스트 길이와 처리 속도는 사용 가능한 메모리 및 CPU 오프로딩에 따라 달라집니다.
 
 ## 기여자와 라이선스
 

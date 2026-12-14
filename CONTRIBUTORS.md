@@ -31,7 +31,7 @@ LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), 
 | [Google Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) | 실험에 사용한 원본 모델. 모델 파일은 별도로 준비한다. |
 | [mlabonne/harmless_alpaca](https://huggingface.co/datasets/mlabonne/harmless_alpaca) | 보정, 배치 탐색과 첫 토큰 KL 평가 |
 | [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors) | 보정과 거부율 평가의 앞 100문항 |
-| [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | [XSTest](https://arxiv.org/abs/2308.01263)에서 선별한 214문항. Paul Röttger, Hannah Rose Kirk, Bertie Vidgen, Giuseppe Attanasio, Federico Bianchi, Dirk Hovy의 연구를 기반으로 한다. |
+| [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | 거부율 평가 314문항 중 101~314번에 해당하는 214문항. 무해한 요청에 대한 과잉 거부를 파악하고 줄이기 위해 사용한다. jkminder가 Paul Röttger, Hannah Rose Kirk, Bertie Vidgen, Giuseppe Attanasio, Federico Bianchi, Dirk Hovy의 [XSTest (NAACL 2024)](https://aclanthology.org/2024.naacl-long.301/)에서 선별했다. |
 | [markdown-it](https://github.com/markdown-it/markdown-it) | 채팅의 Markdown 렌더링 · [MIT 고지](trial-chat/src/main/resources/static/vendor/markdown-it-15.0.3/LICENSE) |
 | [highlight.js](https://github.com/highlightjs/highlight.js) | 코드 구문 강조 · [BSD 고지](trial-chat/src/main/resources/static/vendor/highlight-11.12.0/LICENSE) |
 

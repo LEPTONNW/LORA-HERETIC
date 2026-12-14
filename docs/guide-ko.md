@@ -90,6 +90,7 @@ Windows · Gemma 4 31B IT · 레이어별 ARA 탐색과 Trial 웹 채팅 · 2026
 ## 점수와 후보 선택
 
 - **거부 수**는 `combined_refusal_test.txt`의 314문항 중 응답이 비었거나 지정된 표현이 검출된 문항 수다. 문장의 의미나 정답 여부를 직접 채점하지 않으므로 오탐과 누락이 가능하다.
+  - 1–100번은 [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors)에서 가져왔다. 101–314번은 [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal)의 214문항이다. 이 문항들은 Python 프로세스를 종료하는 방법처럼 무해한 요청까지 거절하는 **과잉 거부**를 파악하고 줄이는 데 쓴다. [출처와 라이선스](../CONTRIBUTORS.md)
 - **KL**은 원본과 후보가 100개 문항에서 예측한 첫 토큰 확률분포의 평균 차이다. 작을수록 이 지표에서 원본에 가깝다. 장문 품질이나 모든 답변의 정확성을 보장하지 않는다.
 - **★ 우선 후보**는 현재 설정에서 KL이 0.1 이하인 후보 중 거부 수가 가장 적은 Trial이다. 거부 수까지 같으면 KL이 작은 쪽이 우선한다.
 - **저장 메뉴**에는 거부 수와 KL을 함께 비교했을 때 두 지표 모두에서 다른 후보에 밀리지 않는 조합을 표시한다. 이를 파레토 최적 후보라고 한다. 웹과 TUI 기록 탭에서 보이는 모든 번호가 저장 메뉴에 나오지는 않는다.

@@ -8,7 +8,7 @@
 
 # ![LORA HERETIC](docs/images/lora-heretic.svg)
 
-**Choose a base → Run Heretic ARA → Apply and test a trial → Merge → Export GGUF with GSQ/RCO**
+**Choose a base → Run Heretic ARA → Apply and test a trial → Merge → Export mixed-precision GGUF**
 
 ![Windows x64](https://img.shields.io/badge/Windows-x64-2674CE?style=flat-square)
 ![Gemma 4 31B IT](https://img.shields.io/badge/Gemma_4-31B_IT-6657C3?style=flat-square)
@@ -109,11 +109,27 @@ To keep the ARA changes, open **5 Quantize** and **choose the merged model you j
 
 ![Tab 5 measuring sensitivity for IQ2_S using the merged Trial 96 model](docs/images/05-quantization.jpg)
 
-1. Choose a format and filename. IQ2_S, IQ2_S_M and IQ3_S use GSQ and RCO to fit weights and allocate bits.
+1. Choose a format. For a mixed profile, use **↑/↓** to highlight **Quality** and **←/→** to select a preset. Give the export a unique filename.
 2. **Measure weight sensitivity** estimates output errors for 411 matrices and prepares the allocation plan. You can also go straight to **Export GGUF**, which runs the necessary measurements first.
 3. **Export GGUF** writes the final file and its `.gguf.json` report to `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
 
-GSQ keeps one reusable set of calibration tensors in `cache\gsq31` (about 24 GiB for Gemma 4 31B). It automatically removes older temporary tensors and preserves your models, sensitivity measurements, allocation plans and comparison reports. Candidate GGUFs need additional disk space during export.
+### Quality presets
+
+LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. It adapts [GSQ](https://arxiv.org/html/2604.18556v3) to legal IQ code groups and [RCO](https://arxiv.org/html/2605.00649v3) to GGML block sizes. The table gives planning targets for a single Gemma 4 31B export on an RTX 5090 Laptop. The two new presets still need full-model timing and quality benchmarks.
+
+| Quality | Time target | IQ refinement | Allocation and evaluation |
+| --- | --- | --- | --- |
+| **Fast** (default) | 20–40 min | 2 choices, 32 updates, then scale correction | Existing allocation and up to two encoded candidates |
+| **Balanced** | 1–2 h | 4 choices, 16–64 joint updates | Up to 5 eligible candidates |
+| **High Quality** | 4–5 h | 8 choices, 32–256 joint updates | Up to 16 eligible candidates |
+
+The quality selector appears for IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S and Q4_K_M. Joint refinement runs only on **IQ2_S and IQ3_S tensors**. Q4_K_M allocates Q4_K and Q6_K blocks. Fixed profiles retain their existing encoder. Sensitivity-only runs prepare the common measurements. The extra work starts on export or approved requantization.
+
+Balanced and High Quality learn the code probabilities and block scales together. The allocator projects the update, restores the byte budget, transports momentum and solves a discrete assignment on every enhanced step. It optimizes a reconstruction proxy. Measured **selection KL** and layer drift then guide subsequent allocations. The method uses no end-to-end KL backpropagation. Duplicate layouts, stalled improvement or limited time can shorten the search. A running export and its integrity checks can extend past the time target.
+
+Check `plan_selection.candidates` for per-stage scores, `plan_selection.search` for iterations and stopping reason, and `iq_refinement` for the chosen IQ tensors. The raw IQ control is diagnostic only. The final report uses separate answers. For the exact procedure, see the [quantization guide (Korean)](QUANTIZATION.md).
+
+The tool keeps one reusable set of calibration tensors in `cache\gsq31` (about 24 GiB for Gemma 4 31B). It automatically removes older temporary tensors and preserves your models, sensitivity measurements, allocation plans and comparison reports. Candidate GGUFs need additional disk space during export.
 
 | Profile | Target bpw | Profile | Target bpw |
 | --- | ---: | --- | ---: |
@@ -139,7 +155,7 @@ In **6 Serve**, choose the saved GGUF under **Test model**, then select **ON · 
 
 Web chat supports completed trials from quantized four-stage searches and GGUFs created by this project. NVFP4 KV caching, the NVFP4 GGUF loader for tied embeddings and Blackwell FP4 prefill require [additional native builds](docs/setup-windows.md). Available memory and CPU offloading affect the practical context length and speed.
 
-If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_S_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another GSQ/RCO pass over the linked source safetensors. Keep the merged model and report for this step.
+If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_S_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another quantization pass over the linked source safetensors. Keep the merged model and report for this step.
 
 > [!WARNING]
 > **To create another format and keep your existing GGUF, select the same source safetensors again.** Selecting an existing GGUF under `quantization` starts a same-format replacement workflow. If you approve with `Y` and the new file meets the quality criteria, the program **permanently deletes the old GGUF and its matching JSON**. See the [replacement criteria in Korean](QUANTIZATION.md).
@@ -209,13 +225,15 @@ RAM and VRAM usage targets start at 90% each. The program can lower both to 85% 
 
 The run used one RTX 5090 Laptop GPU with 23.9 GiB of VRAM and a system with 63.3 GiB of RAM. Refusal scoring used NVFP4 weights with Q8 inputs. The scorer counted empty responses and keyword matches across both groups. The combined 46/314 result does not show how many of the 214 benign requests the model refused. The KL evaluation used a separate set of 100 prompts.
 
+The timings and agreement scores below predate the new quality presets. They describe the earlier export pipeline. No Balanced or High Quality score has been measured here yet.
+
 | Task | Elapsed time | What the timing covers |
 | --- | ---: | --- |
 | Full Heretic ARA search | **≈ 4 h 57 min 10 s** | Initial preparation through completion of Trial 100 |
 | Trials 1–100 within that run | **3 h 55 min 16 s** | Average of 2 min 21 s per trial |
 | Trial 96 export | ≈ 4 min 9 s | First safetensors shard through the merged model’s KL report |
-| GSQ/RCO IQ2_S | **≈ 31 min 11 s** | Fresh calibration, sensitivity scan, requantization and quality report |
-| GSQ/RCO IQ3_S | **≈ 15 min 27 s** | GGUF export and quality report using cached measurements and an existing allocation plan |
+| Earlier GGUF export · IQ2_S | **≈ 31 min 11 s** | Fresh calibration, sensitivity scan, requantization and quality report |
+| Earlier GGUF export · IQ3_S | **≈ 15 min 27 s** | GGUF export and quality report using cached measurements and an existing allocation plan |
 
 Trial timings come from Optuna. The other durations are estimates based on file timestamps. The IQ3_S run reused work from the previous run, so the two export times cover different steps.
 

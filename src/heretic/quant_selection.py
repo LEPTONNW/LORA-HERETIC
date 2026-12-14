@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import tempfile
+import time
 from contextlib import ExitStack
 
 
@@ -85,7 +86,8 @@ def _publish_bytes(candidate, path, profile, result):
     result["sha256"] = digest.hexdigest()
 
 
-def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None):
+def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
+           quality_mode="fast", started=None, reference=None):
     import dense31 as d
     import export31
     from quality_data31 import GSQ_STEPS, REFIT_STEPS
@@ -110,19 +112,42 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None):
     if shutil.disk_usage(work).free < 2*size+256*2**20:
         raise OSError("후보 비교와 저장에 GGUF 두 개 분량의 임시 여유 공간이 필요합니다.")
 
+    search = None
+    if quality_mode != "fast":
+        import allocate31
+        from .quant_search import Search
+
+        # Manual BPW plans share the original measurement table. Repairs have
+        # their own updated table. Never reuse a historical allocation by name.
+        source = work if repair else d.work
+        rows = json.loads((source / "sensitivity.json").read_bytes())
+        search = Search(quality_mode, started if started is not None else time.monotonic(),
+                        rows, plan, allocate31.solve)
+        plans = search.propose()
+        calibration["sensitivity_gsq_steps"] = calibration.pop("gsq_steps")
+        calibration["cached_plan_steps"] = calibration.pop("rco_steps")
+        if reference is None:
+            reference = {}
     options = []
     records = []
     shared = None
     with ExitStack() as stack:
         for tag, layout in plans:
-            print(f"GGUF · {tag} · {len(options)+1}/{len(plans)}",flush=True)
+            begin = time.monotonic()
+            control = bool(search and search.raw)
+            limit = search.config["proposals"] if search else len(plans)
+            index = len(search.history) + 1 if search else len(records) + 1
+            step = "control" if control else f"{index}/{limit}"
+            print(f"GGUF · {quality_mode} · {tag} · {step}",flush=True)
             # Windows reserves the scratch path and removes it on last handle close.
             # GGUFReader / NumPy use the open file itself, never a second open by path.
             handle = stack.enter_context(tempfile.NamedTemporaryFile(
                 mode="w+b",dir=work,prefix="candidate-",suffix=".gguf",delete=True))
             result = export31.write_candidate(handle,profile,name,plan=layout,
-                                               reuse=options[0][1] if options else None)
-            if repair:
+                                               reuse=options[0][1] if options else None, tuning=search)
+            if search and layout["bytes"] != plan["bytes"]:
+                raise ValueError("Search changed the requested GGUF payload budget")
+            if repair and not control:
                 details = copy.deepcopy(repair)
                 refine(handle,profile,details,shared=shared)
                 handle.flush()
@@ -131,29 +156,53 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None):
                 details["changed_formats"] = {
                     k:[prior["plan"][k],v] for k,v in result["plan"].items() if prior["plan"][k]!=v}
                 result["repair"] = details
-                shared = {r["name"]:r for r in details["remeasured"]}
+            if search:
+                previous = options[0][2]["iq_refinement"] if options else {}
+                result["iq_refinement"] = {
+                    key: row for key, row in {**previous, **search.audit}.items()
+                    if result["plan"].get(key) in ("IQ2_S","IQ3_S") and "tile_steps" in row}
             if profile == "IQ2_S_M":
                 floors = check_iq2_plan(result["plan"], gguf=True)
                 result["precision_floor"] = dict(layers=list(range(52,60)), minimum_formats=floors,
                                                  allocator_signature=plan["allocator_signature"])
-            quality = quality_report(handle,label=tag)
+            eval_started = time.monotonic()
+            quality = quality_report(handle,label=tag,reference=reference)
             result["quality"] = quality
             rank = selection_key(quality)
             selection = quality["selection"]
-            if options and selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
+            if records and selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
                 raise ValueError("Candidate selection inputs changed")
             records.append(dict(selection,tag=tag,mean_hidden_nmse=rank[-1],
                                 actual_bpw=result["actual_bpw"],types=result["types"]))
-            options.append((rank,handle,result,tag))
+            elapsed = time.monotonic()-begin
+            records[-1].update(seconds=round(elapsed,3), eligible=not control)
+            if search:
+                from .quant_search import fingerprint
+                records[-1].update(plan_sha256=fingerprint(layout), proxy=layout["objective"],
+                                   allocation_origin=layout.get("origin", "development_dp"),
+                                   report_metrics=quality["metrics"])
+                if control:
+                    records[-1]["purpose"] = "unrefined IQ control"
+                search.observe(layout, rank, quality, elapsed, time.monotonic()-eval_started)
+            # At most two scratch GGUFs, even for a long feedback sequence.
+            if control or (options and rank >= options[0][0]):
+                handle.close()
+            else:
+                if options:
+                    options.pop()[1].close()
+                options.append((rank,handle,result,tag))
+                if repair:
+                    shared = {row["name"]:row for row in details["remeasured"]}
             print(f"GGUF · {tag} · selection KL {rank[0]:.6f} · "
                   f"top-1 {selection['metrics']['top1_agreement_pct']:.2f}%",flush=True)
 
-        _, winner, result, tag = min(options,key=lambda option:option[0])
-        for _,handle,_,_ in options:
-            if handle is not winner:
-                handle.close()
+        _, winner, result, tag = options[0]
         result["plan_selection"] = dict(selected=tag,candidates=records,
                                          order=["kl_asc","top1_desc","mean_hidden_nmse_asc"])
+        if search:
+            result["plan_selection"]["search"] = search.summary()
+            calibration["rco_steps"] = sum(x.get("steps",0) for x in search.runs)
+            print(f"GGUF · {quality_mode} · {search.done} · {len(records)} measurements",flush=True)
         if mixed or repair:
             result["calibration"] = calibration
         if mixed:

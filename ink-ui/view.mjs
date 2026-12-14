@@ -471,7 +471,7 @@ function toolRows(ui,w,space){
     rows.push(inset(w,panel,title('− '+file.folder,gold)))
     rows.push(inset(w,panel,sub('− '+file.name+'.gguf.json')))
     rows.push(inset(w,panel,title('+ '+file.output+'.gguf',mint)))
-    rows.push(inset(w,bg,sub(file.profile+' · '+t('qGate'))))
+    rows.push(inset(w,bg,sub(file.profile+' · '+t('qMode_'+file.quality)+' · '+t('qGate'))))
     rows.push(inset(w,bg,title(t('qRepairKeys'),gold)))
     return rows
   }
@@ -479,9 +479,14 @@ function toolRows(ui,w,space){
   if(q){
     const p=tool.profile
     const target=p?.bpw ? t('qTarget')+' '+p.bpw.toFixed(p.bpw===6.5625?4:2)+' bpw' : 'llama.cpp b12977'
-    banner('GSQ  ·  RCO     /     GGUF',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
+    if(space>=7)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
     line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
+    if(p?.rco){
+      const mode=tool.quality
+      const goal={fast:'20–40 min',balanced:'1–2 h',high:'4–5 h'}[mode]
+      line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+t('qQualityTarget')+' '+goal,mint)
+    }
     if(space>=15 && !tool.repair){
       let choices=[], used=0
       for(const option of tool.formats){
@@ -495,7 +500,7 @@ function toolRows(ui,w,space){
       if(choices.length)rows.push(inset(w,panel,choices))
     }
     line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.name+'.gguf',tool.editing?gold:ink)
-    line(3,'GSQ · RCO',t(tool.repair?'qRebuild':'qMeasure')+(w>=84?'   ·   411 matrices':''),violet)
+    line(3,'GSQ / RCO inspired',t(tool.repair?'qRebuild':'qMeasure')+(w>=84?'   ·   411 matrices':''),violet)
     line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
     rows.push(inset(w,bg,sub('quantization\\'+(p?.sub||'—')+'\\'),title(tool.name+'.gguf',soft)))
     if(tool.job || tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))

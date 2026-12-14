@@ -37,7 +37,7 @@ class CaptureRetentionTests(TestCase):
         for name in ("sensitivity.json", "plan-IQ2_S.json", "extra.safetensors",
                      "repairs/previous/comparison.json", "repairs/previous/head.safetensors"):
             file = self.old / name
-            file.parent.mkdir(exist_ok=True)
+            file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(b"keep")
         (self.work / "activation-02.partial").write_bytes(b"partial")
         cache.ensure_capture(self.work, self.signature, lambda: self.fail("Unexpected rebuild"))

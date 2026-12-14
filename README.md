@@ -111,6 +111,8 @@ To keep the ARA changes, open **5 Quantize** and **choose the merged model you j
 2. **Measure weight sensitivity** estimates output errors for 411 matrices and prepares the allocation plan. You can also go straight to **Export GGUF**, which runs the necessary measurements first.
 3. **Export GGUF** writes the final file and its `.gguf.json` report to `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
 
+GSQ keeps one reusable set of calibration tensors in `cache\gsq31` (about 24 GiB for Gemma 4 31B). It automatically removes older temporary tensors and preserves your models, sensitivity measurements, allocation plans and comparison reports. Candidate GGUFs need additional disk space during export.
+
 | Profile | Target bpw | Profile | Target bpw |
 | --- | ---: | --- | ---: |
 | IQ2_XS | 2.50 | IQ2_S | 2.75 |

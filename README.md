@@ -25,6 +25,9 @@ Gemma 4 31B IT를 제 RTX 5090 Laptop에서 돌려 보니 BF16 가중치만 약 
 > **원작자 [p-e-w · Philipp Emanuel Weidmann](https://github.com/p-e-w)**<br>
 > LORA HERETIC은 [p-e-w/heretic](https://github.com/p-e-w/heretic)의 [2.1.0 소스](https://github.com/p-e-w/heretic/tree/4f89482c0d63f2552a582215939910f9f45a3e5f)를 가져와 확장한 독립 프로젝트입니다. 원본의 Git 이력과 저작권 고지를 유지했습니다.
 
+> [!TIP]
+> **실행 방법** — [처음 설치](docs/setup-windows.md)를 마친 뒤 Windows 파일 탐색기에서 프로젝트 폴더의 **`Heretic_TUI.bat`을 더블클릭**하세요. 첫 화면에서 `Start 새 탐색` 또는 `Resume 이어하기`를 고르고 Enter를 누르면 됩니다.
+
 ![LORA HERETIC 개요 화면. Trial 100회 완료, 추천 후보 96번과 거부율 추이](docs/images/01-overview.jpg)
 
 ## RTX 5090 Laptop에서 측정한 Gemma 4 31B IT
@@ -60,7 +63,7 @@ Windows x64, Python 3.11, CUDA용 PyTorch와 NVIDIA RTX, Node.js 22 이상을 �
 2. `.\.venv\Scripts\python.exe .\prepare_windows.py`로 평가 문항과 llama.cpp b12977 양자화 도구를 준비합니다.
 3. [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 원본 BF16 샤드와 설정, 토크나이저를 `models\`에 넣습니다. `models\config.json`이 바로 보여야 합니다.
 4. 웹 채팅을 쓰려면 `gradle.bat -p .\trial-chat bootJar`로 서버를 빌드합니다.
-5. `Heretic_TUI.bat`을 실행합니다. 처음에는 `Start`, 기존 탐색이 있으면 `Resume`을 선택합니다.
+5. 파일 탐색기에서 **`Heretic_TUI.bat`을 더블클릭**합니다. 처음에는 `Start 새 탐색`을, 기존 기록을 이어가거나 완료한 Trial을 저장할 때는 `Resume 이어하기`를 선택합니다.
 
 모델 가중치와 개인 체크포인트는 별도로 준비합니다. 이 저장소의 Trial 96 기록은 실험 결과를 살펴보는 용도입니다. 같은 번호를 선택해 모델을 불러오려면 해당 실행의 로컬 체크포인트와 후보 가중치가 필요합니다.
 

@@ -81,7 +81,9 @@ gradle.bat -p .\trial-chat bootJar
 .\Heretic_TUI.bat
 ```
 
-`trial-chat\build\libs\trial-chat-gguf.jar`가 생성되면 `6 서빙`에서 서버를 시작할 수 있다. 기본 주소는 [127.0.0.1:18761](http://127.0.0.1:18761/)이다. 새 설치는 Trial 기록이 비어 있다. `1 개요`에서 새 탐색을 시작하거나 `5 양자화`에서 원본을 선택해 GGUF를 만들 수 있다.
+설치 후에는 **파일 탐색기에서 프로젝트 폴더의 `Heretic_TUI.bat`을 더블클릭**해도 같은 화면이 열린다. 새 설치는 Trial 기록이 비어 있다. `1 개요`에서 `Start 새 탐색`을 고르거나 `5 양자화`에서 원본을 선택해 GGUF를 만들 수 있다. 기존 기록을 불러올 때는 `Resume 이어하기`를 고른다.
+
+`trial-chat\build\libs\trial-chat-gguf.jar`가 생성되면 `6 서빙`에서 서버를 시작할 수 있다. 기본 주소는 [127.0.0.1:18761](http://127.0.0.1:18761/)이다.
 
 기존 방식의 `Start_Heretic.bat`을 사용할 때만 `config.cpu-gpu.toml`을 검토한 뒤 `config.toml`로 별도 복사한다. 기본 TUI는 `config.layerwise.toml`을 사용한다.
 

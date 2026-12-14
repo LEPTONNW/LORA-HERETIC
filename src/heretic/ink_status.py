@@ -7,7 +7,7 @@ import time
 import tomllib
 from dataclasses import asdict
 
-from .project_paths import MODEL, ROOT, STAGED, PROJECT_ID, active_journal
+from .project_paths import MODEL, ROOT, STAGED, PROJECT_ID, active_journal, missing_model_file
 from .quantization import PROFILES, TARGETS, RCO, sources, models
 from .tui_status import Hardware, Snapshot, in_use
 
@@ -23,8 +23,10 @@ def monitor():
     try:
         while True:
             hardware.sample()
+            missing = missing_model_file(MODEL)
             event = dict(
-                project=PROJECT_ID, formats=formats, sources=sources(),
+                project=PROJECT_ID, formats=formats, missingModel=missing,
+                sources=[s for s in sources() if not missing or s["folder"] != "models"],
                 ggufs=[item for item, _, _ in models()],
                 gpu=hardware.gpu, vram=hardware.vram, ram=hardware.ram, busy=in_use(),
                 model=str(MODEL), journal=str(STAGED), fresh=str(STAGED),

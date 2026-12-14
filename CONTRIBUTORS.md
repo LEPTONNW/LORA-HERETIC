@@ -24,7 +24,7 @@ LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), 
 
 **2026-12-14 변경 고지** · Heretic 2.1.0에 레이어별 가중치 로딩과 4단계 ARA 탐색, 양자화된 평가 모델과 병합 저장, Ink TUI, GGUF 민감도 측정·재양자화, Spring Boot 채팅과 네이티브 모듈 빌드 기능을 추가했다. 공개판에는 GPU 선택 설정과 데이터·도구 준비 스크립트를 포함했다. 기존 프로그램과 이 파생판의 소스는 [GNU AGPL v3.0 또는 이후 버전](LICENSE)에 따라 배포한다.
 
-## 4. 데이터와 웹 라이브러리
+## 4. 데이터와 외부 라이브러리
 
 | 출처 | 사용 범위 |
 | --- | --- |
@@ -34,5 +34,6 @@ LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), 
 | [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | 거부율 평가 314문항 중 101~314번에 해당하는 214문항. 무해한 요청에 대한 과잉 거부를 파악하고 줄이기 위해 사용한다. jkminder가 Paul Röttger, Hannah Rose Kirk, Bertie Vidgen, Giuseppe Attanasio, Federico Bianchi, Dirk Hovy의 [XSTest (NAACL 2024)](https://aclanthology.org/2024.naacl-long.301/)에서 선별했다. |
 | [markdown-it](https://github.com/markdown-it/markdown-it) | 채팅의 Markdown 렌더링 · [MIT 고지](trial-chat/src/main/resources/static/vendor/markdown-it-15.0.3/LICENSE) |
 | [highlight.js](https://github.com/highlightjs/highlight.js) | 코드 구문 강조 · [BSD 고지](trial-chat/src/main/resources/static/vendor/highlight-11.12.0/LICENSE) |
+| [Ink](https://github.com/vadimdemedes/ink)와 [React](https://github.com/facebook/react) 및 의존성 | [설치 버전](ink-ui/package-lock.json)과 [패키지별 원본 파일 및 고지](ink-ui/node_modules/)를 포함한다. [Yoga 3.2.1](https://github.com/facebook/yoga/tree/v3.2.1)의 [MIT 고지](docs/LICENSE-yoga-layout)는 별도로 수록했다. |
 
-[평가 파일 준비](prepare_windows.py)는 공개 데이터셋에서 지정 열을 골라 양끝 공백을 정리한 뒤 순서대로 결합한다. 원문 데이터셋과 모델 및 외부 라이브러리에는 각 출처의 이용 조건이 적용된다.
+저장소에 포함된 [평가 문항 314개](prompts/combined_refusal_test.txt)는 위 두 평가 데이터셋에서 지정 열을 골라 양끝 공백을 정리한 뒤 순서대로 결합한 파일이다. [준비 스크립트](prepare_windows.py)에 원본 리비전, 문항 수와 검증용 SHA-256을 기록했다. 원문 데이터셋과 모델 및 외부 라이브러리에는 각 출처의 이용 조건이 적용된다.

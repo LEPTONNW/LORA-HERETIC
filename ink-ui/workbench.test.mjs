@@ -76,6 +76,24 @@ test('failed server launch releases controls even if no exit is emitted',async()
   }
 })
 
+test('the home screen shows missing model files and clears the warning after a refresh',()=>{
+  for(const lang of languages){
+    const ui=session()
+    ui.language=lang
+    ui.t=translator(lang)
+    const screen=()=>Screen({ui,columns:132,rows:36}).props.children
+      .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+    ui.accept({...ui.stats,model:'D:\\Heretic\\models',missingModel:'config.json'})
+    assert.ok(screen().includes(ui.t('missingModel')))
+    assert.ok(screen().includes('models\\config.json'))
+    ui.launch(true)
+    assert.equal(ui.notice,ui.t('missingModel'))
+    ui.accept({...ui.stats,missingModel:''})
+    assert.equal(ui.notice,'')
+    assert.ok(!screen().includes(ui.t('missingModel')))
+  }
+})
+
 test('six mouse regions fit in every supported language and viewport',()=>{
   const ui=session()
   for(const lang of languages){

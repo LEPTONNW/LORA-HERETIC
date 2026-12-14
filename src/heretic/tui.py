@@ -28,7 +28,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import TextArea
 
 from .tui_log import Log, clip, wrap
-from .project_paths import MODEL, ROOT, STAGED, active_journal, staged_journal
+from .project_paths import MODEL, ROOT, STAGED, active_journal, missing_model_file, staged_journal
 from .tui_status import Hardware, Snapshot, in_use
 
 STYLE = Style.from_dict({
@@ -190,6 +190,7 @@ class Dashboard:
 
     def poll(self):
         self.hardware.sample()
+        self.missing_model = missing_model_file(MODEL)
         busy = not self.process and in_use()
         if self.external != busy:
             self.external = busy
@@ -242,6 +243,10 @@ class Dashboard:
     def launch(self):
         if self.index == 2:
             self.app.exit()
+            return
+        if missing_model_file(MODEL):
+            self.auto_format = ""
+            self.log.add(f"원본 모델을 models 폴더에 넣어 주세요.  {MODEL}", ("WARN", "gold", 2))
             return
         if in_use():
             self.next_update = 0
@@ -523,7 +528,8 @@ class Dashboard:
         if self.stopping:
             title = "현재 작업에 Ctrl+C 중단 요청을 보낼까요?"
         elif self.home:
-            title = "작업 선택"
+            title = (f"원본 모델을 models 폴더에 넣어 주세요.  {MODEL / self.missing_model}"
+                     if self.missing_model else "작업 선택")
         elif self.question:
             title = self.question["message"]
             if title.startswith("What do you want to do"):

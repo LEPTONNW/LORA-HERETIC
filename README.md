@@ -33,7 +33,7 @@ I expect most people running models locally to use a quantized model in the end.
 ## 1. Choose a base for Heretic ARA
 
 > [!IMPORTANT]
-> **First run** — [Complete Windows setup](#quick-start) before opening the TUI. The download includes `models\` and `output\`. Create the local Python environment, prepare the tools and place the original Gemma 4 31B IT BF16 files directly in `models\`. Check that `models\config.json` exists. Leave `output\` for your saved trials.
+> **First run** — Install [Python 3.11 x64](https://www.python.org/downloads/windows/) and [Node.js 22 or later](https://nodejs.org/), then **double-click `Heretic_TUI.bat`**. The launcher sets up a local Python environment. The 314 evaluation prompts and Ink packages are included. If the original model is missing, the TUI shows which file belongs in `models\`.
 
 **Double-click `Heretic_TUI.bat` in Windows File Explorer.** Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
 
@@ -144,22 +144,19 @@ If you notice repetition or other output problems, click **Free GPU**, select th
 
 The layerwise search and quantization tools currently target **Gemma 4 31B IT Dense**. You need Windows x64, Python 3.11, an NVIDIA RTX GPU with a compatible driver, CUDA-enabled PyTorch and Node.js 22 or later. Web chat also requires JDK 17 and Gradle 8.10.2.
 
-### 1. Install the project
+### 1. Open the TUI
 
-Open PowerShell and run the following commands. If you already cloned the project or extracted a ZIP, open PowerShell in the folder containing `Heretic_TUI.bat` and start at `py -3.11 -m venv .venv`. The PyTorch line uses the CUDA 13.2 build from the experiment. If your GPU or driver requires a different build, use the [PyTorch installer](https://pytorch.org/get-started/locally/) to choose a compatible Windows CUDA build for this virtual environment.
+Extract the ZIP and double-click `Heretic_TUI.bat`, or use PowerShell.
 
 ```powershell
 git clone https://github.com/LEPTONNW/LORA-HERETIC.git
 Set-Location -LiteralPath .\LORA-HERETIC
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --index-url https://download.pytorch.org/whl/cu132
-.\.venv\Scripts\python.exe -m pip install -e .
-npm.cmd ci --prefix .\ink-ui --ignore-scripts --no-fund --no-audit
-.\.venv\Scripts\python.exe .\prepare_windows.py
+.\Heretic_TUI.bat
 ```
 
-The [preparation script](prepare_windows.py) assembles and verifies the 314 evaluation prompts and downloads the pinned llama.cpp b12977 conversion and quantization tools.
+The [first-run installer](prepare_windows.py) creates `.venv`, installs CUDA PyTorch, torchvision and the project dependencies, verifies the [314 prompts](prompts/combined_refusal_test.txt), and downloads missing llama.cpp b12977 tools. Allow several GB of downloads on the first run. Later launches reuse installed packages and tools. Ink uses the bundled `ink-ui\node_modules`. The Python console is available if Node.js 22+ is missing.
+
+The automatic installer uses the CUDA 13.2 build from the experiment. If your driver needs another build, install a [compatible CUDA pair](https://pytorch.org/get-started/locally/) in the project environment before first launch. You install Python and the NVIDIA driver separately.
 
 ### 2. Add the model and build web chat
 
@@ -167,12 +164,13 @@ Download the original [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B
 
 | First run setup message | What to do |
 | --- | --- |
-| `.venv\Scripts\python.exe` | Complete step 1 in this copy of the project. |
+| Python 3.11 x64 required | Install 64-bit Python 3.11 and reopen the launcher. |
+| Setup failed | Review the reported installation or network error, then reopen the launcher to retry. |
 | `config.layerwise.toml` | Restore the [bundled configuration](config.layerwise.toml) next to `Heretic_TUI.bat`. |
-| `prompts\combined_refusal_test.txt` | Run `.\.venv\Scripts\python.exe .\prepare_windows.py` after installing dependencies. |
+| `prompts\combined_refusal_test.txt` | Setup checks the file against its original SHA-256. It preserves any modified copy. Back up your edits before restoring the bundled file. |
 | `models\config.json` | Check the folder depth. The file belongs directly under `models\`, alongside the weights and tokenizer. |
 
-The launcher recreates missing `models\` and `output\` folders. Keep `output\` available for the first export. If it already contains a previous export, choose a new subfolder. After addressing the listed items, reopen `Heretic_TUI.bat`.
+The launcher recreates missing `models\` and `output\` folders. The dashboard checks for the original model files every second. Once the notice clears, select Start or Resume. If `output\` already contains a previous export, choose a new subfolder.
 
 To enable web chat, build the server once from the project root.
 

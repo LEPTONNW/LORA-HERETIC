@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import stat
@@ -20,6 +21,33 @@ CHECKPOINTS = ROOT / "checkpoints_layerwise"
 STAGED = CHECKPOINTS / "staged"
 LOCAL_RUNTIME = ROOT / "trial-chat" / "runtime"
 PROJECT_ID = hashlib.sha256(str(ROOT).casefold().encode("utf-8")).hexdigest()
+
+
+def missing_model_file(folder: Path) -> str:
+    """Check filenames only, without loading weights or initializing CUDA."""
+    def present(path):
+        return path.is_file() and path.stat().st_size > 0
+
+    name = "config.json"
+    try:
+        for name in ("config.json", "tokenizer.json"):
+            if not present(folder / name):
+                return name
+        name = "model.safetensors.index.json"
+        index = folder / name
+        if not index.exists():
+            return "" if present(folder / "model.safetensors") else name
+        weights = json.loads(index.read_bytes())["weight_map"]
+        if not isinstance(weights, dict) or not weights:
+            return name
+        for shard in set(weights.values()):
+            if not isinstance(shard, str) or Path(shard).name != shard or not shard.endswith(".safetensors"):
+                return name
+            if not present(folder / shard):
+                return shard
+    except (OSError, KeyError, TypeError, ValueError):
+        return name
+    return ""
 
 
 def export_directory_in_use(folder: Path) -> bool:

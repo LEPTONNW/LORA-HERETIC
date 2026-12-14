@@ -33,7 +33,7 @@ Gemma 4 31B IT를 제 RTX 5090 Laptop에서 돌려 보니 BF16 가중치만 약 
 ## 1. ARA 탐색에 쓸 가중치 선택
 
 > [!IMPORTANT]
-> **처음 실행하기 전에** [Windows 설치 안내](docs/setup-windows.md)에 따라 가상환경과 도구를 준비하세요. 저장소에는 `models\`와 `output\` 폴더가 포함됩니다. 원본 Gemma 4 31B IT BF16 모델은 별도로 받아 `models\config.json`이 바로 보이도록 넣으세요. `output\`은 Trial 결과물을 저장하는 폴더입니다.
+> **처음 실행하기** — [Python 3.11 64비트](https://www.python.org/downloads/windows/)와 [Node.js 22 이상](https://nodejs.org/)을 설치하고 **`Heretic_TUI.bat`을 더블클릭**하세요. 가상환경과 필요한 패키지는 자동으로 준비합니다. 평가 문항 314개와 Ink 의존성은 저장소에 포함됩니다. 원본 모델이 없으면 TUI 안에서 `models\` 폴더와 필요한 파일을 안내합니다.
 
 Windows 파일 탐색기에서 프로젝트 폴더의 **`Heretic_TUI.bat`을 더블클릭**하세요. 첫 화면에서 `Start 새 탐색` 또는 `Resume 이어하기`를 고르고 Enter를 누르면 됩니다.
 
@@ -144,11 +144,11 @@ GSQ는 `cache\gsq31`에 최근 보정 텐서 한 세트만 유지합니다. Gemm
 
 Windows x64, Python 3.11, CUDA용 PyTorch와 NVIDIA RTX, Node.js 22 이상을 사용합니다. 웹 채팅은 JDK 17과 Gradle 8.10.2로 빌드합니다. **현재 레이어별 탐색과 양자화는 Gemma 4 31B IT Dense에 맞춰져 있습니다.**
 
-1. [Windows 설치 안내](docs/setup-windows.md)에 따라 가상환경과 CUDA용 PyTorch, 프로젝트 의존성을 설치합니다.
-2. `.\.venv\Scripts\python.exe .\prepare_windows.py`로 평가 문항과 llama.cpp b12977 양자화 도구를 준비합니다.
-3. [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 원본 BF16 샤드와 설정, 토크나이저를 `models\`에 넣습니다. `models\config.json`이 바로 보여야 합니다.
-4. 웹 채팅을 쓰려면 `gradle.bat -p .\trial-chat bootJar`로 서버를 빌드합니다.
-5. 파일 탐색기에서 **`Heretic_TUI.bat`을 더블클릭**합니다. 처음에는 `Start 새 탐색`을, 기존 기록을 이어가거나 완료한 Trial을 저장할 때는 `Resume 이어하기`를 선택합니다.
+1. 저장소를 복제하거나 ZIP 압축을 풀고 **`Heretic_TUI.bat`을 더블클릭**합니다. Python 3.11 64비트가 없으면 설치 안내가 나옵니다.
+2. 첫 실행에서 `.venv`를 생성하고 CUDA용 PyTorch와 torchvision, 프로젝트 의존성, llama.cpp b12977 도구를 준비합니다. 처음에는 수 GB의 다운로드가 필요할 수 있습니다. 이후에는 설치된 패키지와 도구를 재사용합니다.
+3. TUI의 안내에 따라 [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 원본 BF16 샤드와 설정, 토크나이저를 `models\` 바로 아래에 넣습니다. 1초마다 파일을 확인하므로 창을 다시 열 필요가 없습니다.
+4. 새 작업은 `Start 새 탐색`, 기존 기록을 이어가거나 완료한 Trial을 저장할 때는 `Resume 이어하기`를 선택합니다. `output\`은 결과물을 저장하는 폴더입니다.
+5. 웹 채팅을 쓰려면 `gradle.bat -p .\trial-chat bootJar`로 서버를 빌드합니다.
 
 **첫 실행 준비 화면이 뜨면** [누락 항목별 해결 방법](docs/setup-windows.md#첫-실행-준비-화면)에서 해당 경로를 확인하세요. `config.layerwise.toml`은 저장소에 포함된 실행 설정이고, `models\config.json`은 원본 모델에 포함된 설정입니다. 두 기본 폴더의 `.gitkeep`은 그대로 두어도 됩니다.
 

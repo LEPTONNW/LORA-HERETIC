@@ -104,6 +104,7 @@ export class Session {
     this.historyStart=this.historyIndex===null ? null : Math.max(0,Math.min(lastStart,start+delta))
   }
   openTrialChat() {
+    if (this.stats.missingModel) {this.notice=this.t('missingModel');return}
     if (this.openingChat) return
     const list=this.historyRows
     const row=list[this.historyWindow(list.length).focus]
@@ -148,6 +149,7 @@ export class Session {
   accept(msg) {
     const {study, ...stats} = msg
     const before = this.observer
+    if (this.stats.missingModel && !stats.missingModel && this.notice===this.t('missingModel')) this.notice=''
     this.stats = stats
     this.tools.sync()
     if (this.issue !== 'checkpointError' && msg.problem) this.logs.add(msg.problem,'WARN')
@@ -192,6 +194,7 @@ export class Session {
   launch(resume) {
     if (this.tools.job || this.tools.preparing){this.notice=this.t('qBusy');return}
     if (!this.home || this.issue) return
+    if (this.stats.missingModel) {this.auto='';this.notice=this.t('missingModel');return}
     if (resume && !this.study.precision) { this.notice = this.t('noResume'); return }
     const s = this.stats
     const p = this.worker = spawn(python, [

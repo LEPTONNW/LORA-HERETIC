@@ -14,6 +14,7 @@ from statistics import mean
 import psutil
 
 from .project_paths import CHECKPOINTS, ROOT, STAGED, active_journal
+from .refusal_groups import trial_counts
 
 
 @dataclass
@@ -114,7 +115,9 @@ class Snapshot:
                 out.baseline = refusal["baseline"]["md_display"].split(" ")[0]
                 out.scores.append((indices.get(idx, idx + 1), refusal["score"]["md_display"].split(" ")[0],
                                    items["KL divergence"]["score"]["value"]))
-                out.details[indices.get(idx, idx + 1)] = dict(
+                number = indices.get(idx, idx + 1)
+                out.details[number] = dict(
+                    refusals=trial_counts(refusal["score"], number),
                     stage=stages.get(idx, 0), end=end, seconds=max(0, end - starts.get(idx, end)),
                     **plans.get(idx, {}),
                 )

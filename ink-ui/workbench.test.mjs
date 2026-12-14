@@ -38,6 +38,26 @@ test('tab 5 switches between separate IQ2 budgets and output folders',()=>{
   assert.equal(tool.profile.profile,'IQ2_S')
 })
 
+test('history distinguishes measured group rates from proportional estimates',()=>{
+  const ui=session()
+  ui.study={scores:[[96,'46/314',.069198],[97,'46/314',.082]],kl_limit:.1,
+    details:{96:{refusals:{harmful:15,xstest:31,estimated:true}},
+             97:{refusals:{harmful:40,xstest:6,estimated:false}}}}
+  ui.setTab(1)
+  for(const lang of languages){
+    ui.language=lang
+    ui.t=translator(lang)
+    for(const columns of [59,73,74,80,110,148]){
+      const text=Screen({ui,columns,rows:32}).props.children
+        .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+      assert.ok(text.includes(ui.t('histEstimate')),lang+' '+columns)
+      assert.match(text,/#96.*≈15\/100.*≈31\/214.*14\.65%.*0\.069198/)
+      assert.match(text,/#97.*40\.00%.*2\.80%.*14\.65%.*0\.082000/)
+      if(columns>=74)assert.match(text,/#97.*40\/100.*6\/214.*46\/314/)
+    }
+  }
+})
+
 function launcher(){
   const child=new EventEmitter()
   child.stdin=new PassThrough()

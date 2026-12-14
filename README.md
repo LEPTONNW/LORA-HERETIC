@@ -32,8 +32,10 @@ I expect most people running models locally to use a quantized model in the end.
 
 ## 1. Choose a base for Heretic ARA
 
-> [!TIP]
-> After [setup](#quick-start), **double-click `Heretic_TUI.bat` in Windows File Explorer**. Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
+> [!IMPORTANT]
+> **First run** — [Complete Windows setup](#quick-start) before opening the TUI. The download includes `models\` and `output\`. Create the local Python environment, prepare the tools and place the original Gemma 4 31B IT BF16 files directly in `models\`. Check that `models\config.json` exists. Leave `output\` for your saved trials.
+
+**Double-click `Heretic_TUI.bat` in Windows File Explorer.** Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
 
 The first decision in a new search is **which weights to use for refusal scoring and the final LoRA merge**. Both paths start with the original BF16 checkpoint in `models\`.
 
@@ -142,7 +144,7 @@ The layerwise search and quantization tools currently target **Gemma 4 31B IT De
 
 ### 1. Install the project
 
-Open PowerShell and run the following commands. The PyTorch line uses the CUDA 13.2 build from the experiment. If your GPU or driver requires a different build, use the [PyTorch installer](https://pytorch.org/get-started/locally/) to choose a compatible Windows CUDA build for this virtual environment.
+Open PowerShell and run the following commands. If you already cloned the project or extracted a ZIP, open PowerShell in the folder containing `Heretic_TUI.bat` and start at `py -3.11 -m venv .venv`. The PyTorch line uses the CUDA 13.2 build from the experiment. If your GPU or driver requires a different build, use the [PyTorch installer](https://pytorch.org/get-started/locally/) to choose a compatible Windows CUDA build for this virtual environment.
 
 ```powershell
 git clone https://github.com/LEPTONNW/LORA-HERETIC.git
@@ -159,7 +161,18 @@ The [preparation script](prepare_windows.py) assembles and verifies the 314 eval
 
 ### 2. Add the model and build web chat
 
-Place the original [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) BF16 shards, index, tokenizer, chat template and configuration files directly inside `models\`. Check that `models\config.json` exists. To enable web chat, build the server once from the project root.
+Download the original [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) BF16 model separately. Place the shards, index, tokenizer, chat template and configuration files directly inside `models\`. You can leave both `.gitkeep` files in place.
+
+| First run setup message | What to do |
+| --- | --- |
+| `.venv\Scripts\python.exe` | Complete step 1 in this copy of the project. |
+| `config.layerwise.toml` | Restore the [bundled configuration](config.layerwise.toml) next to `Heretic_TUI.bat`. |
+| `prompts\combined_refusal_test.txt` | Run `.\.venv\Scripts\python.exe .\prepare_windows.py` after installing dependencies. |
+| `models\config.json` | Check the folder depth. The file belongs directly under `models\`, alongside the weights and tokenizer. |
+
+The launcher recreates missing `models\` and `output\` folders. Keep `output\` available for the first export. If it already contains a previous export, choose a new subfolder. After addressing the listed items, reopen `Heretic_TUI.bat`.
+
+To enable web chat, build the server once from the project root.
 
 ```powershell
 gradle.bat -p .\trial-chat bootJar

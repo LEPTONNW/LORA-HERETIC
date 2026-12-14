@@ -2,6 +2,21 @@
 
 [README](../README.md) · [전체 사용 설명서](guide-ko.md) · [네이티브 모듈 소스](../trial-chat/native/)
 
+## 첫 실행 준비 화면
+
+저장소에는 원본 모델을 넣는 `models\`와 결과물을 저장하는 `output\`이 들어 있다. 개인 가상환경은 이 프로젝트 폴더에서 만들고 가중치는 별도로 받는다. 처음 설치하는 경우 아래 1~3단계를 순서대로 진행한다.
+
+이미 `Heretic_TUI.bat`을 열었다면 화면에 표시된 프로젝트 경로와 누락 항목을 확인한다. 같은 PC에 다른 사본이 있어도 현재 실행한 폴더를 기준으로 검사한다.
+
+| 표시된 경로 | 해결 방법 |
+| --- | --- |
+| `.venv\Scripts\python.exe` | 이 폴더에서 PowerShell을 열고 1단계의 가상환경 생성과 의존성 설치를 완료한다. |
+| `config.layerwise.toml` | 같은 버전의 [기본 실행 설정](../config.layerwise.toml)을 복원해 `Heretic_TUI.bat` 옆에 둔다. |
+| `prompts\combined_refusal_test.txt` | 1단계를 마치고 2단계의 `.\.venv\Scripts\python.exe .\prepare_windows.py`를 실행한다. |
+| `models\config.json` | 3단계의 원본 모델 파일을 `models\` 바로 아래에 둔다. `models\gemma-4-31B-it\config.json`처럼 하위 폴더에 넣으면 실행기가 찾을 수 없다. |
+
+이전 버전의 `Missing local environment, models\config.json or config.layerwise.toml.` 메시지가 보일 때도 위 표로 확인할 수 있다. 준비를 마치면 `Heretic_TUI.bat`을 다시 연다.
+
 ## 필요한 환경
 
 | 용도 | 준비할 도구 |
@@ -15,7 +30,7 @@
 
 ## 1. 프로젝트와 가상환경
 
-PowerShell에서 아래 명령을 실행한다. 이후 모든 명령은 `Heretic_TUI.bat`이 있는 폴더 기준이다.
+PowerShell에서 아래 명령을 실행한다. 이미 저장소를 복제했거나 ZIP 압축을 풀었다면 `Heretic_TUI.bat`이 있는 폴더에서 PowerShell을 열고 `py -3.11 -m venv .venv`부터 시작한다. 이후 모든 명령은 이 폴더 기준이다.
 
 ```powershell
 git clone https://github.com/LEPTONNW/LORA-HERETIC.git
@@ -56,7 +71,9 @@ npm.cmd ci --prefix .\ink-ui --ignore-scripts --no-fund --no-audit
 LORA-HERETIC\
   Heretic_TUI.bat
   config.layerwise.toml
+  .venv\Scripts\python.exe
   models\
+    .gitkeep
     config.json
     generation_config.json
     model.safetensors.index.json
@@ -66,9 +83,13 @@ LORA-HERETIC\
     tokenizer_config.json
     chat_template.jinja
     processor_config.json
+  output\
+    .gitkeep
   prompts\
     combined_refusal_test.txt
 ```
+
+두 기본 폴더의 빈 `.gitkeep`은 폴더를 Git에 포함하기 위한 파일이다. 그대로 두어도 `output\`에 첫 결과를 저장할 수 있다. 이전 결과가 있다면 새 하위 폴더를 선택한다. 기본 폴더가 없으면 실행기가 다시 만든다.
 
 원본과 같은 토크나이저, 채팅 템플릿, 프로세서 설정을 함께 유지한다. 5번 탭의 양자화 경로는 60개 디코더 층과 BF16 텍스트 텐서 832개를 검사한다. 임의의 31B 모델이나 LoRA 어댑터만 둔 폴더는 이 형식과 호환되지 않는다.
 

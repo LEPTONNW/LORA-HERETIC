@@ -32,8 +32,10 @@ Gemma 4 31B IT를 제 RTX 5090 Laptop에서 돌려 보니 BF16 가중치만 약 
 
 ## 1. ARA 탐색에 쓸 가중치 선택
 
-> [!TIP]
-> **실행 방법** — [처음 설치](docs/setup-windows.md)를 마친 뒤 Windows 파일 탐색기에서 프로젝트 폴더의 **`Heretic_TUI.bat`을 더블클릭**하세요. 첫 화면에서 `Start 새 탐색` 또는 `Resume 이어하기`를 고르고 Enter를 누르면 됩니다.
+> [!IMPORTANT]
+> **처음 실행하기 전에** [Windows 설치 안내](docs/setup-windows.md)에 따라 가상환경과 도구를 준비하세요. 저장소에는 `models\`와 `output\` 폴더가 포함됩니다. 원본 Gemma 4 31B IT BF16 모델은 별도로 받아 `models\config.json`이 바로 보이도록 넣으세요. `output\`은 Trial 결과물을 저장하는 폴더입니다.
+
+Windows 파일 탐색기에서 프로젝트 폴더의 **`Heretic_TUI.bat`을 더블클릭**하세요. 첫 화면에서 `Start 새 탐색` 또는 `Resume 이어하기`를 고르고 Enter를 누르면 됩니다.
 
 새 탐색에서 가장 먼저 정하는 것은 **어떤 가중치에 Trial을 적용해 거부율을 평가하고, 마지막에 LoRA를 병합할지**입니다. 두 방식 모두 `models\`에 원본 BF16 모델이 있어야 합니다.
 
@@ -145,6 +147,8 @@ Windows x64, Python 3.11, CUDA용 PyTorch와 NVIDIA RTX, Node.js 22 이상을 �
 3. [Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 원본 BF16 샤드와 설정, 토크나이저를 `models\`에 넣습니다. `models\config.json`이 바로 보여야 합니다.
 4. 웹 채팅을 쓰려면 `gradle.bat -p .\trial-chat bootJar`로 서버를 빌드합니다.
 5. 파일 탐색기에서 **`Heretic_TUI.bat`을 더블클릭**합니다. 처음에는 `Start 새 탐색`을, 기존 기록을 이어가거나 완료한 Trial을 저장할 때는 `Resume 이어하기`를 선택합니다.
+
+**첫 실행 준비 화면이 뜨면** [누락 항목별 해결 방법](docs/setup-windows.md#첫-실행-준비-화면)에서 해당 경로를 확인하세요. `config.layerwise.toml`은 저장소에 포함된 실행 설정이고, `models\config.json`은 원본 모델에 포함된 설정입니다. 두 기본 폴더의 `.gitkeep`은 그대로 두어도 됩니다.
 
 모델 가중치와 개인 체크포인트는 별도로 준비합니다. 이 저장소의 Trial 96 기록은 실험 결과를 살펴보는 용도입니다. 같은 번호를 선택해 모델을 불러오려면 해당 실행의 로컬 체크포인트와 후보 가중치가 필요합니다.
 

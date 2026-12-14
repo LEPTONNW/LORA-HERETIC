@@ -22,6 +22,22 @@ LOCAL_RUNTIME = ROOT / "trial-chat" / "runtime"
 PROJECT_ID = hashlib.sha256(str(ROOT).casefold().encode("utf-8")).hexdigest()
 
 
+def export_directory_in_use(folder: Path) -> bool:
+    """Allow the repository's empty output marker, but never ignore user files."""
+    if not folder.exists():
+        return False
+    if not folder.is_dir():
+        return True
+    for item in folder.iterdir():
+        if folder == OUTPUT and item.name == ".gitkeep":
+            info = item.lstat()
+            if (stat.S_ISREG(info.st_mode) and info.st_size == 0
+                    and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+                continue
+        return True
+    return False
+
+
 def tools_directory() -> Path:
     """Keep the original shared tool cache optional on this machine."""
     override = os.environ.get("HERETIC_LLAMA_TOOLS")

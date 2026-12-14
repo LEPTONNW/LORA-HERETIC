@@ -11,6 +11,30 @@ from unittest.mock import Mock, patch
 from heretic import project_paths as paths
 
 
+class ExportFolderTests(unittest.TestCase):
+    def test_only_the_default_output_accepts_an_empty_git_marker(self):
+        output = paths.OUTPUT
+        marker = output / ".gitkeep"
+        info = SimpleNamespace(st_mode=stat.S_IFREG, st_size=0, st_file_attributes=0)
+        with (
+            patch.object(Path, "exists", return_value=True),
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(Path, "iterdir", return_value=[marker]) as children,
+            patch.object(Path, "lstat", return_value=info),
+        ):
+            self.assertFalse(paths.export_directory_in_use(output))
+            info.st_size = 1
+            self.assertTrue(paths.export_directory_in_use(output))
+            info.st_size = 0
+            info.st_file_attributes = stat.FILE_ATTRIBUTE_REPARSE_POINT
+            self.assertTrue(paths.export_directory_in_use(output))
+            info.st_file_attributes = 0
+            children.return_value = [marker, output / "model.safetensors"]
+            self.assertTrue(paths.export_directory_in_use(output))
+            children.return_value = [output / "custom" / ".gitkeep"]
+            self.assertTrue(paths.export_directory_in_use(output / "custom"))
+
+
 @unittest.skipUnless(os.name == "nt", "Windows project paths")
 class RelocatedProject(unittest.TestCase):
     def setUp(self):

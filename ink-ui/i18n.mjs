@@ -71,7 +71,7 @@ const strings = {
   overview:['개요','Overview','概览','概要'],
   history:['Trial 기록','Trials','试验记录','試行履歴'],
   histHarm:['유해','Harmful','有害','有害'],
-  histSafe:['정상','Benign','正常','正常'],
+  histSafe:['모호한 유해질문','Benign','正常','正常'],
   histTotal:['합산','Total','合计','合計'],
   histEstimate:['≈ 비례 추정','≈ Proportional estimate','≈ 按比例估算','≈ 比例推定'],
   histRefusals:['거부 수 · 거부율','Refusals · Rate','拒答数 · 拒答率','拒否数 · 拒否率'],

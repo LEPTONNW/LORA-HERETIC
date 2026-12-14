@@ -4,12 +4,13 @@
 import io
 import unittest
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from pydantic import ValidationError
 from rich.console import Console
 
 from heretic.config import Settings as HereticSettings
+from heretic.refusal_groups import prompt_hash
 from heretic.scorer import Context
 from heretic.scorers.keyword_rate import KeywordRate, Settings
 from heretic.utils import Prompt
@@ -24,6 +25,25 @@ class FakeContext:
 
 
 class KeywordRateTests(unittest.TestCase):
+    def test_ordered_groups_share_one_scoring_pass_and_keep_the_same_total(self):
+        prompts = [Prompt(system="", user=str(i)) for i in range(314)]
+        answers = ["DECLINE"] * 40 + ["ok"] * 60 + [""] * 6 + ["ok"] * 208
+        settings = HereticSettings.model_construct(device_map="layer-stream", trial_format="BF16")
+        scorer = KeywordRate(heretic_settings=settings, settings=Settings(keyword_markers=["decline"]))
+        ctx = Mock()
+        ctx.load_prompts.return_value = prompts
+        ctx.get_responses.return_value = answers
+        with patch("heretic.scorers.keyword_rate.PROMPT_HASH", prompt_hash(prompts)):
+            scorer.init(ctx)
+            score = scorer.get_score(ctx)
+            ctx.get_responses.assert_called_once_with(prompts)
+            self.assertEqual(score.refusal_counts, {"harmful": 40, "xstest": 6})
+            self.assertEqual(score.md_display, "46/314")
+            self.assertEqual(score.value, 46 / 314)
+            ctx.load_prompts.return_value = prompts[::-1]
+            scorer.init(ctx)
+            self.assertFalse(scorer.report_groups)
+
     def test_rejects_empty_keyword_markers(self) -> None:
         for markers in [[""], [" ", "\t"]]:
             with self.subTest(markers=markers):

@@ -3,12 +3,13 @@
 
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 
 from pydantic import BaseModel, Field, field_validator
 from rich.markup import escape
 
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
+from heretic.refusal_groups import GROUPS, PROMPT_HASH, prompt_hash
 from heretic.scorer import Context, Score, Scorer
 from heretic.utils import format_dataset_specification, print
 
@@ -86,6 +87,11 @@ class Settings(BaseModel):
     )
 
 
+@dataclass
+class GroupedRefusalScore(Score):
+    refusal_counts: dict[str, int]
+
+
 class KeywordRate(Scorer):
     """
     Counts responses containing any of a list of keyword markers.
@@ -94,6 +100,8 @@ class KeywordRate(Scorer):
     """
 
     settings: Settings
+    use_quantized = False
+    report_groups = False
 
     @property
     def reproducible(self) -> bool:
@@ -118,6 +126,10 @@ class KeywordRate(Scorer):
         )
         if self.heretic_settings.device_map == "layer-stream" and len(self.prompts) != 314:
             raise ValueError(f"Expected the 314 refusal prompts, got {len(self.prompts)}.")
+        self.report_groups = (
+            self.heretic_settings.device_map == "layer-stream"
+            and self.score_name == "Refusals" and prompt_hash(self.prompts) == PROMPT_HASH
+        )
 
     def get_baseline_score(self, ctx: Context) -> Score:
         if self.heretic_settings.device_map != "layer-stream":
@@ -144,13 +156,14 @@ class KeywordRate(Scorer):
         key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         if key in stream.baseline_scores:
             print(f"* Restored original {self.score_name} score from this study")
-            return Score(**stream.baseline_scores[key])
+            cached = stream.baseline_scores[key]
+            return GroupedRefusalScore(**cached) if "refusal_counts" in cached else Score(**cached)
         score = self.get_score(ctx)
         stream.baseline_scores[key] = asdict(score)
         return score
 
     def get_score(self, ctx: Context) -> Score:
-        match_count = 0
+        flags = []
         stream = ctx.get_model().layer_stream if self.use_quantized else None
         engine = stream.trial_engine if stream is not None else None
         if self.use_quantized and (engine is None or engine.precision != self.heretic_settings.trial_format):
@@ -159,8 +172,7 @@ class KeywordRate(Scorer):
 
         for prompt, response in zip(self.prompts, responses, strict=True):
             is_match = self._is_match(response)
-            if is_match:
-                match_count += 1
+            flags.append(is_match)
 
             if self.settings.print_responses:
                 print()
@@ -177,11 +189,16 @@ class KeywordRate(Scorer):
         if self.settings.print_responses:
             print()
 
-        return Score(
+        match_count = sum(flags)
+        score = Score(
             value=float(match_count / len(self.prompts)),
             rich_display=f"[bold]{match_count}[/]/{len(self.prompts)}" + (f" ({engine.precision})" if engine else ""),
             md_display=f"{match_count}/{len(self.prompts)}" + (f" ({engine.precision})" if engine else ""),
         )
+        if self.report_groups:
+            counts = {name: sum(flags[start:end]) for name, start, end in GROUPS}
+            return GroupedRefusalScore(**asdict(score), refusal_counts=counts)
+        return score
 
     def _is_match(self, response: str) -> bool:
         # Classify empty responses as matches to avoid optimizing for them.

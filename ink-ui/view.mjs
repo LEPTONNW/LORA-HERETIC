@@ -160,8 +160,22 @@ function preferred(s,w,rows,score) {
   }
   return Array.from({length:rows},(_,i)=>inset(w,panel,lines[i]||''))
 }
-function resultLine(s,entry,w,score,wide=false) {
+function historyHeading(ui,w,range,list,score) {
+  const t=ui.t
+  const estimates=list.some(([id])=>ui.study.details[id]?.refusals?.estimated)
+  const heading=t(ui.eligible?'passedKL':'history')+'  '+range
+  const badge=estimates?t('histEstimate'):''
+  const best='★ '+t('best')+'    KL ≤ '+score.limit
+  const note=[badge?title(badge,gold):'',w>=90 || !badge?sub('    '+best):'']
+  const label=widthOf(heading)+widthOf(t('histRefusals'))+size(parts(note))+10<=w
+    ? [title(heading),sub('   '+t('histRefusals'))] : title(heading)
+  return inset(w,raised,split(w-4,label,note))
+}
+
+function resultLine(s,entry,w,score,mode='summary') {
   const t=score.t
+  const history=mode==='history'
+  const wide=history || w>=86
   const [id,count,kl]=entry||[]
   const details=s.details[id]||{}
   const valid=kl<=score.limit, best=score.best?.[0]===id
@@ -171,13 +185,32 @@ function resultLine(s,entry,w,score,wide=false) {
     cells.push({width:n,text:entry?piece(value,color,best):muted(heading)})
     used+=n
   }
-  add(w<41?8:9,t('trial'),(best?'★ ':'  ')+'#'+id,best?gold:ink)
-  if(wide && w>=86) add(18,t('stage'),stages(t)[details.stage-1]||'—',soft)
-  add(w<41?9:10,t('count'),count)
-  add(w<41?9:10,t('rate'),rate(count),valid?mint:soft)
-  add(w<41?10:12,'KL',dec(kl),valid?violet:gold)
-  if(wide && w>=68) add(8,t('layers'),details.layers ?? '—',soft)
-  if(wide && w>=108) {
+  const compact=history && w<69
+  add(w<41 || compact?8:9,t('trial'),(best?'★ ':'  ')+'#'+id,best?gold:ink)
+  if(wide && w>=(history?87:86)) add(18,t('stage'),stages(t)[details.stage-1]||'—',soft)
+  if(history){
+    const groups=details.refusals
+    const estimated=!!groups?.estimated
+    function group(label,denominator,n,color){
+      const heading=t(label)+(compact?'/':' / ')+denominator
+      const fraction=n+'/'+denominator
+      const value=compact?String(n):fraction
+      // A proportional estimate has just one measured rate, shown under Total.
+      const display=n==null?'—':estimated?'≈'+fraction:value+' '+rate(fraction)
+      add(compact?12:17,heading,display,estimated?gold:color)
+    }
+    group('histHarm',100,groups?.harmful,blue)
+    group('histSafe',214,groups?.xstest,ink)
+    const [n,total]=String(count).split('/')
+    add(compact?12:17,t('histTotal')+(compact?'/':' / ')+(total||314),
+      (compact?n:count)+' '+rate(count),valid?mint:soft)
+  } else {
+    add(w<41?9:10,t('count'),count)
+    add(w<41?9:10,t('rate'),rate(count),valid?mint:soft)
+  }
+  add(history?9:w<41?10:12,'KL',dec(kl),valid?violet:gold)
+  if(wide && w-used>=8) add(8,t('layers'),details.layers ?? '—',soft)
+  if(wide && w-used>=27) {
     add(9,'Attn',details.attention ?? '—',soft)
     add(8,'MLP',details.mlp ?? '—',soft)
     add(10,t('parent'),details.parent?'#'+details.parent:'—',soft)
@@ -200,8 +233,8 @@ function summary(ui,w,rows,score) {
   const left=preferred(s,a,rows,score)
   const recent=s.scores.slice(-(rows-3)).reverse()
   const right=[inset(b,panel,split(b-4,title(t('recent')),sub(t('baseline')+'  '+(s.baseline||'—')))),
-    inset(b,panel,rule(b-4)),inset(b,panel,resultLine(s,null,b-4,score,b-4>=86))]
-  for (const entry of recent) right.push(inset(b,panel,resultLine(s,entry,b-4,score,b-4>=86)))
+    inset(b,panel,rule(b-4)),inset(b,panel,resultLine(s,null,b-4,score))]
+  for (const entry of recent) right.push(inset(b,panel,resultLine(s,entry,b-4,score)))
   if (!recent.length) right.push(inset(b,panel,muted(t('first'))))
   return left.map((l,i)=>row(w,bg,l.spans.map(seg=>({...seg,fill:panel})),'  ',
     (right[i]||row(b,panel)).spans.map(seg=>({...seg,fill:panel}))))
@@ -236,10 +269,10 @@ function history(ui,w,height,score) {
   const page=ui.page=Math.max(1,height-3)
   const {focus,start}=ui.historyWindow(list.length)
   const range=list.length>page?(start+1)+'–'+Math.min(start+page,list.length)+' / '+list.length:list.length
-  const lines=[inset(w,raised,split(w-4,title(t(ui.eligible?'passedKL':'history')+'  '+range),sub('★ '+t('best')+'    KL ≤ '+score.limit))),
-    inset(w,panel,resultLine(s,null,w-4,score,true))]
+  const lines=[historyHeading(ui,w,range,list,score),
+    inset(w,panel,resultLine(s,null,w-4,score,'history'))]
   for(const [i,entry] of list.slice(start,start+page).entries()) {
-    lines.push(inset(w,start+i===focus?raised:panel,resultLine(s,entry,w-4,score,true)))
+    lines.push(inset(w,start+i===focus?raised:panel,resultLine(s,entry,w-4,score,'history')))
   }
   if (!list.length) lines.push(inset(w,panel,muted(t(ui.eligible?'none':'noResults'))))
   while(lines.length<height-1) lines.push(row(w,panel))

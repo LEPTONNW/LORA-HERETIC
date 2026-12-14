@@ -170,7 +170,13 @@ export class Session {
           if (i>=from) this.logs.add(t=>t('stageStart',d.stage)+'   ·   '+t('stage'+d.stage), 'STAGE',
             clock(new Date((d.end-d.seconds)*1000)))
         }
-        if (i>=from && !this.worker) this.logs.add(t=>'#'+id+'    '+t('count')+' '+count+'    KL '+kl.toFixed(6),'TRIAL',stamp)
+        if (i>=from && !this.worker) {
+          const groups=d?.refusals
+          const mark=groups?.estimated?'≈':''
+          this.logs.add(t=>'#'+id+'  '+t('histTotal')+' '+count+'  KL '+kl.toFixed(6)
+            +(groups?'  '+t('histHarm')+' '+mark+groups.harmful+'/100  '
+              +t('histSafe')+' '+mark+groups.xstest+'/214':''),'TRIAL',stamp)
+        }
         const n=Number.parseInt(count,10)
         if (kl<=study.kl_limit && (!best || n<best.n || (n===best.n && kl<best.kl))) {
           if (i>=from) {

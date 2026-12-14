@@ -69,6 +69,8 @@ Heretic reads one layer at a time and fits ARA candidates in BF16. Each trial ap
 
 In **2 Trials**, press `K` to filter by KL or `B` to jump to the starred candidate. **100% means the search has finished.** You still choose which trial to apply and save.
 
+**2 Trials** shows refusal counts and rates for 100 harmful requests, 214 benign requests and all 314 prompts. Ranking still uses the combined score and KL. The combined rate is the sum of both counts divided by 314. For older runs with only a total, `≈` marks estimates that assume equal rates across groups. Trial 96 recorded 46/314 (14.65%), which projects to about 15 and 31 refusals. Only recorded group counts show how the rates actually differ.
+
 ![Trials 51–100 with refusal counts, KL divergence and modified layer counts](docs/images/02-trials.jpg)
 
 <details>

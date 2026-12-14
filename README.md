@@ -107,7 +107,7 @@ To keep the ARA changes, open **5 Quantize** and **choose the merged model you j
 
 ![Tab 5 measuring sensitivity for IQ2_S using the merged Trial 96 model](docs/images/05-quantization.jpg)
 
-1. Choose a format and filename. IQ2_S and IQ3_S use GSQ and RCO to fit weights and allocate bits.
+1. Choose a format and filename. IQ2_S, IQ2_S_M and IQ3_S use GSQ and RCO to fit weights and allocate bits.
 2. **Measure weight sensitivity** estimates output errors for 411 matrices and prepares the allocation plan. You can also go straight to **Export GGUF**, which runs the necessary measurements first.
 3. **Export GGUF** writes the final file and its `.gguf.json` report to `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
 
@@ -115,11 +115,13 @@ GSQ keeps one reusable set of calibration tensors in `cache\gsq31` (about 24 GiB
 
 | Profile | Target bpw | Profile | Target bpw |
 | --- | ---: | --- | ---: |
-| IQ2_XS | 2.50 | IQ2_S | 2.75 |
-| IQ3_XS | 3.30 | IQ3_S | 3.50 |
-| NVFP4 | 4.50 | Q4_K_M | 4.85 |
-| Q5_K_M | Varies by matrix | Q6_K | 6.5625 |
-| Q8_0 | 8.50 | | |
+| IQ2_XS | 2.50 | Q4_K_M | 4.85 |
+| IQ2_S | 2.75 | Q5_K_M | Varies by matrix |
+| **IQ2_S_M** | **2.90** | Q6_K | 6.5625 |
+| IQ3_XS | 3.30 | Q8_0 | 8.50 |
+| IQ3_S | 3.50 | NVFP4 | 4.50 |
+
+**Choosing an IQ2 preset.** `IQ2_S` keeps the original 2.75 bpw allocation. `IQ2_S_M` reserves at least Q5_0 for 12 matrices and IQ3_S for 41 more in layers 52–59. Both use the standard IQ2_S GGUF file type. `IQ2_S_M` is a LORA HERETIC preset recorded in `rco.profile` and the JSON report. To keep both files, select the same source safetensors in tab 5 and export each preset to its own folder under `quantization/`. The 2.75 bpw results below apply only to `IQ2_S`.
 
 Mixed profiles target a bit budget across the text weights. Fixed profiles use the bit rate of their matrix blocks. IQ3_XS is a mixed profile specific to this project. Inspect `plan` in the report for the actual block types.
 
@@ -135,7 +137,7 @@ In **6 Serve**, choose the saved GGUF under **Test model**, then select **ON · 
 
 Web chat supports completed trials from quantized four-stage searches and GGUFs created by this project. NVFP4 KV caching, the NVFP4 GGUF loader for tied embeddings and Blackwell FP4 prefill require [additional native builds](docs/setup-windows.md). Available memory and CPU offloading affect the practical context length and speed.
 
-If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another GSQ/RCO pass over the linked source safetensors. Keep the merged model and report for this step.
+If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_S_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another GSQ/RCO pass over the linked source safetensors. Keep the merged model and report for this step.
 
 > [!WARNING]
 > **To create another format and keep your existing GGUF, select the same source safetensors again.** Selecting an existing GGUF under `quantization` starts a same-format replacement workflow. If you approve with `Y` and the new file meets the quality criteria, the program **permanently deletes the old GGUF and its matching JSON**. See the [replacement criteria in Korean](QUANTIZATION.md).

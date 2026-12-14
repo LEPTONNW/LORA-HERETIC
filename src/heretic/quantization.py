@@ -14,20 +14,21 @@ from pathlib import Path
 from uuid import uuid4
 
 from .project_paths import MODEL, OUTPUT, QUANTIZATION, QUANT_TOOLS, ROOT
+from .quant_budget import IQ2_TARGET, IQ2_S_M_TARGET, MATRIXSIZE, MODELSIZE
 
 TOOLS = QUANT_TOOLS / "gsq31"
-MODELSIZE = 30697345596
-MATRIXSIZE = 30696013824
 CACHE = ROOT / "cache" / "gsq31"
 # Repeated repairs double the sampled rows. The XS worker accepts this full request.
 MAX_REPAIR_ROWS = 1536
 PROFILES = {
-    "IQ2_XS": "IQ2_XS", "IQ2_S": "IQ2_S", "IQ3_XS": "IQ3_XS", "IQ3_S": "IQ3_S",
+    "IQ2_XS": "IQ2_XS", "IQ2_S": "IQ2_S", "IQ2_S_M": "IQ2_S_M",
+    "IQ3_XS": "IQ3_XS", "IQ3_S": "IQ3_S",
     "Q4_K_M": "Q4", "Q5_K_M": "Q5", "Q6_K": "Q6", "Q8_0": "Q8", "NVFP4": "NVFP4",
 }
-TARGETS = {"IQ2_XS": 2.50, "IQ2_S": 2.75, "IQ3_XS": 3.30, "IQ3_S": 3.50,
+TARGETS = {"IQ2_XS": 2.50, "IQ2_S": IQ2_TARGET, "IQ2_S_M": IQ2_S_M_TARGET,
+           "IQ3_XS": 3.30, "IQ3_S": 3.50,
            "Q4_K_M": 4.85, "NVFP4": 4.50, "Q6_K": 6.5625, "Q8_0": 8.50}
-RCO = ("IQ2_XS", "IQ2_S", "IQ3_XS", "IQ3_S", "Q4_K_M")
+RCO = ("IQ2_XS", "IQ2_S", "IQ2_S_M", "IQ3_XS", "IQ3_S", "Q4_K_M")
 CALIBRATED = RCO
 TOKEN_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json",
                "chat_template.jinja", "generation_config.json")
@@ -128,6 +129,7 @@ def models():
                         or meta["id"] != file_key(path) or meta["model"] != "gemma4-31b"):
                     continue
                 yield dict(id=meta["id"], name=path.stem, profile=profile, size=meta["size"],
+                           bpw=meta.get("actual_bpw"),
                            loops=loop_count(meta["id"]), receipt=hashlib.sha256(raw).hexdigest(),
                            folder=path.relative_to(ROOT).as_posix()), path, meta
             except (OSError, ValueError, TypeError, KeyError):
@@ -195,6 +197,35 @@ def work_dir(signature):
     return CACHE / h.hexdigest()
 
 
+def allocator_signature():
+    digest = hashlib.sha256((TOOLS / "allocate31.py").read_bytes())
+    digest.update(Path(__file__).with_name("quant_budget.py").read_bytes())
+    return digest.hexdigest()
+
+
+def current_plan(path, profile, *, target_bpw=None):
+    if not path.is_file():
+        return False
+    try:
+        from .quant_budget import check_iq2_plan
+
+        expected = TARGETS[profile] if target_bpw is None else target_bpw
+        plan = json.loads(path.read_bytes())
+        if plan.get("allocator_signature") != allocator_signature():
+            return False
+        layouts = (plan, plan["alternative"]) if "alternative" in plan else (plan,)
+        for layout in layouts:
+            if layout["profile"] != profile or layout["target"] != expected:
+                return False
+            if len(layout["plan"]) != 411 or not 0 <= expected - layout["payload_bpw"] < .001:
+                return False
+            if profile == "IQ2_S_M":
+                check_iq2_plan(layout["plan"])
+        return True
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 @contextmanager
 def lease():
     import msvcrt
@@ -237,7 +268,7 @@ def calibrate(work, *, scan_only=False, profile=None):
     import allocate31
     for tag in ((profile,) if profile in RCO else RCO):
         target = TARGETS[tag]
-        if not (work / f"plan-{tag}.json").is_file():
+        if not current_plan(work / f"plan-{tag}.json", tag):
             print(f"RCO · {tag} · {target} bpw")
             allocate31.solve(tag, target)
     print(f"GSQ · RCO OK · {work}")

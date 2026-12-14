@@ -7,6 +7,7 @@ import shutil
 from iq31 import *
 from native31 import EXTRA, encode_xs, encoder, importance, library
 from heretic.quantization import TARGETS, RCO, MODELSIZE, MATRIXSIZE
+from heretic.quant_budget import gguf_profile
 from heretic.trial_gguf import _attach, write_base
 
 
@@ -36,11 +37,13 @@ def prepare(profile, name, target, plan=None):
         source[key] = k
     if set(tensors) != set(source) | {'rope_freqs.weight'} or len(source) != 832:
         raise ValueError("Unexpected Gemma 4 tensor mapping.")
-    writer.kv_data[0]['general.file_type'].value = int(getattr(gguf.LlamaFileType,'MOSTLY_'+profile))
+    writer.kv_data[0]['general.file_type'].value = int(getattr(gguf.LlamaFileType,'MOSTLY_'+gguf_profile(profile)))
+    writer.add_string('rco.profile',profile)
     writer.add_string('gsq.source_signature',store.signature)
     writer.add_string('gsq.method','Activation-weighted lattice refinement and projection sensitivity')
     writer.add_string('rco.method','Projected assignment with exact byte-budget DP')
     writer.add_float32('rco.text_bpw',plan['payload_bpw'])
+    writer.add_float32('rco.target_bpw',TARGETS[profile])
     for key, original in source.items():
         t = tensors[key]
         if tuple(t.shape) != store.entries[original].shape:
@@ -166,6 +169,10 @@ def write_mix(file, profile, name, *, plan=None, reuse=None):
 
 def inspect(path, profile):
     reader = gguf.GGUFReader(path)
+    if profile in ("IQ2_S", "IQ2_S_M"):
+        if (reader.fields["general.file_type"].contents() != int(gguf.LlamaFileType.MOSTLY_IQ2_S)
+                or reader.fields["rco.profile"].contents() != profile):
+            raise ValueError(f"{profile} GGUF profile mismatch")
     types = Counter()
     layers = [0]*61
     matrices = payload = elements = 0
@@ -202,7 +209,8 @@ def inspect(path, profile):
         raise ValueError(f"{profile} BPW {actual} ≠ {target}")
     print(f"{profile} · {actual:.5f} bpw · matrices {matrix_bpw:.5f} · payload {payload_bpw:.5f}")
     size = os.fstat(path.fileno()).st_size if hasattr(path,"fileno") else path.stat().st_size
-    return dict(target_bpw=target,actual_bpw=actual,matrix_bpw=matrix_bpw,payload_bpw=payload_bpw,
+    return dict(gguf_profile=gguf_profile(profile),target_bpw=target,actual_bpw=actual,
+                matrix_bpw=matrix_bpw,payload_bpw=payload_bpw,
                 file_bpw=8*size/elements,types=dict(types),plan=names,
                 layer_bytes=layers,lookup=lookup)
 

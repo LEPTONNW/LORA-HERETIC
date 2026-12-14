@@ -101,7 +101,9 @@ class QuantizationTests(TestCase):
         (self.output / "layerwise-ara.json").write_text('{"trial": 96}')
 
     def test_profiles_and_name_bounds(self):
-        self.assertEqual(len(q.PROFILES), 9)
+        self.assertEqual(len(q.PROFILES), 10)
+        self.assertEqual(q.TARGETS["IQ2_S"], 2.75)
+        self.assertEqual(q.TARGETS["IQ2_S_M"], 2.90)
         self.assertEqual(q.TARGETS["IQ3_S"], 3.50)
         self.assertEqual(q.TARGETS["Q4_K_M"], 4.85)
         self.assertEqual(q.destination("한글 이름", "Q4_K_M"), self.quant / "Q4" / "한글 이름.gguf")

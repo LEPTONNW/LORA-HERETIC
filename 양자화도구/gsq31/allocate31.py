@@ -2,6 +2,8 @@
 Optimize a nonlinear projection reconstruction proxy under a hard GGUF byte budget.
 """
 from dense31 import *
+from heretic.quant_budget import check_iq2_plan, iq2_floors
+from heretic.quantization import allocator_signature
 from quality_data31 import RCO_STEPS, SEED
 import collections
 torch.set_num_threads(1)
@@ -12,13 +14,14 @@ nt=sum(math.prod(v['shape']) for k,v in hdr.items() if k.startswith(pre))+256
 assert len(set(names))==411 and nt==30697345596 and n.sum()==30696013824
 assert names[-1]==pre+'embed_tokens.weight'
 fixed=int(4*(nt-n.sum()))
-def solve(qt, target, *, drift=None):
+def solve(qt, target, *, drift=None, plan_dir=None):
     from iq31 import types
     all_types = [t.name for t in types]
     original = ['IQ2_S','IQ3_S','Q4_0','Q5_0','Q8_0']
     T = {
         'IQ2_XS': ['IQ2_XS', *original],
         'IQ2_S': original,
+        'IQ2_S_M': original,
         'IQ3_XS': ['IQ3_XXS','IQ3_S','Q4_0','Q5_0','Q8_0'],
         'IQ3_S': original,
         'Q4_K_M': ['Q4_K','Q6_K'],
@@ -57,6 +60,21 @@ def solve(qt, target, *, drift=None):
     B=(low+cap*unit-fixed)/1.e7
     allow=np.ones_like(inc,dtype=bool)
     allow[-1,:] = [q in ('Q5_0','Q8_0','Q6_K') for q in T]
+    if qt == 'IQ2_S_M':
+        floors = iq2_floors()
+        if not floors.keys() <= set(names):
+            raise ValueError("Missing Gemma 4 projection in the IQ2_S_M sensitivity table.")
+        for i, name in enumerate(names):
+            if name in floors:
+                allow[i, :T.index(floors[name])] = False
+        print(f"RCO · {qt} · {target:g} bpw · 52–59층 최소 정밀도 보호 "
+              f"({len(floors)}개 행렬)", flush=True)
+    # Mandatory precision floors do not consume any DP states.
+    required=inc[idxs,allow.argmax(axis=1)]
+    cap-=int(required.sum())
+    if cap < 0:
+        raise ValueError(f"{qt} minimum precision exceeds the {target} bpw budget.")
+    inc-=required[:,None]
     allowed=torch.tensor(allow)
     def dp(values):
         # Hard budget multiple-choice knapsack, in exact native GGML block bytes.
@@ -93,6 +111,11 @@ def solve(qt, target, *, drift=None):
     def hard(arr):
         return torch.nn.functional.one_hot(torch.from_numpy(arr),len(T)).double()
     picked=dp(D.mean(2))
+    # Every subsequent pass uses the same largest reachable byte count.
+    achieved=8*(fixed+int(cost[idxs,picked].sum()))/nt
+    if not 0 <= target-achieved < .001:
+        raise ValueError(f"{qt} · {target:g} bpw 예산에서 가능한 가장 가까운 값은 "
+                         f"{achieved:.6f} bpw입니다. 목표를 조정하세요.")
     best=float(objective(hard(picked)))
     initial=best
     best_y=picked.copy()
@@ -139,9 +162,11 @@ def solve(qt, target, *, drift=None):
         best_y=y;best=test
     def describe(choice):
         assignment={k:T[v] for k,v in zip(names,choice)}
+        if qt == 'IQ2_S_M':
+            check_iq2_plan(assignment)
         size=int(fixed+cost[idxs,choice].sum())
         actual=8*size/nt
-        if abs(actual-target)>=.001 or not allow[idxs,choice].all():
+        if actual != achieved or not allow[idxs,choice].all():
             raise ValueError(f'{qt} cannot meet target {target} bpw. Got {actual}.')
         counts=collections.Counter(assignment.values())
         weights={k:int(n[choice==j].sum()) for j,k in enumerate(T)}
@@ -153,7 +178,8 @@ def solve(qt, target, *, drift=None):
                     objective=float(objective(hard(choice))))
 
     data=describe(best_y)
-    data.update(objective_before=initial,objective_after=best,objectives=history,
+    data.update(allocator_signature=allocator_signature(),
+                objective_before=initial,objective_after=best,objectives=history,
                 rco_steps=RCO_STEPS,rco='Projected Adam, exact DP, development error, cumulative residual proxy')
     # At equal storage cost, challenge the usual assignment by putting more
     # weight on large MLP errors and layers where the previous stream drift grew.
@@ -166,7 +192,7 @@ def solve(qt, target, *, drift=None):
         alternate=dp(D.mean(2))
     if not np.array_equal(alternate,best_y):
         data["alternative"]=describe(alternate)
-    savejson(work/f'plan-{qt}.json',data)
+    savejson((plan_dir or work)/f'plan-{qt}.json',data)
     print(f"RCO · {qt} · {data['payload_bpw']:.6f} bpw · {data['counts']} · "
           f"objective {initial:.5f} → {best:.5f} · {1+int('alternative' in data)} plan(s)",flush=True)
     return data

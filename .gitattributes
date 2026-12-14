@@ -4,3 +4,5 @@
 *.ps1 text eol=crlf
 *.jpg binary
 *.png binary
+prompts/combined_refusal_test.txt -text
+ink-ui/node_modules/** -text !eol linguist-vendored

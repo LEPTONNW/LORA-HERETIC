@@ -47,7 +47,8 @@ checkpoints/
 /output/*
 !/output/.gitkeep
 /cache/
-/prompts/combined_refusal_test.txt
+/prompts/*
+!/prompts/combined_refusal_test.txt
 /trial-chat/native/bin/
 /양자화도구/*
 !/양자화도구/gsq31/

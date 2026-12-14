@@ -23,6 +23,8 @@ export function saveLanguage(language) {
 // Keep the four translations of each label together, in languages order.
 // Format variables are positional so translations can change the word order.
 const strings = {
+  missingModel:['원본 모델을 models 폴더에 넣어 주세요.','Place the original model in the models folder.','请将原始模型放入 models 文件夹。','元のモデルを models フォルダーに入れてください。'],
+  checkModelFile:['확인할 파일','Check file','请检查文件','確認するファイル'],
   quantTab:['양자화','Quantize','量化','量子化'],
   serveTab:['서빙','Serve','服务','サーバー'],
   toolKeys:['↑↓ 항목  ←→ 변경  Enter 선택  Esc 뒤로','↑↓ Navigate  ←→ Change  Enter Select  Esc Back','↑↓ 导航  ←→ 更改  Enter 选择  Esc 返回','↑↓ 項目  ←→ 変更  Enter 選択  Esc 戻る'],

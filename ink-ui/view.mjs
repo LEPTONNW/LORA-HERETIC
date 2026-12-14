@@ -282,7 +282,13 @@ function entryField(ui,w) {
 function menu(ui,w,available) {
   if (ui.home && !ui.question) {
     const data=ui.options.map((s,i)=>i===ui.index?chip(s,gold):sub(' '+s+' '))
-    return [inset(w,raised,data[0],'   ',data[1],'   ',data[2])]
+    const rows=[inset(w,raised,data[0],'   ',data[1],'   ',data[2])]
+    if(ui.stats.missingModel){
+      rows.push(inset(w,panel,chip('!',gold),title('  '+ui.t('missingModel'),gold)))
+      if(available>=3)rows.push(inset(w,panel,sub(ui.t('checkModelFile')+'   '),title('models\\'+ui.stats.missingModel,soft)))
+      if(available>=5)rows.push(inset(w,panel,sub(ui.stats.model)))
+    }
+    return rows
   }
   if (!ui.stopping && !ui.question) return []
   const body=[inset(w,panel,title(ui.menuTitle,ui.stopping||ui.question?.kind==='confirm'?red:gold))]

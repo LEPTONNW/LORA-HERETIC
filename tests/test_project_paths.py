@@ -5,10 +5,39 @@ import os
 import stat
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from heretic import project_paths as paths
+
+
+class ModelReadinessTests(unittest.TestCase):
+    def test_copying_original_weights_while_the_menu_is_open(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            self.assertEqual(paths.missing_model_file(folder), "config.json")
+            (folder / "config.json").write_bytes(b"{}")
+            self.assertEqual(paths.missing_model_file(folder), "tokenizer.json")
+            (folder / "tokenizer.json").write_bytes(b"{}")
+            index = folder / "model.safetensors.index.json"
+            index.write_bytes(b"{")
+            self.assertEqual(paths.missing_model_file(folder), index.name)
+            index.write_text(json.dumps({"weight_map": {
+                "x": "first.safetensors", "y": "second.safetensors"
+            }}), encoding="utf-8")
+            (folder / "first.safetensors").write_bytes(b"x")
+            (folder / "second.safetensors").touch()
+            self.assertEqual(paths.missing_model_file(folder), "second.safetensors")
+            (folder / "second.safetensors").write_bytes(b"y")
+            self.assertEqual(paths.missing_model_file(folder), "")
+
+    def test_single_weight_file(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            for name in ("config.json", "tokenizer.json", "model.safetensors"):
+                (folder / name).write_bytes(b"data")
+            self.assertEqual(paths.missing_model_file(folder), "")
 
 
 class ExportFolderTests(unittest.TestCase):

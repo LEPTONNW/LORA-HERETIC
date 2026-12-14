@@ -4,33 +4,37 @@
 
 ## 첫 실행 준비 화면
 
-저장소에는 원본 모델을 넣는 `models\`와 결과물을 저장하는 `output\`이 들어 있다. 개인 가상환경은 이 프로젝트 폴더에서 만들고 가중치는 별도로 받는다. 처음 설치하는 경우 아래 1~3단계를 순서대로 진행한다.
+1. [Python 3.11 64비트](https://www.python.org/downloads/windows/)와 [Node.js 22 이상](https://nodejs.org/)을 설치한다. 지원되는 NVIDIA RTX와 드라이버가 필요하다.
+2. 저장소를 복제하거나 ZIP 파일의 압축을 풀고 **`Heretic_TUI.bat`을 더블클릭**한다. 첫 실행에는 인터넷 연결과 수 GB의 여유 공간이 필요하다.
+3. 실행기가 프로젝트 안의 `.venv`를 만들고 CUDA용 PyTorch와 torchvision, 프로젝트 의존성, 필요한 llama.cpp b12977 도구를 준비한다. 314개 평가 문항과 Ink 의존성은 저장소에 포함된다. 이후 실행할 때는 설치한 패키지와 도구를 재사용한다.
+4. 원본 모델이 없어도 TUI가 열린다. 개요 화면의 안내에 따라 아래 3단계의 파일을 `models\`에 넣으면 1초마다 다시 확인한다. 파일이 갖춰지면 안내가 사라지고 Start와 Resume을 사용할 수 있다. 결과물은 `output\`에 저장한다.
 
 이미 `Heretic_TUI.bat`을 열었다면 화면에 표시된 프로젝트 경로와 누락 항목을 확인한다. 같은 PC에 다른 사본이 있어도 현재 실행한 폴더를 기준으로 검사한다.
 
 | 표시된 경로 | 해결 방법 |
 | --- | --- |
-| `.venv\Scripts\python.exe` | 이 폴더에서 PowerShell을 열고 1단계의 가상환경 생성과 의존성 설치를 완료한다. |
+| Python 3.11 x64 | Windows용 64비트 Python 3.11을 설치하고 실행기를 다시 연다. |
+| 설치 실패 | 표시된 오류와 인터넷 연결, 디스크 여유 공간을 확인한 뒤 실행기를 다시 연다. CUDA 조합을 별도로 지정해야 하는 환경은 1단계의 수동 설치를 참고한다. |
 | `config.layerwise.toml` | 같은 버전의 [기본 실행 설정](../config.layerwise.toml)을 복원해 `Heretic_TUI.bat` 옆에 둔다. |
-| `prompts\combined_refusal_test.txt` | 1단계를 마치고 2단계의 `.\.venv\Scripts\python.exe .\prepare_windows.py`를 실행한다. |
+| `prompts\combined_refusal_test.txt` | 파일이 없으면 자동으로 복구한다. 기존 내용이 기준과 다르면 덮어쓰지 않는다. 변경본을 백업한 뒤 저장소의 원본 파일을 복원한다. |
 | `models\config.json` | 3단계의 원본 모델 파일을 `models\` 바로 아래에 둔다. `models\gemma-4-31B-it\config.json`처럼 하위 폴더에 넣으면 실행기가 찾을 수 없다. |
 
-이전 버전의 `Missing local environment, models\config.json or config.layerwise.toml.` 메시지가 보일 때도 위 표로 확인할 수 있다. 준비를 마치면 `Heretic_TUI.bat`을 다시 연다.
+실행기가 모델 가중치나 NVIDIA 그래픽 드라이버를 설치하지는 않는다. 모델 파일과 토크나이저는 직접 준비한다.
 
 ## 필요한 환경
 
 | 용도 | 준비할 도구 |
 | --- | --- |
 | 모델 처리 | Windows x64, Python 3.11 x64, 지원되는 NVIDIA RTX와 드라이버, CUDA용 PyTorch |
-| 6개 탭 TUI | Node.js 22 이상과 npm. 실험 환경은 Node.js 24 계열 |
+| 6개 탭 TUI | Node.js 22 이상. 기본 배포본에는 Ink 의존성이 포함된다. Node.js가 없거나 버전이 낮으면 Python 콘솔이 열린다. |
 | 로컬 웹 채팅 | JDK 17과 Gradle 8.10.2. `java.exe`와 `gradle.bat`가 PATH에 있어야 한다. |
 | 선택 기능 빌드 | Visual Studio C++ 도구, MSVC 14.44, Windows SDK, CMake, Ninja. GPU 확장은 CUDA Toolkit 12.8도 필요하다. |
 
 개발 환경은 RTX 5090 Laptop 23.9 GiB, 시스템 RAM 약 63.3 GiB였다. 이 사양은 실험 환경이다. 실제 메모리는 평가 형식, 배치, KV 캐시와 오프로딩 위치에 따라 달라진다. 원본 샤드와 캐시, 임시 파일, 출력 모델을 둘 공간을 먼저 확보한다. 빠른 로컬 SSD가 유리하다.
 
-## 1. 프로젝트와 가상환경
+## 1. 프로젝트와 가상환경 수동 설치
 
-PowerShell에서 아래 명령을 실행한다. 이미 저장소를 복제했거나 ZIP 압축을 풀었다면 `Heretic_TUI.bat`이 있는 폴더에서 PowerShell을 열고 `py -3.11 -m venv .venv`부터 시작한다. 이후 모든 명령은 이 폴더 기준이다.
+일반적인 설치는 첫 실행 안내만 따르면 된다. Python 환경을 직접 구성하려면 PowerShell에서 아래 명령을 실행한다. 이미 저장소를 복제했거나 ZIP 압축을 풀었다면 `Heretic_TUI.bat`이 있는 폴더에서 `py -3.11 -m venv .venv`부터 시작한다. 이후 모든 명령은 이 폴더 기준이다.
 
 ```powershell
 git clone https://github.com/LEPTONNW/LORA-HERETIC.git
@@ -44,7 +48,6 @@ py -3.11 -m venv .venv
 ```powershell
 .\.venv\Scripts\python.exe -m pip install torch==2.15.0+cu132 torchvision==0.29.2+cu132 --index-url https://download.pytorch.org/whl/cu132
 .\.venv\Scripts\python.exe -m pip install -e .
-npm.cmd ci --prefix .\ink-ui --ignore-scripts --no-fund --no-audit
 ```
 
 프로젝트를 편집 가능한 상태로 설치하면 `heretic-llm` 패키지 메타데이터와 현재 폴더의 소스가 연결된다. 배치 파일은 프로젝트 안의 `.venv\Scripts\python.exe`를 사용한다. 기존 Heretic과 가상환경을 분리한다.
@@ -55,17 +58,18 @@ npm.cmd ci --prefix .\ink-ui --ignore-scripts --no-fund --no-audit
 .\.venv\Scripts\python.exe .\prepare_windows.py
 ```
 
-[준비 스크립트](../prepare_windows.py)는 가중치를 읽거나 모델을 실행하지 않는다. 네트워크 연결이 필요하다.
+[준비 스크립트](../prepare_windows.py)는 가중치를 읽거나 모델을 실행하지 않는다. 위 명령은 도구를 수동으로 갱신할 때 사용한다.
 
-- `--only prompts`는 두 데이터셋의 고정 리비전에서 100개와 214개 문항을 원래 순서로 합친다. 입력 파일과 완성된 314문항의 SHA-256을 검사한다. 이미 다른 파일이 있으면 보존하고 중단한다.
+- `--startup`은 TUI가 사용하는 자동 설치 경로다. 첫 실행이 중단되면 배치 파일을 다시 열어 이어서 준비한다.
+- `--only prompts`는 저장소에 포함된 평가 파일을 검증한다. 파일이 없을 때만 두 데이터셋의 고정 리비전에서 100개와 214개 문항을 원래 순서로 합친다. 입력 파일과 완성된 314문항의 SHA-256을 검사한다. 이미 다른 파일이 있으면 보존하고 중단한다.
 - `--only quantization`은 [llama.cpp b12977](https://github.com/ggml-org/llama.cpp/releases/tag/b12977) 소스와 Windows x64 CPU 패키지를 받아 해시를 확인한다. `양자화도구\llama.cpp-b12977`에 Gemma 변환기와 GGUF 모듈을, `양자화도구\bin-b12977`에 양자화 작업용 라이브러리를 설치한다. 다시 실행하면 이 버전의 도구 파일을 갱신한다.
-- 옵션을 생략하면 두 작업을 차례로 한다. Trial과 웹 채팅에 필요한 CUDA 런타임은 [런타임 관리 코드](../src/heretic/trial_runtime.py)가 필요한 시점에 내려받는다. 그래픽 드라이버와 CUDA용 PyTorch는 별도로 설치한다.
+- 옵션을 생략하면 평가 문항 검증과 양자화 도구 준비를 차례로 한다. Trial과 웹 채팅에 필요한 CUDA 런타임은 [런타임 관리 코드](../src/heretic/trial_runtime.py)가 필요한 시점에 내려받는다.
 
 평가 문항의 출처와 이용 조건은 [기여자와 출처](../CONTRIBUTORS.md)에 정리했다. `prompts\combined_refusal_test.txt`의 기준 해시는 `aabcea089c72588a259d882d7117f372fcdda2278982bb8c357ca1c649c090e5`다.
 
 ## 3. 모델 폴더
 
-[Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 이용 조건을 확인하고 원본 BF16 모델 폴더의 **내용**을 `models` 바로 아래에 둔다. 이 저장소에는 모델, 토크나이저, 이전 Trial의 가중치가 없다. `models\config.json`이 한 단계 더 안쪽에 있으면 시작 검사를 통과하지 못한다.
+[Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) 이용 조건을 확인하고 원본 BF16 모델 폴더의 **내용**을 `models` 바로 아래에 둔다. 이 저장소에는 모델, 토크나이저, 이전 Trial의 가중치가 없다. `models\config.json`이 한 단계 더 안쪽에 있으면 TUI에 안내가 계속 표시된다.
 
 ```text
 LORA-HERETIC\

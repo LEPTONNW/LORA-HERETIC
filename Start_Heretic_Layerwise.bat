@@ -18,10 +18,13 @@ set "ACTION="
 if not exist "%MODEL%\" mkdir "%MODEL%"
 if not exist "%CD%\output\" mkdir "%CD%\output"
 if not exist "%CD%\output\" echo [!] Cannot create "output". Check write access before exporting.
+if not exist "%HERETIC_CONFIG_FILE%" goto :missing
+if /i "%~1"=="tui" goto :first_run
 if not exist "%PY%" goto :missing
 if not exist "%MODEL%\config.json" goto :missing
-if not exist "%HERETIC_CONFIG_FILE%" goto :missing
-call "%~dp0Select_Heretic_RTX.cmd" || exit /b 1
+
+:select_gpu
+call "%~dp0Select_Heretic_RTX.cmd" || goto :failed
 if /i "%~1"=="tui" goto :tui
 if /i "%~1"=="resume" (
     "%PY%" -c "import sys; from heretic.project_paths import active_journal; p=active_journal(); print('Checkpoint:',p); sys.exit(0 if p.is_file() and p.stat().st_size>0 else 1)"
@@ -35,10 +38,72 @@ echo Heretic layerwise exit code: %RC%
 pause
 exit /b %RC%
 
+:first_run
+set "PREVIOUS_CP="
+for /f "tokens=2 delims=:" %%P in ('chcp') do set "PREVIOUS_CP=%%P"
+chcp 65001 >nul
+set "PYLAUNCHER_ALLOW_INSTALL="
+set "PYTHON_MANAGER_AUTOMATIC_INSTALL=false"
+set "PROBE=import sys; sys.exit(0 if sys.implementation.name=='cpython' and sys.version_info[:2]==(3,11) and sys.maxsize.bit_length()==63 else 1)"
+set "BASE_PY="
+if exist "%PY%" (
+    "%PY%" -I -c "%PROBE%" >nul 2>nul
+    if not errorlevel 1 set "BASE_PY=%PY%"
+)
+if defined BASE_PY goto :prepare
+where.exe py.exe >nul 2>nul
+if not errorlevel 1 (
+    py.exe -3.11 -I -c "%PROBE%" >nul 2>nul
+    if not errorlevel 1 goto :prepare_launcher
+)
+for %%P in ("%LocalAppData%\Programs\Python\Python311\python.exe" "%ProgramFiles%\Python311\python.exe") do (
+    if not defined BASE_PY if exist "%%~P" (
+        "%%~P" -I -c "%PROBE%" >nul 2>nul
+        if not errorlevel 1 set "BASE_PY=%%~P"
+    )
+)
+if defined BASE_PY goto :prepare
+for /f "delims=" %%P in ('where.exe python.exe python3.exe 2^>nul ^| findstr.exe /i /v /l /c:"\Microsoft\WindowsApps\python"') do (
+    if not defined BASE_PY (
+        "%%P" -I -c "%PROBE%" >nul 2>nul
+        if not errorlevel 1 set "BASE_PY=%%P"
+    )
+)
+if defined BASE_PY goto :prepare
+echo(
+echo [!] Python 3.11 x64 is required. Install it and reopen Heretic_TUI.bat.
+echo     Python 3.11 64비트를 찾지 못했습니다. Python을 설치한 뒤 Heretic_TUI.bat을 다시 여세요.
+echo     https://www.python.org/downloads/windows/
+echo(
+if defined PREVIOUS_CP chcp %PREVIOUS_CP% >nul
+goto :failed
+
+:prepare_launcher
+py.exe -3.11 -I -X utf8 -u "%CD%\prepare_windows.py" --startup
+if not "%ERRORLEVEL%"=="0" goto :setup_failed
+goto :prepared
+
+:prepare
+"%BASE_PY%" -I -X utf8 -u "%CD%\prepare_windows.py" --startup
+if not "%ERRORLEVEL%"=="0" goto :setup_failed
+
+:prepared
+if defined PREVIOUS_CP chcp %PREVIOUS_CP% >nul
+goto :select_gpu
+
+:setup_failed
+echo [!] Setup failed. Check the error above and reopen Heretic_TUI.bat to retry.
+echo     설치를 완료하지 못했습니다. 위 오류를 확인한 뒤 다시 실행하세요.
+if defined PREVIOUS_CP chcp %PREVIOUS_CP% >nul
+goto :failed
+
 :tui
 where.exe node.exe >nul 2>nul
 if errorlevel 1 goto :classic
+node.exe -e "process.exit(Number(process.versions.node.split('.')[0]) >= 22 ? 0 : 1)" >nul 2>nul
+if errorlevel 1 goto :classic
 if not exist "%CD%\ink-ui\node_modules\ink\package.json" (
+    if exist "%CD%\ink-ui\node_modules\" goto :classic
     call npm.cmd ci --prefix "%CD%\ink-ui" --ignore-scripts --no-fund --no-audit
     if errorlevel 1 goto :classic
 )
@@ -50,7 +115,7 @@ if not "%RC%"=="0" pause
 exit /b %RC%
 
 :classic
-echo Ink dependencies unavailable. Opening the previous console interface.
+echo Ink requires Node.js 22+ and the bundled packages. Opening the Python console.
 "%PY%" -m heretic.tui %2
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" pause
@@ -65,26 +130,11 @@ echo(
 echo   LORA HERETIC    /    First run setup    /    첫 실행 준비
 echo   "%CD%"
 echo(
-if not exist "%PY%" (
-    echo [!] .venv\Scripts\python.exe
-    echo     Create the environment in this folder using PowerShell.
-    echo     이 폴더에서 PowerShell을 열고 가상환경을 만드세요.
-    echo     py -3.11 -m venv .venv
-    echo     Install CUDA PyTorch and dependencies as shown in README.md.
-    echo     docs\setup-windows.md 1단계에 따라 CUDA용 PyTorch와 의존성을 설치하세요.
-    echo(
-)
+if not exist "%PY%" echo [!] Run Heretic_TUI.bat for automatic setup. Heretic_TUI.bat을 실행하면 가상환경을 준비합니다.
 if not exist "%HERETIC_CONFIG_FILE%" (
     echo [!] config.layerwise.toml
     echo     Restore this file from the same release next to Heretic_TUI.bat.
     echo     같은 버전의 저장소에서 이 파일을 받아 Heretic_TUI.bat 옆에 두세요.
-    echo(
-)
-if not exist "%CD%\prompts\combined_refusal_test.txt" (
-    echo [!] prompts\combined_refusal_test.txt
-    echo     After installation, prepare the prompts and tools.
-    echo     의존성 설치 후 아래 명령으로 평가 문항과 도구를 준비하세요.
-    echo     .\.venv\Scripts\python.exe .\prepare_windows.py
     echo(
 )
 if not exist "%MODEL%\config.json" (
@@ -100,6 +150,7 @@ echo   EN  README.md  /  Quick start      KO  docs\setup-windows.md
 echo   After setup, reopen Heretic_TUI.bat.    준비 후 Heretic_TUI.bat을 다시 여세요.
 echo(
 if defined PREVIOUS_CP chcp %PREVIOUS_CP% >nul
+:failed
 pause
 exit /b 1
 

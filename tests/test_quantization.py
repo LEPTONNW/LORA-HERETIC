@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+import json
+import os
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase, main
+from unittest.mock import MagicMock, patch
+
+from heretic import quantization as q, trial_chat as chat
+from heretic.quant_worker import _encode_request
+
+
+class XSWorkerTests(TestCase):
+    def test_repeated_repair_preserves_row_order_and_next_header(self):
+        # The tied embedding grows from 384 to 768 to 1536 sampled rows.
+        cols = 5376
+        stride = 2 * cols
+        next_header = b"16 192 5376\n"
+
+        def encode(raw, count, width, kind, scale, h):
+            self.assertEqual((len(raw), width, kind, scale), (count * stride, cols, fmt, 1))
+            self.assertEqual(h.shape, (cols,))
+            return b"".join(raw[i:i+2] for i in range(0,len(raw),stride))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for rows,fmt in ((768,"IQ2_XS"),(1024,"IQ3_XXS"),(1025,"IQ2_XS"),
+                             (1536,"IQ2_XS"),(1536,"IQ3_XXS")):
+                with self.subTest(rows=rows,fmt=fmt):
+                    indices = [i.to_bytes(2,"little") for i in range(rows)]
+                    stream = BytesIO()
+                    stream.write(bytes(cols * 4))
+                    for index in indices:
+                        stream.write(index * cols)
+                    stream.write(next_header)
+                    stream.seek(0)
+                    parts = _encode_request(stream,pool,encode,fmt,rows,cols)
+                    self.assertEqual(b"".join(parts),b"".join(indices))
+                    self.assertEqual(stream.read(),next_header)
+
+    def test_rejects_invalid_or_truncated_xs_payload(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for rows,cols in ((0,256),(q.MAX_REPAIR_ROWS+1,256),(1,257)):
+                with self.assertRaises(ValueError):
+                    _encode_request(BytesIO(),pool,bytes,"IQ2_XS",rows,cols)
+            for size in (256*4-1,256*4+256*2-1):
+                with self.assertRaises(EOFError):
+                    _encode_request(BytesIO(bytes(size)),pool,bytes,"IQ3_XXS",1,256)
+
+
+class CancellationTests(TestCase):
+    def test_idle_pipe_does_not_hold_stdin_during_native_import(self):
+        # A blocking CRT read here can stall the first NumPy import on Windows.
+        with ExitStack() as stack:
+            read_fd, write_fd = os.pipe()
+            reader = stack.enter_context(os.fdopen(read_fd, "rb", buffering=0))
+            writer = stack.enter_context(os.fdopen(write_fd, "wb", buffering=0))
+            stack.enter_context(patch.object(sys, "stdin", reader))
+            interrupted = stack.enter_context(patch("_thread.interrupt_main"))
+            first_read = threading.Event()
+            original = os.read
+
+            def tracked(fd, size):
+                if fd == read_fd:
+                    first_read.set()
+                return original(fd, size)
+
+            stack.enter_context(patch("os.read", tracked))
+            listener = threading.Thread(target=q.listen_for_cancel, daemon=True)
+            listener.start()
+            try:
+                self.assertFalse(first_read.wait(.25))
+                writer.write(b"can")
+                self.assertTrue(first_read.wait(3))
+                interrupted.assert_not_called()
+                writer.write(b"cel\n")
+                listener.join(timeout=3)
+                self.assertFalse(listener.is_alive())
+                interrupted.assert_called_once_with()
+            finally:
+                writer.close()
+                listener.join(timeout=1)
+
+
+class QuantizationTests(TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.output = self.root / "output"
+        self.output.mkdir()
+        self.quant = self.root / "quantization"
+        self.enterContext(patch.multiple(q, ROOT=self.root, MODEL=self.root / "models",
+                                         OUTPUT=self.output, QUANTIZATION=self.quant))
+        for name in q.TOKEN_FILES:
+            (self.output / name).write_text("{}", encoding="utf-8")
+        (self.output / "model.safetensors.index.json").write_text("{}")
+        (self.output / "layerwise-ara.json").write_text('{"trial": 96}')
+
+    def test_profiles_and_name_bounds(self):
+        self.assertEqual(len(q.PROFILES), 9)
+        self.assertEqual(q.TARGETS["IQ3_S"], 3.50)
+        self.assertEqual(q.TARGETS["Q4_K_M"], 4.85)
+        self.assertEqual(q.destination("한글 이름", "Q4_K_M"), self.quant / "Q4" / "한글 이름.gguf")
+        self.assertTrue(q.sources()[0]["name"].endswith("Trial-096"))
+        for name in ("../bad", "CON", "test.gguf", "", "file:stream", "A\\B", "a."):
+            with self.assertRaises(ValueError):
+                q.destination(name, "Q4_K_M")
+
+    def put_file(self):
+        path = q.destination("model", "NVFP4")
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"GGUF")
+        self.assertFalse(list(q.models()))
+        key = q.retain_tokenizer(self.output)
+        meta = dict(model="gemma4-31b", size=4, id=q.file_key(path), profile="NVFP4",
+                    tokenizer=key, lookup=1024, layer_bytes=[4096] * 61)
+        path.with_suffix(".gguf.json").write_text(json.dumps(meta))
+        return path, meta
+
+    def test_catalog_ignores_changed_files_and_never_opens_client_paths(self):
+        path, meta = self.put_file()
+        self.assertEqual(q.resolve_model(meta["id"])[0], path)
+        with self.assertRaises(ValueError):
+            q.resolve_model(str(path))
+        path.write_bytes(b"GGUF extra")
+        self.assertFalse(list(q.models()))
+
+    def test_tokenizer_does_not_copy_model_and_is_reusable(self):
+        key = q.retain_tokenizer(self.output)
+        self.assertEqual(key, q.retain_tokenizer(self.output))
+        self.assertEqual(set(q.TOKEN_FILES), {p.name for p in q.tokenizer_folder(key).iterdir()})
+        (self.output / "config.json").write_text('{"changed":true}')
+        self.assertEqual(key, q.tokenizer_hash(q.tokenizer_folder(key)))
+        with self.assertRaises(ValueError):
+            q.tokenizer_folder("../../other")
+
+    def test_direct_no_adapter_and_offload_retry(self):
+        path, meta = self.put_file()
+        engine = chat.Engine()
+        req = {"gguf": meta["id"], "trial": 0, "kv":"Q8", "context":16384, "activation":"fp4"}
+        fake_tokenizer = MagicMock()
+        self.enterContext(patch.dict("sys.modules", transformers=SimpleNamespace(AutoTokenizer=fake_tokenizer)))
+        self.enterContext(patch("heretic.trial_runtime.ensure_torch"))
+        self.enterContext(patch("heretic.trial_runtime.configure"))
+        self.enterContext(patch.object(chat,"emit"))
+        self.enterContext(patch.object(chat,"gpu_split",side_effect=[61,57]))
+        self.enterContext(patch.object(chat,"selection",side_effect=AssertionError))
+        adapter = self.enterContext(patch.object(engine, "attach_trial"))
+        start = self.enterContext(patch.object(engine, "start_decoder",
+                                               side_effect=[chat.DecoderMemoryError(),None]))
+        engine.connect(req)
+        self.assertEqual(start.call_args.args[0],path)
+        self.assertEqual(start.call_args.kwargs["standalone"],"NVFP4")
+        self.assertEqual(engine.gpu_layers,57)
+        self.assertEqual(engine.selected,0)
+        self.assertEqual(engine.activation,"fp4")
+        engine.decoder = SimpleNamespace(poll=lambda: None)
+        engine.connect(req)
+        self.assertEqual(start.call_count,2)
+        adapter.assert_not_called()
+
+
+if __name__ == "__main__":
+    main()

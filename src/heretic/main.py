@@ -4,12 +4,17 @@
 import os
 import sys
 
-# Enable expandable segments to reduce memory fragmentation on multi-GPU setups.
+# Use the native allocator without CUDA virtual-memory expansion on Windows.
+# A mapping failure during batch probing can leave expandable segments unusable.
 if (
     "PYTORCH_ALLOC_CONF" not in os.environ
     and "PYTORCH_CUDA_ALLOC_CONF" not in os.environ
 ):
-    os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+    os.environ["PYTORCH_ALLOC_CONF"] = (
+        "backend:native,expandable_segments:False"
+        if os.name == "nt"
+        else "expandable_segments:True"
+    )
 
 # Silence warning spam from PyTorch's C++ logging.
 if "TORCH_CPP_LOG_LEVEL" not in os.environ:
@@ -24,7 +29,18 @@ for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")  # type: ignore
 
 
+if os.name == "nt" and os.environ.get("HERETIC_DEVICE_MAP") == "layer-stream":
+    os.environ.setdefault("HERETIC_AUTO_CUDA", "1")
+if os.environ.get("HERETIC_AUTO_CUDA") == "1" and not {"-h", "--help"}.intersection(sys.argv[1:]):
+    from .trial_runtime import ensure_torch
+
+    ensure_torch()
+
 from .config import Settings
+from .project_paths import (
+    OUTPUT, STAGED, active_journal, checkpoint_model, journal_path, old_filename,
+    project_study, study_settings,
+)
 
 
 def _is_help_invocation() -> bool:
@@ -54,6 +70,7 @@ import random
 import re
 import time
 import warnings
+from contextlib import ExitStack, nullcontext
 from importlib.metadata import version
 from os.path import commonprefix
 from pathlib import Path
@@ -63,7 +80,6 @@ import huggingface_hub
 import lm_eval
 import numpy as np
 import optuna
-import questionary
 import torch
 import transformers
 from huggingface_hub import HfApi, ModelCard, ModelCardData
@@ -96,6 +112,7 @@ from .reproduce import (
     load_reproduction_information,
 )
 from .system import empty_cache, get_accelerator_info
+from .tui_bridge import prompts as questionary, send
 from .utils import (
     ask_if_unset,
     format_dataset_specification,
@@ -176,6 +193,8 @@ def obtain_export_strategy(
             choices=[
                 Choice(
                     title="Merge the LoRA and export the full model"
+                    + (f" ({settings.trial_format or 'BF16'} → BF16 safetensors)"
+                       if model.layer_stream is not None else "")
                     + (
                         ""
                         if settings.quantization == QuantizationMethod.NONE
@@ -193,14 +212,35 @@ def obtain_export_strategy(
     )
 
 
+def _batch_test_prompts(settings):
+    print()
+    spec = settings.batch_size_test_prompts
+    print(f"Loading batch size test prompts from [bold]{format_dataset_specification(spec)}[/]...")
+    prompts = load_prompts(settings, spec)
+    print(f"* [bold]{len(prompts)}[/] prompts loaded")
+    return prompts
+
+
 def run():
+    # Keep the study lock through the results menu. All temporary file
+    # handles close on exit, including cancellation during batch selection.
+    with ExitStack() as leases, ExitStack() as trial_files:
+        _run(trial_files, leases)
+
+
+def _run(trial_files: ExitStack, leases: ExitStack):
     # Modified "Pagga" font from https://budavariam.github.io/asciiart-text/
-    print(f"[cyan]█░█░█▀▀░█▀▄░█▀▀░▀█▀░█░█▀▀[/]  v{version('heretic-llm')}")
     print(
-        "[cyan]█▀█░█▀▀░█▀▄░█▀▀░░█░░█░█░░[/]  [blue underline]https://heretic-project.org[/]"
+        "[#ffd700]█░░░█▀█░█▀▄░▄▀▄[/]  [cyan]█░█░█▀▀░█▀▄░█▀▀░▀█▀░█░█▀▀[/]  "
+        f"[strike]v{version('heretic-llm')}[/]  [bold #ffd700]v1.0[/]"
     )
     print(
-        "[cyan]▀░▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀▀▀[/]  [blue underline]https://github.com/p-e-w/heretic[/]"
+        "[#ffd700]█░░░█░█░█▀▄░█▀█[/]  [cyan]█▀█░█▀▀░█▀▄░█▀▀░░█░░█░█░░[/]  "
+        "[blue underline]https://heretic-project.org[/]"
+    )
+    print(
+        "[#ffd700]▀▀▀░▀▀▀░▀░▀░▀░▀[/]  [cyan]▀░▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀▀▀[/]  "
+        "[blue underline]https://github.com/p-e-w/heretic[/]"
     )
     print()
 
@@ -316,13 +356,25 @@ def run():
 
     os.makedirs(settings.study_checkpoint_dir, exist_ok=True)
 
-    study_checkpoint_file = os.path.join(
-        settings.study_checkpoint_dir,
-        "".join(
-            [(c if (c.isalnum() or c in ["_", "-"]) else "--") for c in settings.model]
-        )
-        + ".jsonl",
+    layerwise_job = (
+        settings.device_map == "layer-stream"
+        and settings.evaluate_model is None and not reproduction_mode
     )
+    portable = layerwise_job and project_study(settings.study_checkpoint_dir, settings.model)
+    if (portable and settings.checkpoint_action == "continue"
+            and Path(settings.study_checkpoint_dir).absolute() == STAGED):
+        settings.study_checkpoint_dir = str(active_journal().parent)
+    study_checkpoint_file = (
+        str(journal_path(settings.study_checkpoint_dir, settings.model))
+        if portable else os.path.join(settings.study_checkpoint_dir, old_filename(settings.model))
+    )
+    if layerwise_job:
+        from .trial_choice import choose_format, recycle_previous, study_lease
+        from .trial_runtime import check_trial
+
+        leases.enter_context(study_lease(study_checkpoint_file))
+        if settings.checkpoint_action == "continue" and not Path(study_checkpoint_file).is_file():
+            raise ValueError("이어갈 레이어 탐색 기록이 없습니다. Start로 새 탐색을 시작하세요.")
 
     lock_obj = JournalFileOpenLock(study_checkpoint_file)
     backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
@@ -338,9 +390,26 @@ def run():
         and settings.evaluate_model is None
         and not reproduction_mode
     ):
+        restored = Settings.model_validate_init_only(
+            json.loads(existing_study.user_attrs["settings"]), settings
+        )
+        if (restored.device_map == "layer-stream") != layerwise_job:
+            raise ValueError("The selected checkpoint belongs to a different loading mode.")
+        if layerwise_job:
+            expected = existing_study.user_attrs.get("layer_model")
+            original = restored.model
+            restored.model = checkpoint_model(original, settings.model, study_checkpoint_file, expected)
+            if portable and expected and Path(original) != Path(settings.model):
+                # Validate before a restart could recycle any files. The model
+                # loader also checks again when it opens the actual study.
+                from .layer_stream import Checkpoint
+
+                if Checkpoint(Path(restored.model)).signature != expected:
+                    raise ValueError("이동한 체크포인트와 현재 models의 원본 가중치 정보가 다릅니다.")
+            print(f"* 저장된 평가 형식 [bold]{restored.trial_format or 'BF16'}[/]")
         choices = []
 
-        if existing_study.user_attrs["finished"]:
+        if existing_study.user_attrs.get("finished", False):
             if settings.checkpoint_action is None:
                 print()
                 print(
@@ -403,28 +472,100 @@ def run():
             return
 
         if action == "continue":
-            settings = Settings.model_validate_init_only(
-                json.loads(existing_study.user_attrs["settings"]), settings
-            )
+            settings = restored
+            if layerwise_job:
+                check_trial(settings.trial_format)
+            if layerwise_job and settings.seed is not None:
+                transformers.set_seed(settings.seed)
         elif action == "restart":
-            os.unlink(study_checkpoint_file)
+            if layerwise_job:
+                if not choose_format(settings, restored):
+                    return
+                check_trial(settings.trial_format)
+                next_file = Path(study_checkpoint_file)
+                if portable and next_file.name != "models.jsonl":
+                    # Reserve the portable name before recycling a legacy study.
+                    next_file = next_file.with_name("models.jsonl")
+                    leases.enter_context(study_lease(str(next_file)))
+                recycle_previous(study_checkpoint_file, restored)
+                study_checkpoint_file = str(next_file)
+                lock_obj = JournalFileOpenLock(study_checkpoint_file)
+            else:
+                os.unlink(study_checkpoint_file)
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
+            existing_study = None
+        else:
+            raise ValueError(f"Unknown checkpoint action: {action}")
+    elif layerwise_job:
+        if settings.checkpoint_action == "continue":
+            raise ValueError("이어갈 레이어 탐색 기록이 없습니다. Start로 새 탐색을 시작하세요.")
+        if not choose_format(settings, None):
+            return
+        check_trial(settings.trial_format)
 
-    model = Model(settings)
+    trial_format = settings.trial_format if layerwise_job else None
+    use_quantized = trial_format not in (None, "BF16")
+    if layerwise_job and settings.batch_size == 0:
+        settings.batch_size = 8
+
+    def open_study(directions):
+        return optuna.create_study(
+            sampler=TPESampler(
+                n_startup_trials=settings.n_startup_trials,
+                n_ei_candidates=128,
+                multivariate=True,
+                # Stage 3 has its own dense subspace. Trials in the other
+                # stages do not suggest continuous ARA hyperparameters.
+                group=layerwise_job and settings.modifiers[0].plugin == "heretic.modifiers.staged_ara.StagedARA",
+                seed=settings.seed,
+            ),
+            storage=storage,
+            directions=directions,
+            study_name="heretic",
+            load_if_exists=True,
+        )
+
+    study = None
+    if layerwise_job:
+        # The first conversion and batch search can themselves be interrupted.
+        study = open_study([c.optimization for c in settings.scorers if c.optimization != "none"])
+        if existing_study is None:
+            study.set_user_attr("settings", study_settings(settings, portable))
+            study.set_user_attr("finished", False)
+        print(f"* 이번 탐색의 평가 및 병합 기준 [bold]{trial_format or 'BF16'}[/]")
+
+    quant_setup = use_quantized and (settings.trial_batch_size == 0 or settings.response_prefix is None)
+    model = Model(settings, defer_layer_cache=quant_setup)
+    if (model.layer_stream is not None and existing_study is not None
+            and not reproduction_mode and settings.evaluate_model is None):
+        expected = existing_study.user_attrs.get("layer_model")
+        if expected and expected != model.layer_stream.store.signature:
+            raise ValueError("This layerwise study belongs to different model shards.")
+        model.layer_stream.baseline_scores = dict(existing_study.user_attrs.get("layer_baselines", {}))
+    if layerwise_job:
+        study.set_user_attr("layer_model", model.layer_stream.store.signature)
     print()
     print_memory_usage()
 
+    trial_base = None
+    setup_engine = None
+    if quant_setup:
+        from .trial_engine import temporary_base, trial_session
+
+        trial_base = trial_files.enter_context(temporary_base(model, study))
+        setup_gpu = trial_files.enter_context(ExitStack())
+        setup_engine = setup_gpu.enter_context(trial_session(model, trial_base, setup=True))
+        if settings.trial_batch_size == 0:
+            batch_size_test_prompts = _batch_test_prompts(settings)
+            print(f"Determining optimal {trial_format} batch size...")
+            settings.trial_batch_size = setup_engine.choose_batch_size(batch_size_test_prompts)
+            study.set_user_attr("settings", study_settings(settings, portable))
+    if use_quantized:
+        print(f"* {trial_format} batch size: [bold]{settings.trial_batch_size}[/] / BF16 batch size: [bold]{settings.batch_size}[/]")
+
     if settings.batch_size == 0:
-        print()
-        print(
-            f"Loading batch size test prompts from [bold]{format_dataset_specification(settings.batch_size_test_prompts)}[/]..."
-        )
-        batch_size_test_prompts = load_prompts(
-            settings,
-            settings.batch_size_test_prompts,
-        )
-        print(f"* [bold]{len(batch_size_test_prompts)}[/] prompts loaded")
+        batch_size_test_prompts = _batch_test_prompts(settings)
 
         print()
         print("Determining optimal batch size...")
@@ -442,13 +583,19 @@ def run():
             prompts = prompts[:batch_size]
 
             try:
-                # Warmup run to build the computation graph so that part isn't benchmarked.
-                model.get_responses(prompts)
+                # Streaming reads a full decoder on each token. Warm up the
+                # prefill once, then time the same full responses as usual.
+                if model.layer_stream is not None:
+                    model.generate(prompts, max_new_tokens=1)
+                else:
+                    model.get_responses(prompts)
 
                 start_time = time.perf_counter()
                 responses = model.get_responses(prompts)
                 end_time = time.perf_counter()
             except Exception as error:
+                if model.layer_stream is not None and not isinstance(error, torch.cuda.OutOfMemoryError):
+                    raise
                 if batch_size == 1:
                     # Even a batch size of 1 already fails.
                     # We cannot recover from this.
@@ -476,6 +623,8 @@ def run():
             batch_size *= 2
 
         settings.batch_size = best_batch_size
+        if model.layer_stream is not None:
+            empty_cache()
         print(f"* Chosen batch size: [bold]{settings.batch_size}[/]")
 
     if settings.response_prefix is None:
@@ -488,6 +637,11 @@ def run():
             settings.response_prefix_test_prompts,
         )
         print(f"* [bold]{len(response_prefix_test_prompts)}[/] prompts loaded")
+
+        def prefix_responses():
+            if setup_engine is not None:
+                return setup_engine.responses(response_prefix_test_prompts, prefix=True)
+            return model.get_responses_batched(response_prefix_test_prompts)
 
         print()
         print(
@@ -583,7 +737,7 @@ def run():
         if settings.response_prefix is None:
             print()
             print("Checking for common response prefix...")
-            responses = model.get_responses_batched(response_prefix_test_prompts)
+            responses = prefix_responses()
 
             # Despite being located in os.path, commonprefix actually performs
             # a naive string operation without any path-specific logic,
@@ -622,7 +776,7 @@ def run():
             # When using a Chain-of-Thought skip, we need to check that the prefix
             # is actually complete (e.g. not missing a trailing newline).
             print("* Rechecking with prefix...")
-            responses = model.get_responses_batched(response_prefix_test_prompts)
+            responses = prefix_responses()
             additional_prefix = commonprefix(responses).rstrip(" ")
             if additional_prefix:
                 settings.response_prefix += additional_prefix
@@ -630,7 +784,14 @@ def run():
                     f"* Extended prefix found: [bold]{escape(repr(settings.response_prefix))}[/]"
                 )
 
-    evaluator = Evaluator(settings, model)
+    if quant_setup:
+        setup_gpu.close()
+        setup_engine = None
+        study.set_user_attr("settings", study_settings(settings, portable))
+        print(f"* {trial_format} setup unloaded. Keeping the temporary file for trials. Loading BF16 cache...")
+        model.layer_stream.populate_cache()
+
+    evaluator = Evaluator(settings, model, defer_baseline=use_quantized)
 
     if settings.evaluate_model is not None:
         print()
@@ -651,6 +812,13 @@ def run():
         )
         return
 
+    if layerwise_job:
+        if study.directions != evaluator.get_objective_directions():
+            raise ValueError("The checkpoint and evaluator have different optimization objectives.")
+        evaluator.write_settings_to_config()
+        study.set_user_attr("settings", study_settings(settings, portable))
+        study.set_user_attr("layer_baselines", model.layer_stream.baseline_scores)
+
     print()
     print("Loading and initializing modifiers...")
     modifier_entries = load_and_init_modifiers(settings, model)
@@ -660,6 +828,14 @@ def run():
     modifier_entry = modifier_entries[0]
     modifier = modifier_entry.modifier
     modifier_name = modifier_entry.name
+    staged = False
+    if layerwise_job:
+        from .modifiers.staged_ara import StagedARA
+        from .modifiers.staged_search import best_under_limit, completed
+
+        staged = isinstance(modifier, StagedARA)
+        if staged and evaluator.get_objective_names() != ["Refusals", "KL divergence"]:
+            raise ValueError("StagedARA expects Refusals and KL divergence, in that order.")
 
     def write_plugin_settings_to_config() -> None:
         # Plugins may mutate their settings at any time (e.g. pinning dataset
@@ -684,6 +860,7 @@ def run():
     def objective(trial: Trial) -> tuple[float, ...]:
         nonlocal trial_index
         trial_index += 1
+        send("phase", text=f"Trial {trial_index}/{settings.n_trials}   ·   레이어 조합 적용")
         trial.set_user_attr("index", trial_index)
 
         ctx = Context(settings=settings, model=model)
@@ -702,6 +879,7 @@ def run():
         print(f"* Modifying model using {modifier_name}...")
         modifier.modify_model(ctx, parameters)
         print("* Evaluating...")
+        send("phase", text="거부율 평가   ·   314문항")
         scores = evaluator.get_scores()
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
@@ -733,46 +911,113 @@ def run():
             trial.study.stop()
             raise TrialPruned()
 
+    def record_preferred(current_study, finished):
+        if finished.state != TrialState.COMPLETE:
+            return
+        limit = modifier.settings.kl_limit
+        best = best_under_limit(completed(current_study), limit)
+        if best is None:
+            print(f"* KL ≤ {limit:g} 조건을 만족한 Trial이 아직 없습니다.")
+            return
+        number = best.user_attrs["index"]
+        if current_study.user_attrs.get("preferred_trial") != number:
+            current_study.set_user_attr("preferred_trial", number)
+            refusal = best.user_attrs["scores"][0]["score"]["md_display"]
+            print(f"[bold green]* KL ≤ {limit:g} 우선 후보  #{number}  "
+                  f"거부 {refusal}  KL {best.values[1]:.6f}[/]")
+
+    def budget_used():
+        if staged:
+            return len(completed(study))
+        return sum(t.state != TrialState.WAITING for t in study.trials)
+
+    def update_finished():
+        count = budget_used() if staged else sum(t.state.is_finished() for t in study.trials)
+        if count == settings.n_trials:
+            study.set_user_attr("finished", True)
+
     # Derive objective info from the configured scorers.
     objective_names = evaluator.get_objective_names()
-    directions = evaluator.get_objective_directions()
+
+    restored_files = leases.enter_context(ExitStack())
+    restored_entries = None
+
+    def selected_text():
+        # Materialize only on a merged save, chat or benchmark. Adapter-only
+        # actions and a user leaving the results menu need no extra disk space.
+        nonlocal trial_base, restored_entries
+        if use_quantized and restored_entries is None:
+            from .trial_engine import temporary_base
+            from .trial_export import restored_text
+
+            if trial_base is None:
+                trial_base = trial_files.enter_context(temporary_base(model, study))
+            try:
+                restored_entries = restored_files.enter_context(restored_text(model, trial_base))
+            finally:
+                trial_files.close()
+                trial_base = None
+        return restored_entries
+
+    def selected_weights():
+        if use_quantized:
+            return model.layer_stream.text_weights(selected_text())
+        return nullcontext()
+
+    def optimize_pending(count: int) -> None:
+        nonlocal start_time, trial_base, restored_entries
+        if count <= 0:
+            return
+        restored_files.close()
+        restored_entries = None
+        if use_quantized:
+            from .trial_engine import temporary_base, trial_session
+
+            if trial_base is None:
+                trial_base = trial_files.enter_context(temporary_base(model, study))
+            session = trial_session(model, trial_base)
+        else:
+            session = nullcontext()
+        with session as engine:
+            if engine is not None:
+                evaluator.prepare_baseline()
+                study.set_user_attr("layer_baselines", model.layer_stream.baseline_scores)
+                engine.baseline = False
+            start_time = time.perf_counter()
+            try:
+                study.optimize(objective_wrapper, n_trials=count,
+                               callbacks=[record_preferred] if staged else None)
+            except BaseException:
+                trial_files.close()
+                trial_base = None
+                raise
 
     if not reproduction_mode:
-        study = optuna.create_study(
-            sampler=TPESampler(
-                n_startup_trials=settings.n_startup_trials,
-                n_ei_candidates=128,
-                multivariate=True,
-                seed=settings.seed,
-            ),
-            storage=storage,
-            directions=directions,
-            study_name="heretic",
-            load_if_exists=True,
-        )
+        if study is None:
+            study = open_study(evaluator.get_objective_directions())
 
         write_plugin_settings_to_config()
-        study.set_user_attr("settings", settings.model_dump_json())
+        study.set_user_attr("settings", study_settings(settings, portable))
         study.set_user_attr("finished", False)
 
-        start_index = trial_index = len(study.trials)
+        if model.layer_stream is not None and not staged and not study.trials:
+            # Include the local optimum in the global evaluation budget.
+            study.enqueue_trial(modifier.local_best_plan())
+        start_index = trial_index = budget_used()
+        if staged and start_index:
+            record_preferred(study, completed(study)[-1])
         if start_index > 0:
             print()
             print("Resuming existing study.")
 
         try:
-            study.optimize(
-                objective_wrapper,
-                n_trials=settings.n_trials - len(study.trials),
-            )
+            optimize_pending(settings.n_trials - start_index)
         except KeyboardInterrupt:
             # This additional handler takes care of the small chance that KeyboardInterrupt
             # is raised just between trials, which wouldn't be caught by the handler
             # defined in objective_wrapper above.
             pass
-
-        if len(study.trials) == settings.n_trials:
-            study.set_user_attr("finished", True)
+        update_finished()
 
     trial_loop_active = True
 
@@ -803,8 +1048,12 @@ def run():
                 ),
             )
 
+            preferred = best_under_limit(completed_trials, modifier.settings.kl_limit) if staged else None
+
             def format_trial_title(trial: FrozenTrial) -> str:
                 prefix = f"[Trial {trial.user_attrs['index']:>3}]"
+                if preferred is not None and trial.number == preferred.number:
+                    prefix += f" ★ KL≤{modifier.settings.kl_limit:g} 우선 후보"
 
                 # We don't directly use the trial.values here since we need to show the
                 # CLI-formatted versions, which are stored in the trial's user attributes.
@@ -903,21 +1152,20 @@ def run():
                     if n_additional_trials == 0:
                         continue
 
-                    settings.n_trials = len(study.trials) + n_additional_trials
+                    settings.n_trials = (budget_used() if staged else len(study.trials)) + n_additional_trials
                     write_plugin_settings_to_config()
-                    study.set_user_attr("settings", settings.model_dump_json())
+                    study.set_user_attr("settings", study_settings(settings, portable))
                     study.set_user_attr("finished", False)
 
                     try:
-                        study.optimize(
-                            objective_wrapper,
-                            n_trials=settings.n_trials - len(study.trials),
-                        )
+                        if staged:
+                            trial_index = budget_used()
+                        start_index = trial_index
+                        optimize_pending(n_additional_trials)
                     except KeyboardInterrupt:
                         pass
 
-                    if len(study.trials) == settings.n_trials:
-                        study.set_user_attr("finished", True)
+                    update_finished()
 
                     break
 
@@ -944,6 +1192,8 @@ def run():
                 modifier.modify_model(ctx, parameters)
 
             reset_trial_model()
+            if layerwise_job:
+                print(f"* 선택한 Trial의 병합 기준 [bold]{trial_format or 'BF16'}[/]")
 
             action_loop_active = True
 
@@ -1003,6 +1253,7 @@ def run():
                                 settings.save_directory,
                                 questionary.path(
                                     "Path to the folder:",
+                                    default=str(OUTPUT) if layerwise_job else "",
                                     only_directories=True,
                                 ),
                             )
@@ -1013,24 +1264,50 @@ def run():
                             if strategy is None:
                                 continue
 
+                            kl_log = None
+                            if model.layer_stream is not None:
+                                destination = Path(save_directory).resolve()
+                                if (destination.is_relative_to(model.layer_stream.store.root)
+                                        or destination.exists() and any(destination.iterdir())):
+                                    raise ValueError("Choose a new or empty folder for the selected trial.")
                             if strategy == ExportStrategy.ADAPTER:
                                 print("Saving LoRA adapter...")
                                 model.model.save_pretrained(
                                     save_directory,
                                     max_shard_size=settings.max_shard_size,
+                                    save_embedding_layers=False if model.layer_stream is not None else "auto",
                                 )
                             else:
                                 print("Saving merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.save_pretrained(
-                                    save_directory,
-                                    max_shard_size=settings.max_shard_size,
-                                )
-                                del merged_model
+                                if model.layer_stream is not None:
+                                    from .trial_export import save_trial
+
+                                    entries = selected_text()
+                                    digest = study.user_attrs.get("trial_base_sha256") if use_quantized else None
+                                    kl_log = save_trial(evaluator, trial, destination, entries, digest)
+                                else:
+                                    merged_model = model.get_merged_model()
+                                    merged_model.save_pretrained(
+                                        save_directory,
+                                        max_shard_size=settings.max_shard_size,
+                                    )
+                                    del merged_model
                                 empty_cache()
-                                model.tokenizer.save_pretrained(save_directory)
-                                if model.processor is not None:
-                                    model.processor.save_pretrained(save_directory)
+                                if model.layer_stream is None:
+                                    model.tokenizer.save_pretrained(save_directory)
+                                    if model.processor is not None:
+                                        model.processor.save_pretrained(save_directory)
+
+                            if model.layer_stream is not None:
+                                with (Path(save_directory) / "layerwise-ara.json").open("x", encoding="utf8") as f:
+                                    json.dump({
+                                        "trial": trial.user_attrs.get("index"),
+                                        "refusal_precision": trial_format or "BF16",
+                                        "export_kind": "adapter" if strategy == ExportStrategy.ADAPTER else "merged",
+                                        "export_kl": kl_log,
+                                        "plan": trial.user_attrs["parameters"],
+                                        "scores": trial.user_attrs["scores"],
+                                    }, f, ensure_ascii=False, indent=2)
 
                             print(f"Model saved to [bold]{save_directory}[/].")
 
@@ -1059,7 +1336,7 @@ def run():
                                             f"[bold]{filename}:[/] [red]File not found[/]"
                                         )
 
-                            if strategy != ExportStrategy.ADAPTER:
+                            if strategy != ExportStrategy.ADAPTER and model.layer_stream is None:
                                 reset_trial_model()
 
                         case "upload":
@@ -1369,7 +1646,8 @@ def run():
                                     chat.append({"role": "user", "content": message})
 
                                     print("[bold]Assistant:[/] ", end="")
-                                    response = model.stream_chat_response(chat)
+                                    with selected_weights():
+                                        response = model.stream_chat_response(chat)
                                     chat.append(
                                         {"role": "assistant", "content": response}
                                     )
@@ -1446,7 +1724,8 @@ def run():
                                         )
                                         return results["results"][benchmark.task]
 
-                                    results = get_results()
+                                    with selected_weights():
+                                        results = get_results()
                                     if benchmark_original_model:
                                         with model.model.disable_adapter():  # ty:ignore[call-non-callable]
                                             original_results = get_results()

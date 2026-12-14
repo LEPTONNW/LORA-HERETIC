@@ -1,0 +1,242 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Layer-major Gemma 4 calibration and full first-token evaluation."""
+
+import time
+from collections import defaultdict
+from contextlib import ExitStack
+from tempfile import TemporaryFile
+
+import torch
+from transformers.cache_utils import KVSharingDict
+from transformers.masking_utils import create_masks_for_generate
+
+from .layer_cache import is_oom
+from .system import empty_cache
+from .tui_bridge import send
+from .utils import batchify, print
+
+
+class _HiddenStates:
+    """One rolling set of hidden states, with bounded RAM and optional scratch."""
+
+    def __init__(self, limit, directory, stack):
+        self.remaining = limit
+        self.directory = directory
+        self.stack = stack
+        self.file = None
+        self.locations = {}
+
+    def put(self, i, value):
+        x = value.detach()
+        if i not in self.locations:
+            if x.nbytes <= self.remaining:
+                self.remaining -= x.nbytes
+                self.locations[i] = x.contiguous().cpu()
+                return
+            if self.file is None:
+                self.file = self.stack.enter_context(TemporaryFile(dir=self.directory))
+                print("* Layer states above the RAM budget use a temporary disk buffer.")
+            self.file.seek(0, 2)
+            self.locations[i] = (self.file.tell(), x.shape, x.dtype)
+        dest = self.locations[i]
+        if isinstance(dest, torch.Tensor):
+            if x.shape != dest.shape or x.dtype != dest.dtype:
+                raise ValueError("The decoder changed the activation shape or dtype.")
+            dest.copy_(x)
+        else:
+            pos, shape, dtype = dest
+            if x.shape != shape or x.dtype != dtype:
+                raise ValueError("The decoder changed the activation shape or dtype.")
+            x = x.contiguous().cpu()
+            self.file.seek(pos)
+            if self.file.write(memoryview(x.view(torch.uint8).numpy()).cast("B")) != x.nbytes:
+                raise OSError("Short write of decoder hidden states.")
+
+    def get(self, i, device):
+        item = self.locations[i]
+        if isinstance(item, torch.Tensor):
+            return item.to(device)
+        pos, shape, dtype = item
+        x = torch.empty(shape, dtype=dtype, device="cpu")
+        self.file.seek(pos)
+        if self.file.readinto(memoryview(x.view(torch.uint8).numpy()).cast("B")) != x.nbytes:
+            raise EOFError("Short read of decoder hidden states.")
+        return x.to(device)
+
+
+def _capture(model, index, batches, states, collect, *, final_tokens=None):
+    stream = model.layer_stream
+    text = stream.text
+    layer_type = text.config.layer_types[index]
+    layer = text.layers[index]
+    pairs = defaultdict(list)
+
+    def hook(key):
+        def record(module, inputs, outputs):
+            pairs[key].append((
+                inputs[0][:, -1].detach().cpu(),
+                outputs[:, -1].detach().cpu(),
+            ))
+        return record
+
+    with ExitStack() as hooks:
+        if final_tokens is not None:
+            hooks.enter_context(stream.norm.active())
+        if collect:
+            for component, modules in model.get_layer_modules(index).items():
+                for j, mod in enumerate(modules):
+                    hooks.callback(mod.register_forward_hook(hook((component, j))).remove)
+        for i, batch in enumerate(batches):
+            x = states.get(i, stream.device)
+            mask = batch["attention_mask"].to(stream.device)
+            positions = (mask.long().cumsum(-1) - 1).masked_fill(mask == 0, 0)
+            masks = create_masks_for_generate(
+                config=text.config, inputs_embeds=x, attention_mask=mask,
+                cache=None, position_ids=positions,
+            )
+            y = layer(
+                x, position_embeddings=text.rotary_emb(x, positions, layer_type),
+                attention_mask=masks[layer_type], position_ids=positions,
+                cache=None, shared_kv_states=KVSharingDict(),
+            )
+            del x, masks
+            if not torch.isfinite(y[:, -1]).all():
+                raise ValueError(f"Non-finite decoder states at layer {index}.")
+            if final_tokens is None:
+                states.put(i, y)
+            else:
+                # Keep every position through the final decoder and RMSNorm.
+                # Left padding puts the next-token prediction at the last position.
+                final_tokens.append(text.norm(y)[:, -1:, :].contiguous().cpu())
+            del y
+    result = {}
+    for (component, j), pieces in pairs.items():
+        if len(pieces) != len(batches):
+            raise ValueError(f"Missing projection samples at layer {index}: {component}")
+        result.setdefault(component, {})[j] = (
+            torch.cat([pair[0] for pair in pieces]), torch.cat([pair[1] for pair in pieces])
+        )
+    return result
+
+
+def _logits_pass(model, prompts, batch_size):
+    stream = model.layer_stream
+    cache = stream.cache
+    started = time.monotonic()
+    batches = [model.encode_prompts(batch) for batch in batchify(prompts, batch_size)]
+    count = len(stream.layers)
+    print(f"* BF16 KL: {len(prompts)} prompts in {len(batches)} batches, {count} layers.")
+    cache.file_bytes = 0
+    cache.check_host_pressure()
+    final_tokens = []
+    with ExitStack() as stack:
+        allowance = cache.config.kl_activation_ram_mib * 2**20
+        states = _HiddenStates(
+            min(allowance, max(0, cache.ram_room())) if cache.safe_mode else allowance,
+            model.settings.study_checkpoint_dir, stack,
+        )
+        with stream.embedding.active():
+            for i, batch in enumerate(batches):
+                ids = batch["input_ids"].to(stream.device)
+                if stream.net.config.model_type == "gemma4":
+                    # Match Gemma4Model.forward for the multimodal checkpoint.
+                    image, video, audio = stream.net.model.get_placeholder_mask(ids, None)
+                    ids = torch.where(image | video | audio, stream.text.config.pad_token_id, ids)
+                states.put(i, stream.text.embed_tokens(ids))
+
+        for index, group in enumerate(stream.layers):
+            cache.check_host_pressure()
+            # The lease includes this trial's live LoRA weights, when present.
+            with group.active():
+                _capture(
+                    model, index, batches, states, collect=False,
+                    final_tokens=final_tokens if index + 1 == count else None,
+                )
+            send("phase", text=f"BF16 KL 평가   {index + 1}/{count} 층   ·   {len(prompts)}문항")
+            if (index + 1) % 10 == 0 or index + 1 == count:
+                print(f"* BF16 KL layer {index + 1}/{count} ({time.monotonic() - started:.1f}s)")
+    del states
+
+    # Load the tied head only after the last decoder block has been released.
+    # Match Gemma 4 softcapping before generate() converts raw logits to FP32.
+    cache.check_host_pressure()
+    cap = stream.text.config.final_logit_softcapping
+    parts = []
+    with stream.head.active():
+        for last in final_tokens:
+            logits = stream.net.lm_head(last.to(stream.device))
+            if cap is not None:
+                logits = torch.tanh(logits / cap) * cap
+            logits = logits[:, -1].float()
+            parts.append(logits.cpu() if model.settings.offload_outputs_to_cpu else logits)
+    result = torch.cat(parts, dim=0)
+    if result.shape != (len(prompts), stream.text.config.vocab_size):
+        raise ValueError(f"Unexpected first-token logits shape: {result.shape}")
+    if not torch.isfinite(result).all():
+        raise ValueError("Non-finite first-token logits during BF16 KL evaluation.")
+    print(f"* BF16 KL logits ready in {time.monotonic() - started:.1f}s, "
+          f"weight file reads {cache.file_bytes / 2**30:.3f} GiB.")
+    return result
+
+
+@torch.no_grad()
+def layerwise_logits(model, prompts):
+    """Evaluate all prompts in order, acquiring each decoder block once per pass."""
+    size = min(model.settings.batch_size, len(prompts))
+    if size < 1:
+        raise ValueError("First-token evaluation requires prompts and a positive batch size.")
+    cache = model.layer_stream.cache
+    while True:
+        try:
+            result = _logits_pass(model, prompts, size)
+        except (MemoryError, RuntimeError, OSError) as error:
+            if not is_oom(error):
+                raise
+        else:
+            if model.settings.offload_outputs_to_cpu:
+                empty_cache()
+            return result
+        # A partial pass can contain different layer indices in different slots.
+        # Its file and traceback are gone here. Never reuse those states.
+        engine = model.layer_stream.trial_engine
+        if engine is not None and not cache.safe_mode:
+            engine.reload_safe("BF16 KL")
+        elif not cache.recover("BF16 KL") and size == 1:
+            raise MemoryError("BF16 KL exhausted memory at batch size 1.")
+        size = max(1, size // 2)
+        print(f"* Restarting BF16 KL with batch size {size}.")
+
+
+@torch.no_grad()
+def scan_layers(model, prompts, config, directory, pending, fit):
+    """Run the unmodified backbone once, fitting after each block's forward."""
+    stream = model.layer_stream
+    if not pending:
+        return
+    batch_size = min(model.settings.batch_size, config.calibration_batch_size)
+    batches = [model.encode_prompts(batch) for batch in batchify(prompts, batch_size)]
+    with ExitStack() as stack:
+        allowance = config.activation_ram_mib * 2**20
+        if stream.cache.safe_mode:
+            allowance = min(allowance, max(0, stream.cache.ram_room()))
+        states = _HiddenStates(allowance, directory, stack)
+        with stream.embedding.active():
+            for i, batch in enumerate(batches):
+                ids = batch["input_ids"].to(stream.device)
+                states.put(i, stream.text.embed_tokens(ids))
+
+        # A process started before the cache was added can import this
+        # modifier lazily, after finishing its original batch search.
+        cache = getattr(stream, "cache", None)
+        last = max(pending)
+        for i in range(last + 1):
+            if cache is not None:
+                cache.check_host_pressure()
+            print(f"* Calibration layer {i}/{len(stream.layers) - 1}")
+            with stream.layers[i].active():
+                # Each layer starts with zero LoRA. Only its baseline output
+                # advances to the next layer, independently of candidate order.
+                pairs = _capture(model, i, batches, states, i in pending)
+                if i in pending:
+                    fit(i, pairs)
+                del pairs

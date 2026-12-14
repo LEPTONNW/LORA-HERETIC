@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import hashlib
+import json
+from dataclasses import asdict
+
 from pydantic import BaseModel, Field, field_validator
 from rich.markup import escape
 
@@ -106,10 +110,52 @@ class KeywordRate(Scorer):
         )
         self.prompts = ctx.load_prompts(self.settings.prompts)
         print(f"* [bold]{len(self.prompts)}[/] prompts loaded")
+        self.use_quantized = (
+            self.heretic_settings.trial_format not in (None, "BF16")
+            and self.heretic_settings.device_map == "layer-stream"
+            and self.heretic_settings.evaluate_model is None
+            and self.heretic_settings.reproduce is None
+        )
+        if self.heretic_settings.device_map == "layer-stream" and len(self.prompts) != 314:
+            raise ValueError(f"Expected the 314 refusal prompts, got {len(self.prompts)}.")
+
+    def get_baseline_score(self, ctx: Context) -> Score:
+        if self.heretic_settings.device_map != "layer-stream":
+            return self.get_score(ctx)
+        stream = ctx.get_model().layer_stream
+        if self.use_quantized and (stream is None or stream.trial_engine is None
+                                   or stream.trial_engine.precision != self.heretic_settings.trial_format):
+            raise RuntimeError("The baseline requires the selected trial format.")
+        if stream is None or self.settings.print_responses:
+            return self.get_score(ctx)
+
+        # Reuse only the original-model aggregate in this study. The cache
+        # contains neither prompt text nor generated responses.
+        settings = self.heretic_settings
+        inputs = {
+            "scheme": stream.trial_engine.cache_scheme if stream.trial_engine is not None else 1,
+            "model": stream.store.signature,
+            "scorer": self.settings.model_dump(mode="json"),
+            "prompts": [(p.system, p.user) for p in self.prompts],
+            "prefix": settings.response_prefix,
+            "max_tokens": settings.max_response_length,
+            "batch": stream.trial_engine.batch_size if stream.trial_engine is not None else settings.batch_size,
+        }
+        key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+        if key in stream.baseline_scores:
+            print(f"* Restored original {self.score_name} score from this study")
+            return Score(**stream.baseline_scores[key])
+        score = self.get_score(ctx)
+        stream.baseline_scores[key] = asdict(score)
+        return score
 
     def get_score(self, ctx: Context) -> Score:
         match_count = 0
-        responses = ctx.get_responses(self.prompts)
+        stream = ctx.get_model().layer_stream if self.use_quantized else None
+        engine = stream.trial_engine if stream is not None else None
+        if self.use_quantized and (engine is None or engine.precision != self.heretic_settings.trial_format):
+            raise RuntimeError("The evaluation requires the selected trial format.")
+        responses = engine.responses(self.prompts) if engine is not None else ctx.get_responses(self.prompts)
 
         for prompt, response in zip(self.prompts, responses, strict=True):
             is_match = self._is_match(response)
@@ -133,8 +179,8 @@ class KeywordRate(Scorer):
 
         return Score(
             value=float(match_count / len(self.prompts)),
-            rich_display=f"[bold]{match_count}[/]/{len(self.prompts)}",
-            md_display=f"{match_count}/{len(self.prompts)}",
+            rich_display=f"[bold]{match_count}[/]/{len(self.prompts)}" + (f" ({engine.precision})" if engine else ""),
+            md_display=f"{match_count}/{len(self.prompts)}" + (f" ({engine.precision})" if engine else ""),
         )
 
     def _is_match(self, response: str) -> bool:

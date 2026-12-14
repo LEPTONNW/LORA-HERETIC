@@ -251,7 +251,9 @@ class ARA(Modifier[Parameters]):
             neighbor_count=neighbor_count,
         )
 
-    def modify_model(self, ctx: Context, parameters: Parameters) -> None:
+    def modify_model(
+        self, ctx: Context, parameters: Parameters, *, components: tuple[str, ...] | None = None
+    ) -> None:
         model = ctx.get_model()
 
         # The model's reset zeroes both A and B, where all gradients vanish,
@@ -264,6 +266,8 @@ class ARA(Modifier[Parameters]):
             parameters.end_layer_index,
         ):
             for component, modules in model.get_layer_modules(layer_index).items():
+                if components is not None and component not in components:
+                    continue
                 for module_index, module in enumerate(modules):
                     # Cast to Linear to access weights and LoRA adapters.
                     module = cast(Linear, module)

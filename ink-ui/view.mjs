@@ -1,0 +1,544 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+import {createElement as h} from 'react'
+import {Box, Text} from 'ink'
+import widthOf from 'string-width'
+import {clock, filters} from './logs.mjs'
+import {languages, names, stages, phaseText, translator} from './i18n.mjs'
+
+const bg='#0D131F', panel='#151F30', raised='#203047', ink='#EDF3FC', soft='#A6B7CB',
+      faint='#8094AD', line='#33455D', gold='#FFD274', mint='#54DFC2', violet='#B9AAFF',
+      blue='#81BDFF', red='#FF918B', black='#101928'
+const clamp = (v,min,max) => Math.max(min, Math.min(max,v))
+const pad = n => ' '.repeat(Math.max(0,n))
+const piece = (value, color=ink, bold=false, fill) => ({text:String(value), color, bold, fill})
+const parts = (...args) => args.flat(Infinity).filter(x=>x!=null && x!==false).map(x=>typeof x==='object'?x:piece(x))
+const size = a => a.reduce((n,s)=>n+widthOf(s.text),0)
+const sub = t=>piece(t,soft)
+const muted = t=>piece(t,faint)
+const title = (t,c=ink)=>piece(t,c,true)
+const chip = (t,c=gold)=>piece(' '+t+' ',black,true,c)
+const rule = n=>piece('─'.repeat(Math.max(0,n)),line)
+const time = n => {
+  if (!Number.isFinite(n) || n<0) return '—'
+  const sec = Math.floor(n)
+  return [Math.floor(sec/3600), Math.floor(sec/60)%60, sec%60].map(x=>String(x).padStart(2,'0')).join(':')
+}
+function trim(text,n) {
+  if (n<=0) return ''
+  if (widthOf(text)<=n) return text
+  if (widthOf(text.trimEnd())<=n) return text.trimEnd()+pad(n-widthOf(text.trimEnd()))
+  let out='',w=0
+  for (const c of text) {
+    w+=widthOf(c)
+    if (w>=n) break
+    out+=c
+  }
+  return out+'…'
+}
+function fit(w, ...content) {
+  let left = w
+  const out=[]
+  for (const part of parts(content)) {
+    if (left<=0) break
+    const text = trim(part.text,left)
+    out.push({...part,text})
+    left -= widthOf(text)
+  }
+  if (left>0) out.push(piece(pad(left)))
+  return out
+}
+function split(w,left,right) {
+  const r=parts(right)
+  return [...fit(Math.max(0,w-size(r)),left),...r]
+}
+function row(w,fill,...data) {return {fill,spans:fit(w,...data)}}
+function inset(w,fill,...data) {return row(w,fill,'  ',fit(w-4,...data),'  ')}
+function meter(n,value,c=mint) {
+  const marks = Math.round(n*clamp(value,0,1))
+  return [piece('━'.repeat(marks),c),piece('━'.repeat(n-marks),line)]
+}
+const number = s=>Number.parseInt(s,10)
+const percent = count=>{
+  const [n,total] = String(count).split('/').map(Number)
+  return total ? 100*n/total : null
+}
+const rate = count => percent(count)==null ? '—' : percent(count).toFixed(2)+'%'
+const dec = n => Number.isFinite(n) ? n.toFixed(6) : '—'
+function scoreData(s) {
+  const limit=s.kl_limit ?? 0.1
+  const valid=s.scores.filter(r=>r[2]<=limit)
+  const best=valid.reduce((b,r)=>!b || number(r[1])<number(b[1]) ||
+    (number(r[1])===number(b[1]) && r[2]<b[2]) ? r : b,null)
+  return {best,limit,valid}
+}
+
+// Pixel numerals give the run percentage its own visual weight in a terminal.
+const font=[
+  ['█▀█','█ █','▀▀▀'],[' ▀█','  █','  ▀'],['▀▀█','█▀▀','▀▀▀'],['▀▀█',' ▀█','▀▀▀'],
+  ['█ █','▀▀█','  ▀'],['█▀▀','▀▀█','▀▀▀'],['█▀▀','█▀█','▀▀▀'],['▀▀█','  █','  ▀'],
+  ['█▀█','█▀█','▀▀▀'],['█▀█','▀▀█','  ▀'],
+]
+function hero(ui,w,tall,now) {
+  const s=ui.study, t=ui.t
+  const total=s.total || ui.stats.total || 100
+  const done=s.complete || 0
+  const pct=Math.floor(100*done/total)
+  const live=ui.observer || !!ui.worker
+  const active=live && !s.finished && s.current
+  const spent=active ? Math.max(0,now-s.started) : 0
+  const remaining=active && s.avg ? Math.max(0,(total-done)*s.avg-Math.min(spent,s.avg)) : null
+  const eta=remaining==null ? '—' : clock(new Date((now+remaining)*1000)).slice(0,5)
+  const start=ui.startTime/1000 || s.created || s.first_started
+  const elapsed=start && live ? time(now-start) : ''
+  const n = s.stage || 0
+  const heading=active ? t('trial')+' #'+s.current : t(s.finished?'finished':!live?'progress':'preparing')
+  let detail=phaseText(ui.phase,t) || t(s.precision?'saved':'startHint')
+  if (ui.observer) detail = s.finished ? t('originalWindow') : active ? t('current')+'   '+time(spent) : t('runningElsewhere')
+  if (ui.question) detail=t('waiting')
+  const status=parts(title(heading,gold),'   ',sub(done+' / '+total+(w>=74?' '+t('done'):'')),w>=105 && elapsed ? muted('    '+t('elapsed')+' '+elapsed) : '')
+  const right=remaining!==null ? [sub(t('remaining')+'  '),title(time(remaining))] : s.precision ? sub(t(s.staged?'staged':'layerwise')) : ''
+  const timing = remaining!==null ? [sub(t('eta')+'  '),title(eta,mint)] : ''
+  const mini=[inset(w,panel,split(w-4,[title(pct+'%  ',mint),status],right)),
+              inset(w,panel,meter(w-4,done/total)),
+              inset(w,panel,split(w-4,[sub(detail),'  ',title(ui.speed,blue)],timing))]
+  let body=mini
+  if (tall && w>=90) {
+    const digits=[...String(pct)]
+    const left=digits.length*4+5, rightWidth=w-4-left
+    const data=[split(rightWidth,status,right),meter(rightWidth,done/total),
+      split(rightWidth,[piece(detail,ink),'   ',title(ui.speed,blue)],timing)]
+    body=data.map((d,i)=>inset(w,panel,fit(left,title(digits.map(x=>font[Number(x)][i]).join(' '),mint),
+      i===1?title(' %',mint):''),d))
+  }
+  if (s.staged || !s.precision) {
+    const cols=Math.floor((w-4)/4)
+    const track=stages(t,w<76).map((text,i)=>{
+      const finished=done>=[20,40,70,100][i] && !(i===n-1 && done>=100 && active)
+      const selected=i===n-1 && !s.finished
+      return fit(cols,selected?chip('0'+(i+1),gold):piece(finished?'  ✓ ':' 0'+(i+1)+' ',finished?mint:faint),
+        piece(' '+text,selected?gold:finished?ink:faint,selected))
+    })
+    if (tall) body.push(inset(w,panel,rule(w-4)))
+    body.push(inset(w,panel,track))
+  }
+  return tall?[row(w,panel),...body,row(w,panel)]:body
+}
+
+function usage(ui,w) {
+  const hw=ui.stats
+  const targets=ui.safe || hw.limits || [90,90]
+  const col=Math.floor((w-4)/3)
+  const fields=[['GPU',null],['VRAM',hw.vram],['RAM',hw.ram]]
+  return inset(w,bg,fields.map(([label,pair],i)=>{
+    const value=i===0?hw.gpu:pair?.[1]?100*pair[0]/pair[1]:null
+    const high=i>0 && value>targets[i-1]
+    const color=high ? gold : [blue,mint,violet][i]
+    const amount=pair && col>=33 ? (pair[0]/2**30).toFixed(1)+'/'+(pair[1]/2**30).toFixed(1)+'G' : ''
+    const ratio=value==null?'  — ':String(Math.round(value)).padStart(3)+'%'
+    const cells=col-13-amount.length
+    return fit(col,title(label.padEnd(5),soft),title(ratio,color),' ',cells>2 ? meter(cells,(value||0)/100,color):'',sub(' '+amount))
+  }))
+}
+function preferred(s,w,rows,score) {
+  const {best,limit,valid,t}=score
+  const id=best?.[0]
+  const lines=[
+    split(w-4,title(t('best'),gold),sub('KL ≤ '+limit)),
+    rule(w-4),
+  ]
+  if (!best) {
+    lines.push([sub(t('none'))], [muted(t('baselineCount')+'  '+(s.baseline||'—'))])
+  } else {
+    const delta=percent(s.baseline)-percent(best[1])
+    const changed=s.baseline && Number.isFinite(delta) ? (delta>=0?'↓ ':'↑ ')+Math.abs(delta).toFixed(2)+'%p':''
+    lines.push(split(w-4,[title('#'+id,gold),'  ',title(rate(best[1]),mint)],piece(changed,delta>=0?mint:red)),
+      split(w-4,sub(t('refused')),title(best[1])),
+      split(w-4,sub(t('kl')),title(dec(best[2]),violet)),
+      split(w-4,sub(t('baseRate')),piece(rate(s.baseline),ink)))
+    if (rows>=8) lines.push(split(w-4,sub(t('qualified')),piece(valid.length+' / '+s.complete,ink)))
+    if (rows>=9) lines.push(split(w-4,sub(t('changedLayers')),piece(s.details[id]?.layers ?? '—')))
+  }
+  return Array.from({length:rows},(_,i)=>inset(w,panel,lines[i]||''))
+}
+function resultLine(s,entry,w,score,wide=false) {
+  const t=score.t
+  const [id,count,kl]=entry||[]
+  const details=s.details[id]||{}
+  const valid=kl<=score.limit, best=score.best?.[0]===id
+  const cells=[]
+  let used=0
+  function add(n,heading,value,color=ink) {
+    cells.push({width:n,text:entry?piece(value,color,best):muted(heading)})
+    used+=n
+  }
+  add(w<41?8:9,t('trial'),(best?'★ ':'  ')+'#'+id,best?gold:ink)
+  if(wide && w>=86) add(18,t('stage'),stages(t)[details.stage-1]||'—',soft)
+  add(w<41?9:10,t('count'),count)
+  add(w<41?9:10,t('rate'),rate(count),valid?mint:soft)
+  add(w<41?10:12,'KL',dec(kl),valid?violet:gold)
+  if(wide && w>=68) add(8,t('layers'),details.layers ?? '—',soft)
+  if(wide && w>=108) {
+    add(9,'Attn',details.attention ?? '—',soft)
+    add(8,'MLP',details.mlp ?? '—',soft)
+    add(10,t('parent'),details.parent?'#'+details.parent:'—',soft)
+  }
+  if (w-used>=10) add(11,t('duration'),details.seconds?time(details.seconds).slice(3):'—',soft)
+  if (w-used>=8) add(10,t('limit'),t(valid?'pass':'over'),valid?mint:gold)
+  const slack=Math.max(0,w-used)
+  return cells.map(({width,text},i)=>fit(width+Math.floor(slack*(i+1)/cells.length)-Math.floor(slack*i/cells.length),text))
+}
+function summary(ui,w,rows,score) {
+  const s=ui.study, t=ui.t
+  const best=score.best
+  const a=Math.floor(w*0.415), b=w-a-2
+  if (rows<6 || b<40) {
+    const last=s.scores.at(-1)
+    return [inset(w,panel,title(t('leading')+'  ',gold),best?['#'+best[0]+'   ',title(best[1]+'  '+rate(best[1]),mint),
+      sub('    KL  '),title(dec(best[2]),violet)]:sub('KL ≤ '+score.limit+' '+t('pending'))),
+      inset(w,panel,sub(t('latest')+'  '),last?'#'+last[0]+'   '+last[1]+'  '+rate(last[1])+'    KL  '+dec(last[2]):'—')]
+  }
+  const left=preferred(s,a,rows,score)
+  const recent=s.scores.slice(-(rows-3)).reverse()
+  const right=[inset(b,panel,split(b-4,title(t('recent')),sub(t('baseline')+'  '+(s.baseline||'—')))),
+    inset(b,panel,rule(b-4)),inset(b,panel,resultLine(s,null,b-4,score,b-4>=86))]
+  for (const entry of recent) right.push(inset(b,panel,resultLine(s,entry,b-4,score,b-4>=86)))
+  if (!recent.length) right.push(inset(b,panel,muted(t('first'))))
+  return left.map((l,i)=>row(w,bg,l.spans.map(seg=>({...seg,fill:panel})),'  ',
+    (right[i]||row(b,panel)).spans.map(seg=>({...seg,fill:panel}))))
+}
+function trend(s,w,score,height) {
+  const t=score.t
+  const count=Math.min(Math.floor((w-10)/2),s.scores.length)
+  const samples=s.scores.slice(-count)
+  const values=samples.map(x=>percent(x[1])||0)
+  const ceiling=Math.max(10,Math.ceil(Math.max(...values)/10)*10)
+  const glyphs=' ▁▂▃▄▅▆▇█'
+  const rows=[inset(w,panel,split(w-4,[title(t('trend')),muted(w>=74?'    '+t('lastN',count):'')],
+    [piece('▰  '+t('passedKL'),mint),piece('    ▰  '+t('over'),gold),muted('    '+t('latest')+' →')]))]
+  const h=height-1
+  const span=(w-10)/count
+  for(let level=h-1;level>=0;level--){
+    const scale=level===h-1?ceiling+'%':level===0?'0%':''
+    const bars=samples.map((r,i)=>{
+      const eighths=Math.round(h*8*values[i]/ceiling)
+      const units=clamp(eighths-level*8,0,8)
+      const bar=!level && !eighths?'·':glyphs[units]
+      const length=Math.floor((i+1)*span)-Math.floor(i*span)
+      return piece(bar.repeat(length-1)+' ',r[2]<=score.limit?mint:gold)
+    })
+    rows.push(inset(w,panel,muted(scale.padStart(4)+'  '),bars))
+  }
+  return rows
+}
+function history(ui,w,height,score) {
+  const s=ui.study, t=ui.t
+  const list=ui.historyRows
+  const page=ui.page=Math.max(1,height-3)
+  const {focus,start}=ui.historyWindow(list.length)
+  const range=list.length>page?(start+1)+'–'+Math.min(start+page,list.length)+' / '+list.length:list.length
+  const lines=[inset(w,raised,split(w-4,title(t(ui.eligible?'passedKL':'history')+'  '+range),sub('★ '+t('best')+'    KL ≤ '+score.limit))),
+    inset(w,panel,resultLine(s,null,w-4,score,true))]
+  for(const [i,entry] of list.slice(start,start+page).entries()) {
+    lines.push(inset(w,start+i===focus?raised:panel,resultLine(s,entry,w-4,score,true)))
+  }
+  if (!list.length) lines.push(inset(w,panel,muted(t(ui.eligible?'none':'noResults'))))
+  while(lines.length<height-1) lines.push(row(w,panel))
+  const d=s.details[list[focus]?.[0]]
+  lines.push(inset(w,bg,d?[title('#'+list[focus][0]+'  ',gold),sub(stages(t)[d.stage-1]||'ARA'),
+    '    Attn '+d.attention+'    MLP '+d.mlp+'   ',muted(d.end?clock(new Date(d.end*1000))+' '+t('done'):'')]:'' ))
+  return lines
+}
+function logRows(ui,w,rows,full) {
+  if (rows<=0) return []
+  const log=ui.logs, t=ui.t
+  const n=full?log.list.length:log.events.length
+  const count=n.toLocaleString(ui.language)
+  const state=full && log.anchor ? (log.anchor.i+1).toLocaleString(ui.language)+' / '+count : t('live')
+  const label=full ? t(filters[log.filter])+'   '+t('lines',count) : t('events')
+  const lines=[inset(w,raised,split(w-4,title(label,soft),muted(full ? state+'    F '+t('filter') : '3  '+t('logs'))))]
+  const entries=full ? log.rows(w-21,rows-1) : rows>1 ? log.highlights.slice(-(rows-1)) : []
+  const colors={INFO:blue,TRIAL:mint,TUI:gold,BEST:mint,STAGE:blue,SAVE:mint,GGML:faint,WARN:gold,ERROR:red,RAW:faint}
+  for(const entry of entries) {
+    const {tag,continuation}=entry
+    const text=full ? entry.text : log.text(entry)
+    const badge=['GGML','TUI'].includes(tag) ? tag : t(tag==='BEST'?'bestTag':tag.toLowerCase())
+    const prefix=continuation?pad(17):[muted(entry.time+'  '),fit(7,piece(badge,colors[tag]))]
+    lines.push(inset(w,bg,prefix,piece(text,['WARN','ERROR','GGML'].includes(tag)?colors[tag]:ink)))
+  }
+  if(!entries.length && rows>1) lines.push(inset(w,bg,muted(t(log.filter===2 && full?'emptyAlerts':'emptyEvents'))))
+  return lines
+}
+function entryField(ui,w) {
+  const chars=Array.from(ui.text)
+  if (ui.question.kind==='password') chars.fill('•')
+  const left=chars.slice(0,ui.cursor)
+  let size=widthOf(left.join(''))
+  const room=w-11
+  let seek=0
+  while(size>room && seek<left.length) size-=widthOf(left[seek++])
+  return [title('› ',gold),seek?'…':'',left.slice(seek).join(''),piece(chars[ui.cursor]||' ',black,true,mint),
+    chars.slice(ui.cursor+1).join('')]
+}
+function menu(ui,w,available) {
+  if (ui.home && !ui.question) {
+    const data=ui.options.map((s,i)=>i===ui.index?chip(s,gold):sub(' '+s+' '))
+    return [inset(w,raised,data[0],'   ',data[1],'   ',data[2])]
+  }
+  if (!ui.stopping && !ui.question) return []
+  const body=[inset(w,panel,title(ui.menuTitle,ui.stopping||ui.question?.kind==='confirm'?red:gold))]
+  if (ui.editing) return [...body,inset(w,raised,entryField(ui,w))]
+  const choices=ui.options
+  const len=Math.max(1,Math.min(choices.length,available-1,10))
+  const start=clamp(ui.index-Math.floor(len/2),0,Math.max(0,choices.length-len))
+  choices.slice(start,start+len).forEach((label,i)=>{
+    const k=i+start, focus=k===ui.index
+    const check=ui.question?.kind==='checkbox'?(ui.checked.has(k)?'[x] ':'[ ] '):''
+    body.push(inset(w,focus?raised:panel,split(w-4,[title(focus?'› ':'  ',gold),piece(check+label,focus?gold:ink,focus)],
+      focus?muted(' '+(k+1)+'/'+choices.length):'')))
+  })
+  return body
+}
+
+function settings(ui,w,height) {
+  const t=ui.t, index=ui.languageIndex
+  const preview=translator(languages[index])
+  const spacious=height>=17, wide=w>=100
+  const leftWidth=wide ? Math.floor((w-2)*0.55) : w
+  const rightWidth=w-leftWidth-2
+  const items=[]
+  if (spacious) items.push(row(leftWidth,panel))
+  items.push(inset(leftWidth,panel,split(leftWidth-4,title(t('language'),gold),muted(names[languages.indexOf(ui.language)]))),
+    inset(leftWidth,panel,rule(leftWidth-4)))
+  if (spacious) items.push(inset(leftWidth,panel,sub(t('languageHint'))),row(leftWidth,panel))
+  for (const [i,key] of languages.entries()) {
+    const active=key===ui.language, focus=i===index
+    const name=names[i], local=t(key)
+    const label=[title(focus?'›  ':'   ',gold),fit(12,title(name,focus?gold:ink)),local!==name?sub(local):'']
+    const state=active ? title('✓ '+t('active'),mint) : muted(key)
+    items.push(inset(leftWidth,focus?raised:panel,split(leftWidth-4,label,state)))
+    if (spacious) items.push(row(leftWidth,panel))
+  }
+  const example=[
+    [title(t('preview'),blue),sub('   /   '+names[index])],
+    rule(rightWidth-4),
+    [], [title('1  '+preview('overview'),mint)],
+    [sub('2  '+preview('history'))], [sub('3  '+preview('logs'))], [sub('4  '+preview('settings'))],
+    [sub('5  '+preview('quantTab'))], [sub('6  '+preview('serveTab'))],
+    [], [title(preview('resume'),gold)], [sub(preview('start'))], [sub(preview('exit'))],
+  ]
+  if (spacious) example.unshift([])
+  else example.splice(2,1)
+  const lines=items.map((item,i)=>wide ? row(w,bg,
+    item.spans.map(span=>({...span,fill:item.fill})),'  ',
+    inset(rightWidth,panel,example[i]||'').spans.map(span=>({...span,fill:panel}))) : item)
+  if (spacious) lines.push(row(w,bg))
+  lines.push(inset(w,bg,sub(t('languageAuto'))))
+  if (w-4>=widthOf(t('languageScope'))) lines.push(inset(w,bg,muted(t('languageScope'))))
+  if (height>lines.length+2) lines.unshift(row(w,bg))
+  return lines
+}
+
+// The original three-line banner from heretic/main.py.
+const logo=[
+  ['█░░░█▀█░█▀▄░▄▀▄','█░█░█▀▀░█▀▄░█▀▀░▀█▀░█░█▀▀'],
+  ['█░░░█░█░█▀▄░█▀█','█▀█░█▀▀░█▀▄░█▀▀░░█░░█░█░░'],
+  ['▀▀▀░▀▀▀░▀░▀░▀░▀','▀░▀░▀▀▀░▀░▀░▀▀▀░░▀░░▀░▀▀▀'],
+]
+function masthead(ui,w,height) {
+  const s=ui.study, t=ui.t
+  const status=t(ui.issue?'attention':!ui.ready?'connecting':ui.observer?'observer':ui.question?'waiting':ui.worker?'running':s.finished?'done':'idle')
+  const state=title('● '+status,ui.issue?red:ui.observer?blue:mint)
+  const mode=ui.safe?piece(t('safe')+' '+ui.safe[0]+'%',gold):''
+  const model=title('Gemma 4 31B IT',soft)
+  const precision=s.precision ? [title(s.precision,blue),sub('   B'+(s.batch||'—'))] : []
+  const version=[{...muted('v2.1.0'),strike:true},title('  v1.0',gold)]
+  const stamp=sub(clock())
+  // Balance the gutters independently of the lengths of translated labels.
+  function centered(left,center,right) {
+    const space=w-4-size(parts(center))
+    const gap=Math.floor(space/2)
+    const tail=parts(right)
+    return inset(w,bg,fit(gap,left),center,pad(space-gap-size(tail)),tail)
+  }
+  if (height<20) {
+    return [centered(w>=84?[model,'   ',precision]:precision,
+      [title('LORA ',gold),title('HERETIC',mint)],w>=80?[state,'   ',stamp]:state)]
+  }
+  const compact=w<82
+  const left=[model,precision,version], right=[state,stamp,mode]
+  const lines=logo.map(([a,b],i)=>centered(compact?'':left[i],
+    [piece(a,'#FFD700'),'  ',piece(b,'#67DDE7')],compact?'':right[i]))
+  if (compact) lines.push(inset(w,bg,split(w-4,[precision,mode?['  ',mode]:''],[state,'   ',stamp])))
+  return lines
+}
+
+// Both the painted tabs and hit regions use terminal cells, including wide glyphs.
+function navigation(ui,w) {
+  const t=ui.t
+  let labels=['overview','history','logs','settings','quantTab','serveTab'].map((key,i)=>(i+1)+' '+t(key))
+  const total=()=>labels.reduce((n,label)=>n+widthOf(label)+2,0)
+  if(total()>w-4)labels=t('compact').split('|').map((s,i)=>(i+1)+' '+s)
+  if(total()>w-4)labels=labels.map(s=>s.replace(' ',''))
+  const gap=clamp(Math.floor((w-4-total())/5),0,2)
+  const extra=clamp(Math.floor((w-4-total()-5*gap)/12),0,w>=122?3:1)
+  const spans=[], zones=[]
+  let x=3 // SGR coordinates start at 1. The inset is two cells.
+  for (const [i,label] of labels.entries()) {
+    if (i) {spans.push(pad(gap)); x+=gap}
+    const text=pad(extra+1)+label+pad(extra+1)
+    const end=x+widthOf(text)
+    zones.push({start:x,end})
+    spans.push(ui.tab===i?piece(text,black,true,mint):sub(text))
+    x=end
+  }
+  const note=ui.observer?t('originalWindow'):ui.question?t('waiting'):(process.env.HERETIC_RTX_NAME||'RTX')
+  const right=x+widthOf(note)+4<=w?muted(note):''
+  return {line:inset(w,raised,split(w-4,spans,right)),zones}
+}
+
+function layout(ui,columns,rows) {
+  // Keep the last cell and line free to prevent terminal wrap and scrolling.
+  const w=columns-1, height=rows-1
+  if (w<58 || height<14) return null
+  const nav=navigation(ui,w)
+  const top=[...masthead(ui,w,height),nav.line]
+  return {w,height,top,zones:nav.zones}
+}
+
+export function tabAt(ui,columns,rows,x,y) {
+  const screen=layout(ui,columns,rows)
+  if (!screen || y!==screen.top.length) return -1
+  return screen.zones.findIndex(({start,end})=>x>=start && x<end)
+}
+
+function toolRows(ui,w,space){
+  const q=ui.tab===4, t=ui.t, tool=ui.tools, status=tool.server
+  const rows=[]
+  const index=q?tool.qIndex:tool.webIndex
+  const line=(i,label,content,color=ink)=>{
+    const selected=i===index,fill=selected?raised:panel
+    const lw=w>88?26:Math.min(21,Math.floor(w*.31))
+    rows.push(inset(w,fill,title(selected?'›  ':'   ',mint),
+      fit(lw,piece(label,selected?mint:soft,selected)),piece(content,color,selected)))
+  }
+  const banner=(left,right,color=mint)=>rows.push(inset(w,bg,split(w-4,title(left,color),sub(right))))
+  if(q && tool.confirming==='repair'){
+    const file=tool.approval
+    rows.push(inset(w,raised,title(t('qRetire'),red)))
+    rows.push(inset(w,panel,title('− '+file.folder,gold)))
+    rows.push(inset(w,panel,sub('− '+file.name+'.gguf.json')))
+    rows.push(inset(w,panel,title('+ '+file.output+'.gguf',mint)))
+    rows.push(inset(w,bg,sub(file.profile+' · '+t('qGate'))))
+    rows.push(inset(w,bg,title(t('qRepairKeys'),gold)))
+    return rows
+  }
+  if(space>=16)rows.push(row(w,bg))
+  if(q){
+    const p=tool.profile
+    const target=p?.bpw ? t('qTarget')+' '+p.bpw.toFixed(p.bpw===6.5625?4:2)+' bpw' : 'llama.cpp b12977'
+    banner('GSQ  ·  RCO     /     GGUF',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
+    line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
+    line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
+    if(space>=15 && !tool.repair){
+      let choices=[], used=0
+      for(const option of tool.formats){
+        const name=' '+option.profile+' '
+        if(used+widthOf(name)+1>w-4){
+          rows.push(inset(w,panel,choices));choices=[];used=0
+        }
+        choices.push(option===p?chip(option.profile,gold):muted(name),' ')
+        used+=widthOf(name)+1
+      }
+      if(choices.length)rows.push(inset(w,panel,choices))
+    }
+    line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.name+'.gguf',tool.editing?gold:ink)
+    line(3,'GSQ · RCO',t(tool.repair?'qRebuild':'qMeasure')+(w>=84?'   ·   411 matrices':''),violet)
+    line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
+    rows.push(inset(w,bg,sub('quantization\\'+(p?.sub||'—')+'\\'),title(tool.name+'.gguf',soft)))
+    if(tool.job || tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
+    if(rows.length<space-1)rows.push(inset(w,bg,sub(t(tool.repair?'qRepairHint':p?.rco?'qCal':'qFixed'))))
+  }else{
+    const online=status.online
+    banner('Spring Boot   ·   '+t('webChat'),'127.0.0.1:18761')
+    const state=tool.pending?'toolWorking':status.other?'chatOther':!online?'chatIdle':status.legacy?'chatOld':'chatAlive'
+    const suffix=online && !status.legacy && !status.other?'    ·    '+t(status.busy?'toolWorking':status.loaded?'chatLoaded':'chatEmpty'):''
+    rows.push(inset(w,bg,title('●  '+t(state)+suffix,online&&!status.other&&!status.legacy?mint:gold)))
+    const file=tool.file
+    const warning=file || tool.files.find(f=>f.id===status.gguf) || tool.files.find(f=>f.loops>=2)
+    if(warning?.loops>=2)rows.push(inset(w,raised,title(t('qLoops',warning.loops),gold),sub('  '+warning.name)))
+    line(0,t('chatModel'),'‹ '+(file?file.profile+'  ·  '+file.name:tool.fileId?t('qMissing'):t('chatPick'))+' ›',blue)
+    line(1,'ON',t('chatStart'),online?faint:mint)
+    line(2,'WEB',t('chatOpen'),gold)
+    line(3,'OFF',t('chatStop'),online?red:faint)
+    if(file)rows.push(inset(w,bg,sub('GGUF  ·  '+(file.size/2**30).toFixed(2)+' GiB  ·  '+file.name)))
+    if(rows.length<space-1)rows.push(inset(w,bg,sub(t('chatHint'))))
+  }
+  if(tool.confirming)rows.push(inset(w,raised,title(t(q?'qCancel':'chatShutdown'),gold)))
+  if(space-rows.length>=4)rows.push(...logRows(ui,w,space-rows.length,true))
+  return rows
+}
+
+function nowSeconds(timestamp){return (Date.now()-timestamp)/1000}
+
+function frame(ui,{w,height,top},now) {
+  const s=ui.study, t=ui.t, score={...scoreData(s),t}
+  const ready=ui.ready && !ui.issue
+  const space=height-top.length-1
+  const body=[]
+  let help
+  if (ui.tab>=4) {
+    body.push(...toolRows(ui,w,space))
+    help=t(ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
+  } else if (ui.tab===3) {
+    body.push(...settings(ui,w,space))
+    help=t('languageKeys')
+  } else if (ui.tab===1) {
+    body.push(...history(ui,w,space,score))
+    help='W '+t('webChat')+'   '+t('wheel')+'   '+t('histKeys',t(ui.eligible?'all':'onlyKL'))
+  } else if(ui.tab===2) {
+    body.push(...logRows(ui,w,space,true))
+    help=t('logKeys')
+  } else {
+    const question=ui.question || ui.stopping
+    const tall=space>=25 && !question
+    if (space>=23 && !question) body.push(row(w,bg))
+    body.push(...hero(ui,w,tall,now),usage(ui,w))
+    if (ui.home || question) body.push(...menu(ui,w,space-body.length))
+    if (!question) {
+      const budget=space-body.length
+      const cards=summary(ui,w,Math.min(9,budget-3),score)
+      if (cards.length<=budget) body.push(...cards)
+      const remaining=space-body.length
+      if (s.scores.length>=12 && remaining>=6) {
+        if (remaining>=8) body.push(row(w,bg))
+        body.push(...trend(s,w,score,Math.min(clamp(Math.floor(space/5),5,11),space-body.length-3)))
+        if (space-body.length>5) body.push(row(w,bg))
+      } else if (space>=24 && remaining>3) body.push(row(w,bg))
+    }
+    body.push(...logRows(ui,w,space-body.length,ui.editing))
+    if (ui.editing) help=t('editKeys')+(ui.question.kind==='path'?'   '+t('folderKey'):'')+'   Ctrl+S '+t('settings')
+    else if (ui.stopping || ui.question) help=t('chooseKeys')+(ui.question?.kind==='checkbox'?'   '+t('checkKey'):'')
+    else if (ui.home) help=t('goKeys')
+    else help=t('navKeys')+'   '+t(ui.worker?'stopKey':'quitKey')
+  }
+  const all=[...top,...body].slice(0,height-1)
+  while(all.length<height-1) all.push(row(w,bg))
+  const notice=ui.issue && ui.tab<4?t(ui.issue):ui.notice
+  const hints=ui.tab>=3 || ready ? help : t('reading')
+  const footer=notice ? [title(notice,gold),widthOf(notice+hints)+8<=w?sub('    '+hints):''] : sub(hints)
+  all.push(inset(w,raised,footer))
+  return all
+}
+
+function Line({data}) {
+  return h(Text,{wrap:'truncate',backgroundColor:data.fill},
+    ...data.spans.map((s,i)=>h(Text,{key:i,color:s.color,bold:s.bold,strikethrough:s.strike,backgroundColor:s.fill||data.fill},s.text)))
+}
+
+export function Screen({ui,columns,rows,now=Date.now()/1000}) {
+  const screen=layout(ui,columns,rows)
+  if (!screen) return h(Text,{color:gold},ui.t('small'))
+  const lines=frame(ui,screen,now)
+  return h(Box,{width:screen.w,height:screen.height,flexDirection:'column',backgroundColor:bg},
+    ...lines.map((data,i)=>h(Line,{key:i,data})))
+}

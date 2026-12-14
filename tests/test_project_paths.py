@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Windows relocation checks. All journal lookups use a memory-only file list."""
+import json
+import os
+import stat
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from heretic import project_paths as paths
+
+
+@unittest.skipUnless(os.name == "nt", "Windows project paths")
+class RelocatedProject(unittest.TestCase):
+    def setUp(self):
+        root = Path(r"R:\이동한 폴더 (테스트)\New Heretic")
+        base = root / "checkpoints_layerwise"
+        self.enterContext(patch.multiple(paths, ROOT=root, MODEL=root / "models",
+                                         STAGED=base / "staged", CHECKPOINTS=base))
+        self.old = r"T:\이전 폴더\Heretic\models"
+        self.filename = "T----이전--폴더--Heretic--models.jsonl"
+        self.files = {}
+        self.enterContext(patch.object(Path, "glob", lambda folder, mask: (
+            p for p in self.files if p.parent == folder and p.match(mask)
+        )))
+        self.enterContext(patch.object(Path, "is_file", lambda p: p in self.files))
+        self.enterContext(patch.object(Path, "stat", lambda p, **kw: SimpleNamespace(
+            st_size=self.files[p], st_file_attributes=0,
+        )))
+
+    def test_new_run_and_portable_settings(self):
+        target = paths.STAGED / "models.jsonl"
+        self.assertEqual(paths.active_journal(), target)
+        self.files[target] = 30
+        self.assertEqual(paths.staged_journal(), target)
+        self.assertEqual(paths.checkpoint_model("models", paths.MODEL, target, "saved"), str(paths.MODEL))
+        cfg = Mock()
+        cfg.model_copy.return_value.model_dump_json.return_value = '{"model":"models"}'
+        self.assertEqual(json.loads(paths.study_settings(cfg, True))["model"], "models")
+        cfg.model_copy.assert_called_once_with(update={"model": "models"})
+
+    def test_old_name_stays_in_place_after_move(self):
+        staged = paths.STAGED / self.filename
+        self.files[paths.CHECKPOINTS / self.filename] = 25
+        self.files[staged] = 50
+        self.files[paths.STAGED / "M----이전--폴더--Heretic--models.jsonl"] = 0
+        self.assertEqual(paths.old_filename(self.old), self.filename)
+        self.assertEqual(paths.active_journal(), staged)
+        self.assertEqual(paths.checkpoint_model(self.old, paths.MODEL, staged, "saved"), str(paths.MODEL))
+        self.assertEqual(paths.checkpoint_model("models", paths.MODEL, staged, "saved"), str(paths.MODEL))
+
+    def test_named_backup_is_ignored_and_drive_root_record_is_valid(self):
+        self.files[paths.STAGED / "backup--models.jsonl"] = 50
+        self.assertEqual(paths.active_journal(), paths.STAGED / "models.jsonl")
+        drive = paths.STAGED / paths.old_filename(r"F:\models")
+        self.files[drive] = 40
+        self.assertEqual(paths.active_journal(), drive)
+
+    def test_empty_staged_and_previous_layout(self):
+        legacy = paths.CHECKPOINTS / self.filename
+        self.files[paths.STAGED / "models.jsonl"] = 0
+        self.files[legacy] = 35
+        self.assertEqual(paths.active_journal(), legacy)
+        self.assertEqual(paths.staged_journal(), paths.STAGED / "models.jsonl")
+
+    def test_ambiguity_and_mismatched_record_fail_closed(self):
+        staged = paths.STAGED / self.filename
+        self.files[staged] = 50
+        self.files[paths.STAGED / "models.jsonl"] = 23
+        with self.assertRaisesRegex(ValueError, "여러 개"):
+            paths.active_journal()
+        with self.assertRaises(ValueError):
+            paths.checkpoint_model(self.old, paths.MODEL, staged, None)
+        with self.assertRaises(ValueError):
+            paths.checkpoint_model(r"T:\다른 프로젝트\models", paths.MODEL, staged, "saved")
+        with self.assertRaises(ValueError):
+            paths.checkpoint_model("../models", paths.MODEL, staged, "saved")
+
+    def test_link_and_custom_model(self):
+        staged = paths.STAGED / self.filename
+        self.files[staged] = 50
+        with patch.object(Path, "lstat", return_value=SimpleNamespace(
+                st_size=50, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            with self.assertRaisesRegex(ValueError, "연결된"):
+                paths.staged_journal()
+        self.assertEqual(paths.journal_path(paths.STAGED, "custom/name"),
+                         paths.STAGED / "custom--name.jsonl")
+
+    def test_relative_tool_override_uses_project_root(self):
+        with patch.dict(os.environ, HERETIC_LLAMA_TOOLS="local tools"):
+            self.assertEqual(paths.tools_directory(), paths.ROOT / "local tools")
+
+
+if __name__ == "__main__":
+    unittest.main()

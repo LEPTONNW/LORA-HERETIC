@@ -1,0 +1,94 @@
+"""Windows Gemma 4 31B. Use the official b12977 tensor selection and ggml quantizers."""
+from pathlib import Path
+import os, sys, json, struct, math, logging, ctypes as C, msvcrt, subprocess, re, time, copy, collections, hashlib
+from concurrent.futures import ThreadPoolExecutor
+ROOT=Path(__file__).resolve().parent
+os.chdir(ROOT)
+os.environ['HF_HUB_OFFLINE']='1'
+os.environ['HF_HOME']=str(ROOT/'hf-cache')
+sys.path[:0]=[str(ROOT/'llama.cpp-b12977'),str(ROOT/'llama.cpp-b12977'/'gguf-py')]
+import torch
+import numpy as np
+import gguf
+from conversion.gemma import Gemma4Model
+from gguf.gguf_writer import WriterState
+torch.set_num_threads(6)
+cfg=ROOT/'input-gemma4-31b-ara'
+src=ROOT.parent/'\uacb0\uacfc\ubb3c'/'model.safetensors'
+name='Gemma-4-31B-it-Heretic-ARA-v2'
+out=src.parent/(name+'-Q4_K_M.gguf')
+bins=ROOT/'bin-b12977'
+Q=gguf.GGMLQuantizationType
+def require(cond, msg):
+    if not cond: raise RuntimeError(msg)
+def prepare():
+    require(src.stat().st_size==62546338816 and src.resolve()==src,'Check BF16 input')
+    with src.open('rb') as f:
+        n=struct.unpack('<Q', f.read(8))[0]
+        require(n==161056,'Unexpected source header')
+        h=json.loads(f.read(n))
+    meta=h.pop('__metadata__')
+    require(meta['ara_revision']=='e5c4ae5d7297e5c69491832ff62b2f716c3542ba' and meta['ara_layers']=='34-54','Not the ARA v2 input')
+    weights=json.loads((cfg/'model.safetensors.index.json').read_bytes())['weight_map']
+    require(len(h)==1188 and h.keys()==weights.keys() and {(cfg/p).resolve() for p in set(weights.values())}=={src},'Invalid input mapping')
+    require(not out.exists(),'Refusing to overwrite '+str(out))
+    model=Gemma4Model(cfg, gguf.LlamaFileType.MOSTLY_BF16,out,model_name=name,hparams=json.loads((cfg/'config.json').read_bytes()))
+    model.prepare_tensors()
+    model.prepare_metadata(vocab_only=False)
+    writer=model.gguf_writer
+    require(len(writer.tensors)==1 and len(writer.tensors[0])==833,'Unexpected tensor count')
+    print('Text tensors:',len(writer.tensors[0]),collections.Counter(t.dtype.name for t in writer.tensors[0].values()),flush=True)
+    return model
+def header(w):
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_ti_data_to_file()
+    fh=w.fout[0]
+    w.write_padding(fh,fh.tell())
+    fh.flush()
+    return fh
+def choose_types(m):
+    # Read the official quantizer's --dry-run decisions. The placeholder has a
+    # real GGUF header plus sparse, unallocated payload space, never BF16 data.
+    wp=copy.copy(m.gguf_writer)
+    layout=ROOT/'b12977-gemma4-31b.layout'
+    if layout.exists():
+        require(layout.resolve()==layout and layout.stat().st_nlink==1 and layout.stat().st_size<33554432,'Unexpected layout file')
+        with layout.open('rb') as f:require(f.read(4)==b'GGUF','Unexpected old layout')
+    wp.path=layout
+    fh=header(wp)
+    hlen=fh.tell()
+    try:
+        returned=C.c_ulong()
+        device=C.WinDLL('kernel32',use_last_error=True).DeviceIoControl
+        device.argtypes=[C.c_void_p,C.c_ulong,C.c_void_p,C.c_ulong,C.c_void_p,C.c_ulong,C.POINTER(C.c_ulong),C.c_void_p]
+        if not device(msvcrt.get_osfhandle(fh.fileno()),0x900C4,None,0,None,0,C.byref(returned),None):
+            raise C.WinError(C.get_last_error())
+        end=hlen+sum(wp.ggml_pad(x.nbytes,wp.data_alignment) for x in wp.tensors[0].values())
+        # Win32 can extend sparse files without the CRT writing zeros.
+        k32=C.WinDLL('kernel32',use_last_error=True)
+        handle=C.c_void_p(msvcrt.get_osfhandle(fh.fileno()))
+        if not k32.SetFilePointerEx(handle,C.c_int64(end),None,0) or not k32.SetEndOfFile(handle):
+            raise C.WinError(C.get_last_error())
+        require(layout.stat().st_size==end,'Invalid layout length')
+        fh.flush()
+        cmd=[str(bins/'llama-quantize.exe'),'--dry-run',layout.name,'Q4_K_M']
+        p=subprocess.run(cmd,cwd=ROOT,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120)
+        log=p.stdout.decode('utf-8',errors='replace')
+        (ROOT/'q4-k-m-types.log').write_text(log,encoding='utf-8')
+        require(p.returncode==0,log[-2300:])
+    finally:
+        fh.truncate(hlen)
+        wp.close()
+    chosen={}
+    for line in log.splitlines():
+        mt=re.search(r'\[\s*\d+/\s*\d+\]\s+(\S+)\s+-\s+\[.*?\], type =\s*(\w+),\s*size =',line)
+        if mt is None: continue
+        key,old=mt.groups()
+        require(key in wp.tensors[0] and key not in chosen and wp.tensors[0][key].dtype.name==old.upper(),line)
+        target=re.search(r'->\s*[\d.]+\s*MiB\s*\((\w+)\)',line)
+        require(target or '->' not in line,line)
+        chosen[key]=Q[(target[1] if target else old).upper()]
+    require(chosen.keys()==wp.tensors[0].keys(),f'Plan has {len(chosen)} tensors. '+log[-450:])
+    print('Official Q4_K_M types:',collections.Counter(x.name for x in chosen.values()),flush=True)
+    return chosen

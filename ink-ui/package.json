@@ -1,0 +1,13 @@
+{
+  "name": "heretic-ink",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "dependencies": {
+    "ink": "8.0.0",
+    "react": "19.3.1",
+    "string-width": "8.3.0",
+    "wrap-ansi": "10.0.2"
+  }
+}

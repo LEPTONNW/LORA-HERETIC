@@ -6,9 +6,9 @@
 
 <div align="center">
 
-# LORA HERETIC
+# ![LORA HERETIC](docs/images/lora-heretic.svg)
 
-**Layerwise ARA search, GGUF quantization and local chat on Windows**
+**Choose a base → Run Heretic ARA → Apply and test a trial → Merge → Export GGUF with GSQ/RCO**
 
 ![Windows x64](https://img.shields.io/badge/Windows-x64-2674CE?style=flat-square)
 ![Gemma 4 31B IT](https://img.shields.io/badge/Gemma_4-31B_IT-6657C3?style=flat-square)
@@ -17,7 +17,7 @@
 [![Hugging Face · RoundRobin237](https://img.shields.io/badge/Hugging_Face-RoundRobin237-FFD21E?style=for-the-badge&logo=huggingface&logoColor=FFD21E&labelColor=202632)](https://huggingface.co/RoundRobin237)
 [![Support the project on PayPal](https://img.shields.io/badge/PayPal-Support-0070BA?style=for-the-badge&logo=paypal&logoColor=white&labelColor=003087)](https://www.paypal.com/ncp/payment/7BQPECZLT3R9A)
 
-[Quick start](#quick-start) · [Gemma 4 results](#gemma-4-31b-it-on-an-rtx-5090-laptop) · [Quantization](#export-a-gguf) · [Web chat](#chat-in-your-browser) · [Credits](#credits-and-license)
+[Quick start](#quick-start) · [ARA search](#1-choose-a-base-for-heretic-ara) · [Test a trial](#3-apply-and-test-a-trial) · [GGUF export](#5-export-the-final-gguf) · [Gemma 4 results](#gemma-4-31b-it-on-an-rtx-5090-laptop) · [Credits](#credits-and-license)
 
 </div>
 
@@ -30,39 +30,107 @@ I expect most people running models locally to use a quantized model in the end.
 > **Original author · [p-e-w (Philipp Emanuel Weidmann)](https://github.com/p-e-w)**<br>
 > LORA HERETIC is an independent project built from the [Heretic 2.1.0 source](https://github.com/p-e-w/heretic/tree/4f89482c0d63f2552a582215939910f9f45a3e5f). It preserves the Git history and copyright notices of [p-e-w/heretic](https://github.com/p-e-w/heretic).
 
+## 1. Choose a base for Heretic ARA
+
 > [!TIP]
 > After [setup](#quick-start), **double-click `Heretic_TUI.bat` in Windows File Explorer**. Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
 
+The first decision in a new search is **which weights to use for refusal scoring and the final LoRA merge**. Both paths start with the original BF16 checkpoint in `models\`.
+
+| Base | During the search | When you save the selected trial |
+| --- | --- | --- |
+| **Original BF16** | Generate responses with the candidate applied to the original weights. | Merge the LoRA into the original BF16 weights. |
+| **Q8, NVFP4, Q6 or Q4** | Build a temporary GGUF from the original once and apply each candidate to that base in turn. | Restore the evaluation model’s text weights to BF16, then merge the LoRA. |
+
+You choose the deployment format later. In the Gemma 4 experiment, I ran the search with **NVFP4**, merged **Trial 96** and exported both **IQ2_S and IQ3_S** from that merge.
+
+**Resume** restores the saved precision and trial history. If you confirm a reset with **Start new search**, the program moves the previous checkpoint and its layer candidates to the Windows Recycle Bin.
+
+## 2. Search for ARA candidates layer by layer
+
+Heretic reads one layer at a time and fits ARA candidates in BF16. Each trial applies and scores one combination of changes. The default search runs in four stages.
+
+| Trials | What the search compares |
+| --- | --- |
+| 1–20 | Layer ranges for attention changes |
+| 21–40 | Attention alone, MLP alone and both together over the same ranges |
+| 41–70 | Refitted ARA coefficients for promising candidates |
+| 71–100 | Which individual layers to modify and which projections to use |
+
+**Refusal rate** comes from responses to 314 prompts using the base you chose in step 1. **Search-time KL divergence** compares the first-token distributions of the original BF16 model and the BF16 model with the trial applied on 100 separate prompts. By default, the star marks the trial with the fewest refusals among candidates with KL at or below 0.1.
+
 ![Overview after 100 trials, showing Trial 96, memory use and refusal rates](docs/images/01-overview.jpg)
 
-## Gemma 4 31B IT on an RTX 5090 Laptop
+In **2 Trials**, press `K` to filter by KL or `B` to jump to the starred candidate. **100% means the search has finished.** You still choose which trial to apply and save.
 
-**45 of 100 trials met the KL threshold of 0.1.** Trial 96 had the fewest refusals among those 45. The count fell from 126/314 (40.13%) to 46/314 (14.65%). Its BF16 first-token KL divergence was 0.069198. The trial modified attention projections in 18 layers and MLP projections in two.
+![Trials 51–100 with refusal counts, KL divergence and modified layer counts](docs/images/02-trials.jpg)
 
-The run used one RTX 5090 Laptop GPU with 23.9 GiB of VRAM and a system with 63.3 GiB of RAM. Refusal scoring used NVFP4 weights with Q8 inputs. The scorer counts empty responses and keyword matches across 314 prompts, including 214 benign prompts that can trigger over-refusal. The KL evaluation used a separate set of 100 prompts.
+<details>
+<summary>View the logs and language settings</summary>
 
-| Task | Elapsed time | What the timing covers |
-| --- | ---: | --- |
-| Full Heretic ARA search | **≈ 4 h 57 min 10 s** | Initial preparation through completion of Trial 100 |
-| Trials 1–100 within that run | **3 h 55 min 16 s** | Average of 2 min 21 s per trial |
-| Trial 96 export | ≈ 4 min 9 s | First safetensors shard through the merged model’s KL report |
-| GSQ/RCO IQ2_S | **≈ 31 min 11 s** | Fresh calibration, sensitivity scan, requantization and quality report |
-| GSQ/RCO IQ3_S | **≈ 15 min 27 s** | GGUF export and quality report using cached measurements and an existing allocation plan |
+![GSQ sensitivity measurements and RCO bit allocation in the log](docs/images/03-log.jpg)
 
-Trial timings come from Optuna. The other durations are estimates based on file timestamps. The IQ3_S run reused work from the previous run, so the two export times cover different steps.
+![Language selection with a preview of the terminal UI](docs/images/04-settings.jpg)
 
-### How closely did the GGUFs match their source?
+</details>
 
-| GGUF | Bits per weight | File size | Matching positions | Top-1 agreement | Mean KL (nats) ↓ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| IQ2_S | 2.7500 | 9.84 GiB | 1,155 / 1,344 | **85.9375%** | 0.406608 |
-| IQ3_S | 3.5000 | 12.52 GiB | 1,239 / 1,344 | **92.1875%** | 0.110920 |
+## 3. Apply and test a trial
 
-**The reference was the merged Trial 96 safetensors model used to make both GGUFs.** I restored the NVFP4 text weights to BF16 and merged the selected LoRA. At each of 1,344 positions across 24 fixed answers, the reference and the model reconstructed from each GGUF received the same preceding text. A match means both predicted the same most likely next token.
+In the results menu, choose **Select a trial to apply** and pick a trial number. The export menu lists Pareto-optimal candidates, so check that the trial you want to save appears there. Compare candidates with the same prompts and settings to spot differences in repetition, formatting and response quality.
 
-IQ3_S matched at 84 more positions and took 2.68 GiB more disk space. These percentages measure agreement with the merged model. Task accuracy and agreement with Google’s original checkpoint would each require a separate evaluation.
+- **In the terminal**, choose **Chat with this model** for either a BF16 or a quantized run. Submit an empty message to return to the menu.
+- **In the browser**, select a completed trial from a quantized run in **2 Trials**, press `W` and click **Connect**. You can also open **6 Serve** → **Trial list** → **ON · Start server** → **WEB · Open web chat**. The default address is [127.0.0.1:18761](http://127.0.0.1:18761/).
 
-[All 100 trials (CSV)](docs/gemma4-31b/trials.csv) · [Formats for 411 matrices (CSV)](docs/gemma4-31b/matrix-types.csv) · [Metrics and hashes (JSON)](docs/gemma4-31b/metrics.json) · [Detailed results in Korean](docs/gemma4-31b/README.md)
+![Tab 6 with controls for selecting a model, opening chat and stopping the server](docs/images/06-serving.jpg)
+
+The browser and export menu keep their selections separately. Note the trial number, click **Free GPU** and choose the same number when you save.
+
+## 4. Merge the selected trial into safetensors
+
+1. Select the trial you tested in the results menu. If you closed the session, use **Resume** to reopen the completed search.
+2. Choose **Save to a local folder** and use `output\` or a new folder inside it.
+3. Choose **Merge LoRA and save the full model**. Wait for the weight files and `kl-divergence.json` to finish writing.
+
+This merged model is the source for your final GGUF. In a filename such as `model-NVFP4-*.safetensors`, NVFP4 identifies the base used for the search. The restored text weights are stored in BF16 and retain the effects of the earlier quantization. Check `original_to_saved` in `kl-divergence.json` to compare the saved model with the original checkpoint.
+
+[Layerwise ARA details in Korean](LAYERWISE_ARA.md) · [Full user guide in Korean](docs/guide-ko.md)
+
+## 5. Export the final GGUF
+
+To keep the ARA changes, open **5 Quantize** and **choose the merged model you just saved under `output`**. Selecting `models` uses the original checkpoint.
+
+![Tab 5 measuring sensitivity for IQ2_S using the merged Trial 96 model](docs/images/05-quantization.jpg)
+
+1. Choose a format and filename. IQ2_S and IQ3_S use GSQ and RCO to fit weights and allocate bits.
+2. **Measure weight sensitivity** estimates output errors for 411 matrices and prepares the allocation plan. You can also go straight to **Export GGUF**, which runs the necessary measurements first.
+3. **Export GGUF** writes the final file and its `.gguf.json` report to `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
+
+| Profile | Target bpw | Profile | Target bpw |
+| --- | ---: | --- | ---: |
+| IQ2_XS | 2.50 | IQ2_S | 2.75 |
+| IQ3_XS | 3.30 | IQ3_S | 3.50 |
+| NVFP4 | 4.50 | Q4_K_M | 4.85 |
+| Q5_K_M | Varies by matrix | Q6_K | 6.5625 |
+| Q8_0 | 8.50 | | |
+
+Mixed profiles target a bit budget across the text weights. Fixed profiles use the bit rate of their matrix blocks. IQ3_XS is a mixed profile specific to this project. Inspect `plan` in the report for the actual block types.
+
+## 6. Test the final GGUF and requantize if needed
+
+In **6 Serve**, choose the saved GGUF under **Test model**, then select **ON · Start server** and **WEB · Open web chat**. Click **Connect** and repeat the prompts from step 3 to compare the finished model with the trial you tested.
+
+- **Before connecting**, choose a context length of 16K, 32K, 64K, 128K, 160K or 256K and a Q4, NVFP4, Q8 or FP16 KV cache. Start with 16K and Q8 if you are unsure how much memory is available.
+- **During chat**, adjust Thinking from Off to Max, expand or collapse the model’s thinking output, and monitor tokens per second and context usage. You can queue questions while the model responds. Chat renders code blocks and tables, and summarizes earlier turns as the context fills.
+- **When you finish**, the gold **Free GPU** button unloads the model. Choose **OFF · Stop server** in the terminal to shut down the server. Refreshing or closing the browser tab clears the conversation.
+
+![Local IQ2_S chat showing generation speed, context usage and collapsible thinking output](docs/images/07-chat.jpg)
+
+Web chat supports completed trials from quantized four-stage searches and GGUFs created by this project. NVFP4 KV caching, the NVFP4 GGUF loader for tied embeddings and Blackwell FP4 prefill require [additional native builds](docs/setup-windows.md). Available memory and CPU offloading affect the practical context length and speed.
+
+If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another GSQ/RCO pass over the linked source safetensors. Keep the merged model and report for this step.
+
+> [!WARNING]
+> **To create another format and keep your existing GGUF, select the same source safetensors again.** Selecting an existing GGUF under `quantization` starts a same-format replacement workflow. If you approve with `Y` and the new file meets the quality criteria, the program **permanently deletes the old GGUF and its matching JSON**. See the [replacement criteria in Korean](QUANTIZATION.md).
 
 ## Quick start
 
@@ -112,61 +180,36 @@ This repository includes the measurements for Trial 96. To load that exact trial
 | **5 Quantize** | Measure weight sensitivity, allocate bits, export a GGUF or requantize an existing one. |
 | **6 Serve** | Select a trial or GGUF, start or stop Spring Boot and open web chat. |
 
-### Search and save a trial
+RAM and VRAM usage targets start at 90% each. The program can lower both to 85% when recovering from memory pressure.
 
-**Start new search** offers BF16, Q8, Q6, Q4 and NVFP4 for evaluation. **Resume** restores the saved settings. If you already have a run, check which records will be reset before confirming a new search.
+## Gemma 4 31B IT on an RTX 5090 Laptop
 
-The default search spends 20 trials exploring layer ranges, 20 comparing attention and MLP projections, 30 refitting ARA and 30 refining individual layers. Candidate fitting and the search-time KL calculation use BF16. In quantized modes, each candidate’s changes are applied to a temporary model in the chosen format for refusal scoring. RAM and VRAM usage targets start at 90% each and can drop to 85% during recovery from memory pressure.
+**45 of 100 trials met the KL threshold of 0.1.** Trial 96 had the fewest refusals among those 45. The count fell from 126/314 (40.13%) to 46/314 (14.65%). Its BF16 first-token KL divergence was 0.069198. The trial modified attention projections in 18 layers and MLP projections in two.
 
-![Trials 51–100 with refusal counts, KL divergence and modified layer counts](docs/images/02-trials.jpg)
+The run used one RTX 5090 Laptop GPU with 23.9 GiB of VRAM and a system with 63.3 GiB of RAM. Refusal scoring used NVFP4 weights with Q8 inputs. The scorer counts empty responses and keyword matches across 314 prompts, including 214 benign prompts that can trigger over-refusal. The KL evaluation used a separate set of 100 prompts.
 
-<details>
-<summary>View the logs and language settings</summary>
+| Task | Elapsed time | What the timing covers |
+| --- | ---: | --- |
+| Full Heretic ARA search | **≈ 4 h 57 min 10 s** | Initial preparation through completion of Trial 100 |
+| Trials 1–100 within that run | **3 h 55 min 16 s** | Average of 2 min 21 s per trial |
+| Trial 96 export | ≈ 4 min 9 s | First safetensors shard through the merged model’s KL report |
+| GSQ/RCO IQ2_S | **≈ 31 min 11 s** | Fresh calibration, sensitivity scan, requantization and quality report |
+| GSQ/RCO IQ3_S | **≈ 15 min 27 s** | GGUF export and quality report using cached measurements and an existing allocation plan |
 
-![GSQ sensitivity measurements and RCO bit allocation in the log](docs/images/03-log.jpg)
+Trial timings come from Optuna. The other durations are estimates based on file timestamps. The IQ3_S run reused work from the previous run, so the two export times cover different steps.
 
-![Language selection with a preview of the terminal UI](docs/images/04-settings.jpg)
+### How closely did the GGUFs match their source?
 
-</details>
+| GGUF | Bits per weight | File size | Matching positions | Top-1 agreement | Mean KL (nats) ↓ |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| IQ2_S | 2.7500 | 9.84 GiB | 1,155 / 1,344 | **85.9375%** | 0.406608 |
+| IQ3_S | 3.5000 | 12.52 GiB | 1,239 / 1,344 | **92.1875%** | 0.110920 |
 
-To save a trial, choose it from the results menu, then select **Save to a local folder** → **Merge LoRA and save the full model**. The default destination is `output\`. For a quantized run, the precision in the filename identifies the base used for evaluation. The merged text weights are stored in BF16. Check `kl-divergence.json` for the comparison with the original model.
+**The reference was the merged Trial 96 safetensors model used to make both GGUFs.** I restored the NVFP4 text weights to BF16 and merged the selected LoRA. At each of 1,344 positions across 24 fixed answers, the reference and the model reconstructed from each GGUF received the same preceding text. A match means both predicted the same most likely next token.
 
-[Layerwise ARA details in Korean](LAYERWISE_ARA.md) · [Full user guide in Korean](docs/guide-ko.md)
+IQ3_S matched at 84 more positions and took 2.68 GiB more disk space. These percentages measure agreement with the merged model. Task accuracy and agreement with Google’s original checkpoint would each require a separate evaluation.
 
-### Export a GGUF
-
-![Tab 5 measuring sensitivity for IQ2_S using the merged Trial 96 model](docs/images/05-quantization.jpg)
-
-1. In **5 Quantize**, select `models` for the original weights or `output` for a merged export. To keep the ARA changes, choose the merged model.
-2. Choose a format and filename. **Measure weight sensitivity** estimates the error for each matrix and calculates the bit allocation. **Export GGUF** runs any required measurements automatically.
-3. Find the GGUF and its `.gguf.json` report together in `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
-
-| Profile | Target bpw | Profile | Target bpw |
-| --- | ---: | --- | ---: |
-| IQ2_XS | 2.50 | IQ2_S | 2.75 |
-| IQ3_XS | 3.30 | IQ3_S | 3.50 |
-| NVFP4 | 4.50 | Q4_K_M | 4.85 |
-| Q5_K_M | Varies by matrix | Q6_K | 6.5625 |
-| Q8_0 | 8.50 | | |
-
-Mixed profiles target a bit budget across the text weights. Fixed profiles use the bit rate of their matrix blocks. IQ3_XS is a mixed profile specific to this project. Inspect `plan` in the report for the actual block types.
-
-> [!WARNING]
-> **To create another format and keep your existing GGUF, select the same source safetensors again.** Selecting an existing GGUF under `quantization` starts a same-format replacement workflow. If you approve with `Y` and the new file meets the quality criteria, the program **permanently deletes the old GGUF and its matching JSON**. See the [replacement criteria in Korean](QUANTIZATION.md).
-
-### Chat in your browser
-
-In **6 Serve**, choose a test model, then select **ON · Start server** and **WEB · Open web chat**. The default address is [127.0.0.1:18761](http://127.0.0.1:18761/). The model loads when you click **Connect** in the browser.
-
-![Tab 6 with controls for selecting a model, opening chat and stopping the server](docs/images/06-serving.jpg)
-
-- **Before connecting**, choose a context length of 16K, 32K, 64K, 128K, 160K or 256K and a Q4, NVFP4, Q8 or FP16 KV cache. Start with 16K and Q8 if you are unsure how much memory is available.
-- **During chat**, adjust Thinking from Off to Max, expand or collapse the model’s thinking output, and monitor tokens per second and context usage. You can queue questions while the model responds. Chat renders code blocks and tables, and summarizes earlier turns as the context fills.
-- **When you finish**, the gold **Free GPU** button unloads the model. Choose **OFF · Stop server** in the terminal to shut down the server. Refreshing or closing the browser tab clears the conversation.
-
-![Local IQ2_S chat showing generation speed, context usage and collapsible thinking output](docs/images/07-chat.jpg)
-
-Web chat supports completed trials from quantized four-stage searches and GGUFs created by this project. NVFP4 KV caching, the NVFP4 GGUF loader for tied embeddings and Blackwell FP4 prefill require [additional native builds](docs/setup-windows.md). Available memory and CPU offloading affect the practical context length and speed.
+[All 100 trials (CSV)](docs/gemma4-31b/trials.csv) · [Formats for 411 matrices (CSV)](docs/gemma4-31b/matrix-types.csv) · [Metrics and hashes (JSON)](docs/gemma4-31b/metrics.json) · [Detailed results in Korean](docs/gemma4-31b/README.md)
 
 ## Credits and license
 

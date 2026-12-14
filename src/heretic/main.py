@@ -38,7 +38,7 @@ if os.environ.get("HERETIC_AUTO_CUDA") == "1" and not {"-h", "--help"}.intersect
 
 from .config import Settings
 from .project_paths import (
-    OUTPUT, STAGED, active_journal, checkpoint_model, journal_path, old_filename,
+    OUTPUT, STAGED, active_journal, checkpoint_model, export_directory_in_use, journal_path, old_filename,
     project_study, study_settings,
 )
 
@@ -1268,7 +1268,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                             if model.layer_stream is not None:
                                 destination = Path(save_directory).resolve()
                                 if (destination.is_relative_to(model.layer_stream.store.root)
-                                        or destination.exists() and any(destination.iterdir())):
+                                        or export_directory_in_use(destination)):
                                     raise ValueError("Choose a new or empty folder for the selected trial.")
                             if strategy == ExportStrategy.ADAPTER:
                                 print("Saving LoRA adapter...")

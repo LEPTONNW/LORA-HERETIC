@@ -42,8 +42,10 @@ checkpoints/
 /tests/*/model/
 
 # Local inputs, credentials, weights, build products and downloads
-/models/
-/output/
+/models/*
+!/models/.gitkeep
+/output/*
+!/output/.gitkeep
 /cache/
 /prompts/combined_refusal_test.txt
 /trial-chat/native/bin/

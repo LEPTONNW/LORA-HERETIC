@@ -18,6 +18,7 @@ from torch import nn
 from transformers import AutoConfig, GenerationConfig
 
 from .layer_cache import LayerWeightCache
+from .project_paths import export_directory_in_use
 from .utils import get_file_sha256, print
 
 CHUNK = 16 * 1024**2
@@ -119,7 +120,7 @@ class Checkpoint:
             self.validate_text(text_entries)
             entries = self.entries | text_entries
         out = Path(directory).resolve()
-        if out.is_relative_to(self.root) or out.exists() and any(out.iterdir()):
+        if out.is_relative_to(self.root) or export_directory_in_use(out):
             raise ValueError("Choose a new or empty output folder for the merged model.")
         out.mkdir(exist_ok=True, parents=True)
         budget = parse_size_to_int(limit) if isinstance(limit, str) else limit

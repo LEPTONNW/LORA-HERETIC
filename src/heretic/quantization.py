@@ -244,9 +244,10 @@ def lease():
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def calibrate(work, *, scan_only=False, profile=None):
+def calibrate(work, *, fresh=False, scan_only=False, profile=None):
     import torch
-    from .quant_cache import ensure_capture
+    from .quant_cache import ensure_capture, recycle_measurements
+    from .quant_resume import active as job
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
         raise RuntimeError("GSQ에는 선택된 RTX GPU 한 대가 필요합니다.")
@@ -256,8 +257,18 @@ def calibrate(work, *, scan_only=False, profile=None):
         import capture_dense31
         capture_dense31.main()
 
-    ensure_capture(work, os.environ["HERETIC_GSQ_SIGNATURE"], capture)
+    signature = os.environ["HERETIC_GSQ_SIGNATURE"]
+    ensure_capture(work, signature, capture)
     import iq31
+
+    # The high-quality checkpoint retains the original arguments on resume.
+    # Consume the reset before the first layer so a retry continues its scan.
+    if fresh and not (job and job.state.get("measurements_reset")):
+        count = recycle_measurements(work, signature, RCO)
+        if job:
+            job.save(measurements_reset=True)
+        action = f"측정 기록 및 배정표 {count}개 휴지통 이동" if count else "이전 기록 없음"
+        print(f"GSQ · 새로 하기 · {action} · {work.name[:12]}", flush=True)
     if not (work / "sensitivity.json").is_file():
         torch.manual_seed(314159)
         print("GSQ · sensitivity 0/411")
@@ -275,12 +286,18 @@ def calibrate(work, *, scan_only=False, profile=None):
     print(f"GSQ · RCO OK · {work}")
 
 
-def run(source, profile, name, *, prior=None, quality_mode="fast"):
+def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
     from time import monotonic
     started = monotonic()
     if quality_mode not in ("fast", "balanced", "high") or (quality_mode != "fast" and profile not in RCO):
         raise ValueError("Choose Fast for fixed formats and sensitivity-only runs.")
-    print(f"GGUF · quality mode {quality_mode}", flush=True)
+    if fresh and not prior and profile != "GSQ":
+        raise ValueError("새로 하기는 민감도 측정 또는 재측정에서만 선택할 수 있습니다.")
+    if profile == "GSQ":
+        mode = "새로 하기" if fresh else "기존 기록 그대로 쓰기"
+        print(f"GSQ · 민감도 측정 · {mode}", flush=True)
+    else:
+        print(f"GGUF · quality mode {quality_mode}", flush=True)
     from .tui_status import in_use
     if in_use():
         raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
@@ -353,13 +370,13 @@ def run(source, profile, name, *, prior=None, quality_mode="fast"):
             raise ValueError("승인한 기존 GGUF 정보가 변경되었습니다.")
         print("GGUF · 기존 파일을 동일 답변 기준으로 측정 중", flush=True)
         baseline = quality_report(previous_path,label="previous",reference=reference)
-        reuse = (work/"sensitivity.json").is_file()
-        calibrate(work, scan_only=True)
-        plan_work, repair = rescan(work, prior, reuse, baseline)
+        reuse = not fresh and (work/"sensitivity.json").is_file()
+        calibrate(work, scan_only=True, fresh=fresh)
+        plan_work, repair = rescan(work, prior, reuse, baseline, fresh=fresh)
         if job:
             job.save("repair", repair=repair, baseline=baseline)
     elif profile in CALIBRATED or profile == "GSQ":
-        calibrate(work,profile=profile)
+        calibrate(work, fresh=fresh, profile=profile)
     if not target:
         return
     import export31
@@ -464,15 +481,18 @@ def _dispatch(args):
         if len(args) < 2 or args[1] not in ("fast", "balanced", "high"):
             raise ValueError("--quality fast | balanced | high")
         quality_mode, args = args[1], args[2:]
+    fresh = args[:1] == ["--fresh-measurements"]
+    if fresh:
+        args = args[1:]
     if args[:1] == ["--replace-approved"]:
         from .quant_repair import rebuild
-        if not rebuild(*args[1:], quality_mode=quality_mode):
+        if not rebuild(*args[1:], fresh=fresh, quality_mode=quality_mode):
             raise SystemExit(3)
         return
     if len(args) != 3:
         raise ValueError("Missing quantization arguments.")
     print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
-    run(*args, quality_mode=quality_mode)
+    run(*args, fresh=fresh, quality_mode=quality_mode)
 
 
 if __name__ == "__main__":

@@ -465,6 +465,23 @@ function toolRows(ui,w,space){
       fit(lw,piece(label,selected?mint:soft,selected)),piece(content,color,selected)))
   }
   const banner=(left,right,color=mint)=>rows.push(inset(w,bg,split(w-4,title(left,color),sub(right))))
+  if(q && tool.confirming==='measure'){
+    const {source,fresh}=tool.measurement
+    banner(t('qRecords'),t(source.id?'qRebuild':'qMeasure'))
+    rows.push(inset(w,panel,title(source.folder+'  ·  '+source.name,blue)))
+    if(space>=11)rows.push(row(w,bg))
+    for(const reset of [false,true]){
+      const selected=reset===fresh, color=reset?gold:mint
+      rows.push(inset(w,selected?raised:panel,title(selected?'›  ':'   ',color),
+        title(t(reset?'qFresh':'qReuse'),selected?color:ink)))
+      const hint=reset?'qFreshHint':source.id?'qReuseRepairHint':'qReuseHint'
+      if(reset || space>=7)rows.push(inset(w,panel,piece('   '+t(hint),reset?gold:soft)))
+      if(!reset && space>=11)rows.push(row(w,bg))
+    }
+    if(space>=7)rows.push(inset(w,panel,sub('   '+t('qFreshScope'))))
+    if(space>=8 && !source.id && tool.profile?.rco)rows.push(inset(w,bg,sub(t('qSharedScan'))))
+    return rows
+  }
   if(q && tool.confirming==='resume'){
     const c=tool.resumeChoice
     banner(t('qResume'),c.status)
@@ -475,6 +492,7 @@ function toolRows(ui,w,space){
   }
   if(q && tool.confirming==='repair'){
     const file=tool.approval
+    if(file.fresh)rows.push(inset(w,raised,title(t('qFresh')+'  ·  '+t('qFreshHint'),gold)))
     rows.push(inset(w,raised,title(t('qRetire'),red)))
     rows.push(inset(w,panel,title('− '+file.folder,gold)))
     rows.push(inset(w,panel,sub('− '+file.name+'.gguf.json')))
@@ -512,7 +530,7 @@ function toolRows(ui,w,space){
       if(choices.length)rows.push(inset(w,panel,choices))
     }
     line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.name+'.gguf',tool.editing?gold:ink)
-    line(3,'GSQ / RCO inspired',t(tool.repair?'qRebuild':'qMeasure')+(w>=84?'   ·   411 matrices':''),violet)
+    line(3,t('qRecords'),t(tool.repair?'qRebuild':'qMeasure')+'  ›'+(w>=84?'   ·   411 matrices':''),violet)
     line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
     rows.push(inset(w,bg,sub('quantization\\'+(p?.sub||'—')+'\\'),title(tool.name+'.gguf',soft)))
     if(tool.job || tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
@@ -548,7 +566,7 @@ function frame(ui,{w,height,top},now) {
   let help
   if (ui.tab>=4) {
     body.push(...toolRows(ui,w,space))
-    help=t(ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
+    help=t(ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
   } else if (ui.tab===3) {
     body.push(...settings(ui,w,space))
     help=t('languageKeys')

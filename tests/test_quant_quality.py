@@ -118,8 +118,17 @@ class SearchTests(TestCase):
         self.assertTrue(plan.policy("m")["expired"]())
 
     def test_candidate_loop_keeps_best_file_and_excludes_report_from_feedback(self):
+        self._candidate_loop([])
+
+    def test_resume_keeps_incumbent_and_does_not_repeat_completed_candidates(self):
+        self._candidate_loop(["rco", "block_joint"])
+
+    def _candidate_loop(self, interruptions):
         import time
-        from heretic import quant_report, quant_selection
+        from heretic import quant_resume
+        resume = bool(interruptions)
+        completed = []
+        from heretic import quant_report, quant_selection, quant_block
 
         def layout(fmt):
             return dict(profile="IQ2_S", target=2.75, plan={"m":fmt}, bytes=20, objective=1.)
@@ -128,7 +137,7 @@ class SearchTests(TestCase):
         row = dict(name="m",layer=0,influence=1.,
                    types={v:dict(nmse=.1,validation=.5/(i+1)) for i,v in enumerate(formats)})
         updates, handles, reused, caches = [], [], [], []
-        scores = {"initial_dp":.01,"joint_gsq":.4,"rco":.2,"development":.6,"kl_01":.1}
+        scores = {"initial_dp":.01,"joint_gsq":.4,"rco":.2,"development":.6,"kl_01":.1,"block_joint":.3}
 
         def solve(profile,target,*,search):
             updates.append(search["weights"])
@@ -148,6 +157,10 @@ class SearchTests(TestCase):
             return dict(plan=plan["plan"],types={},actual_bpw=2.75,target_bpw=2.75)
 
         def quality(handle,*,label,reference):
+            if interruptions and interruptions[0] == label:
+                interruptions.pop(0)
+                raise KeyboardInterrupt
+            completed.append(label)
             caches.append(reference)
             return dict(metrics=dict(kl_divergence=1-scores[label]),
                         layers=[{"selection_hidden_state_nmse":.5}],
@@ -155,6 +168,13 @@ class SearchTests(TestCase):
                             positions=100, top1_matches=80, top1_agreement_pct=80.,
                             kl_divergence=scores[label], vocabulary=262144,
                             kl_direction="source || gguf",unit="nats")))
+
+        def refine(scratch, **kwargs):
+            scratch.seek(0)
+            self.assertEqual(scratch.read(), b"Q5_0")
+            scratch.seek(0)
+            scratch.write(b"other")
+            return dict(layers=[dict(accepted=True)])
 
         def publish(handle,*args):
             handle.seek(0)
@@ -171,15 +191,34 @@ class SearchTests(TestCase):
                          quality_data31=SimpleNamespace(GSQ_STEPS=32,REFIT_STEPS=48))
             with (patch.dict(sys.modules,stubs), patch.object(q,"current_plan",return_value=True),
                   patch.object(quant_selection,"_publish_bytes",publish),
+                  patch.object(quant_block, "refine_blocks", refine),
+                  patch("heretic.quant_kl.refine", return_value=(None, {}, {"selected":False})),
                   patch.object(quant_report,"quality_report",quality)):
-                result = quant_selection.choose(root/"tmp","IQ2_S","test",root,
-                                                quality_mode="high",started=time.monotonic())
+                def run():
+                    return quant_selection.choose(root/"tmp","IQ2_S","test",root,
+                                                  quality_mode="high",started=time.monotonic())
+                if resume:
+                    with patch.object(quant_resume, "HOME", root.resolve()/"jobs"):
+                        args = ["--quality","high","models","IQ2_S","test"]
+                        while interruptions:
+                            with self.assertRaises(KeyboardInterrupt), quant_resume.session(args):
+                                job = quant_resume.active
+                                job.bind("models","IQ2_S","test","sig","tok",root,"alloc",None)
+                                run()
+                            args = ["--resume",job.key]
+                        with quant_resume.session(args):
+                            result = run()
+                else:
+                    result = run()
             self.assertTrue(all(f.closed for f in handles))
-            self.assertTrue(all(c is caches[0] for c in caches))
-            self.assertEqual(reused,[b"IQ2_S",b"IQ3_S",b"IQ3_S"])
+            self.assertEqual(completed,list(scores))
+            if not resume:
+                self.assertTrue(all(c is caches[0] for c in caches))
+                self.assertEqual(reused,[b"IQ2_S",b"IQ3_S",b"IQ3_S"])
             self.assertNotEqual(updates[0],updates[1])
             record = result["plan_selection"]
             self.assertEqual(record["selected"],"kl_01")
+            self.assertFalse(result["block_refinement"]["selected"])
             self.assertEqual([c["tag"] for c in record["candidates"]],list(scores))
             self.assertFalse(record["candidates"][0]["eligible"])
             self.assertEqual(record["search"]["stop"],"no_distinct_assignment")

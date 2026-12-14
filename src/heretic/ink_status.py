@@ -13,6 +13,7 @@ from .tui_status import Hardware, Snapshot, in_use
 
 
 def monitor():
+    from .quant_resume import pending
     with (ROOT / "config.layerwise.toml").open("rb") as config:
         settings = tomllib.load(config)
     limits = settings["layer_weight_cache"]
@@ -25,7 +26,7 @@ def monitor():
             hardware.sample()
             missing = missing_model_file(MODEL)
             event = dict(
-                project=PROJECT_ID, formats=formats, missingModel=missing,
+                project=PROJECT_ID, formats=formats, quantResume=pending(), missingModel=missing,
                 sources=[s for s in sources() if not missing or s["folder"] != "models"],
                 ggufs=[item for item, _, _ in models()],
                 gpu=hardware.gpu, vram=hardware.vram, ram=hardware.ram, busy=in_use(),

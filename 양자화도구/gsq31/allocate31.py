@@ -4,7 +4,7 @@ Optimize a nonlinear projection reconstruction proxy under a hard GGUF byte budg
 from dense31 import *
 from heretic.quant_budget import check_iq2_plan, iq2_floors
 from heretic.quantization import allocator_signature
-from heretic.quant_search import transport
+from heretic.quant_rco import retract, sample, update
 from quality_data31 import RCO_STEPS, SEED
 import collections
 torch.set_num_threads(1)
@@ -109,25 +109,6 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
             j=back[i,p];result[i]=j;p-=inc[i,j]
         assert p==0 and allow[idxs,result].all()
         return result
-    def proj(x):
-        lo=-200;hi=200
-        # Wide proxy ranges can put the cost root outside the Fast bracket.
-        if advanced:
-            for _ in range(24):
-                left = (x+tc*lo).masked_fill(~allowed,-1e10).softmax(1)
-                right = (x+tc*hi).masked_fill(~allowed,-1e10).softmax(1)
-                if float((left*tc).sum()) <= B+1e-8 and float((right*tc).sum()) >= B-1e-8:
-                    break
-                lo *= 2
-                hi *= 2
-            else:
-                raise ValueError("Could not bracket the requested byte budget")
-        for _ in range(50):
-            mid=(lo+hi)/2
-            cur=((x+tc*mid).masked_fill(~allowed,-1e10)).softmax(1)
-            if float((cur*tc).sum())>B:hi=mid
-            else:lo=mid
-        return (x+tc*mid).masked_fill(~allowed,-1e10)
     def hard(arr):
         return torch.nn.functional.one_hot(torch.from_numpy(arr),len(T)).double()
     picked=dp(D.mean(2))
@@ -140,48 +121,39 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     initial=best
     best_y=picked.copy()
     origin = "initial_dp"
-    logits=proj(-D.mean(2)*3.0)
-    history=[]
-    # Project the relaxed gradient onto the cost tangent, then retract after Adam scaling.
-    avg1=avg2=0.
+    B = float(cost[idxs,picked].sum()) / 1.e7
+    logits = retract(-D.mean(2)*3., tc, B, allowed)
+    moments = (torch.zeros_like(logits), torch.zeros_like(logits))
+    history = []
     novel, novel_loss = None, float("inf")
+    samples = search.get("samples", 2) if advanced else 1
+    rng = torch.Generator().manual_seed(SEED + (search["round_no"] if advanced else 0))
     for i in range(steps):
         if advanced and i and search["expired"]():
             break
-        temp=.075**(i/(steps-1))
-        logit=logits.detach().requires_grad_(True)
-        g=-torch.log(-torch.rand_like(logit).clamp_min(1.e-15).log())
-        pert=(logit+g)/temp if advanced else logit+temp*g
-        soft=pert.softmax(1) if advanced else (pert/max(.42,temp)).softmax(1)
-        # Exact knapsack on checkpoints. Keep all candidates within the same
-        # byte ceiling while using relaxed updates in between checkpoints.
-        checkpoint=advanced or (i+1)%6==0 or i==steps-1
-        if checkpoint:
-            choice=dp(-pert)
-            x=hard(choice)+soft-soft.detach()
-        else:
-            x=soft
-        l=objective(x)
-        l.backward()
-        if checkpoint and l.item()<best:
-            best=l.item();best_y=choice.copy()
-            origin = "projected_step"
-        if advanced and l.item()<novel_loss and not np.array_equal(choice,picked):
-            novel, novel_loss = choice.copy(), l.item()
-        p=logits.softmax(1)
-        normal=p*(tc-(p*tc).sum(1,keepdim=True))
-        def tangent(x):return x-normal*((x*normal).sum()/normal.square().sum().clamp_min(1e-16))
-        tg=tangent(logit.grad)
-        avg1=.85*avg1+.15*tg
-        avg2=.97*avg2+.03*tg.square()
-        logits=proj(logits-(.55-.38*i/(steps-1))*tangent(avg1/(avg2.sqrt()+1e-7)))
-        if advanced:
-            # Transport Adam's first moment to the new budget tangent (RCO, A.5).
-            avg1 = transport(avg1, logits, tc)
-        if checkpoint:
-            history.append(round(l.item(),6))
+        phase = i / max(1, steps-1)
+        leaf = logits.detach().requires_grad_(True)
+        losses = []
+        for _ in range(samples):
+            choice, x = sample(leaf, .01**phase, dp, rng)
+            loss = objective(x)
+            (loss/samples).backward()
+            score = float(loss.detach())
+            losses.append(score)
+            if score < best:
+                best, best_y, origin = score, choice.copy(), "projected_step"
+            if advanced and score < novel_loss and not np.array_equal(choice,picked):
+                novel, novel_loss = choice.copy(), score
+        logits, moments = update(logits, leaf.grad, moments, tc, B, allowed, i+1, .55-.38*phase)
+        history.append(round(sum(losses)/samples, 6))
         if (i+1)%30==0:
             print(f"RCO · {qt} · {i+1}/{steps} · {best:.5f}",flush=True)
+    final = dp(-logits.log_softmax(1))
+    final_loss = float(objective(hard(final)))
+    if final_loss < best:
+        best, best_y, origin = final_loss, final.copy(), "final_log_prob_dp"
+    elif not np.array_equal(final,picked):
+        novel = final
     # Further exact-budget discrete improvement of the coupled reconstruction objective.
     for _ in range(8):
         if advanced and search["expired"]():
@@ -215,7 +187,8 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
                     best=dict(describe(best_y), origin=origin),
                     checkpoint=(dict(describe(novel), origin="projected_step")
                                 if novel is not None else None),
-                    steps=len(history), objectives=history)
+                    steps=len(history), objectives=history, samples=samples, dp_draws=samples*len(history),
+                    final=describe(final))
     data=describe(best_y)
     data.update(allocator_signature=allocator_signature(),
                 objective_before=initial,objective_after=best,objectives=history,

@@ -126,7 +126,10 @@ def write_lattice(file, reader, entry, kind, axes, policy=None):
 def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
     writer, source, plan = prepare(profile,name,Path(file.name),plan)
     shared = {} if reuse is None else {t.name:t for t in gguf.GGUFReader(reuse).tensors}
-    if shutil.disk_usage(work).free < plan['bytes'] + 64*2**20:
+    from heretic.quant_resume import encoder_progress
+    progress = encoder_progress(file, plan, tuning)
+    existing = progress[0]["offset"] if progress else 0
+    if shutil.disk_usage(work).free + existing < plan['bytes'] + 64*2**20:
         raise OSError("Not enough free space for GGUF.")
     _attach(writer,file,WriterState)
     writer.write_ti_data_to_file()
@@ -136,12 +139,24 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
     current = None
     audit = {}
     with ThreadPoolExecutor(max_workers=10) as pool:
-        for key,t in writer.tensors[0].items():
+        if progress:
+            audit.update(progress[0]["audit"])
+        for index,(key,t) in enumerate(writer.tensors[0].items(), 1):
             pos = file.tell()
+            if progress and index <= progress[0]["count"]:
+                file.seek(pos+t.nbytes+(-t.nbytes % writer.data_alignment))
+                if index == progress[0]["count"] and file.tell() != existing:
+                    raise ValueError("Checkpoint GGUF header changed")
+                continue
             # The second assignment only needs new codes for changed formats.
             # Copy after row refinement, so all common tensors are byte-identical.
             previous = shared.get(key)
-            if previous is not None and previous.tensor_type == t.dtype and previous.n_bytes == t.nbytes:
+            override = getattr(tuning, "overrides", {}).get(key)
+            if override is not None:
+                if override.kind != t.dtype or override.data.nbytes != t.nbytes:
+                    raise ValueError("KL candidate tensor changed")
+                file.write(memoryview(override.data).cast("B"))
+            elif previous is not None and previous.tensor_type == t.dtype and previous.n_bytes == t.nbytes:
                 raw = memoryview(previous.data).cast('B')
                 for offset in range(0,len(raw),32*2**20):
                     file.write(raw[offset:offset+32*2**20])
@@ -173,9 +188,12 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
             if file.tell()-pos != t.nbytes:
                 raise IOError(f"Incomplete {key}")
             writer.write_padding(file,t.nbytes)
+            if progress and t.dtype != Q.F32 and (index % 4 == 0 or time.monotonic()-last >= 3):
+                progress[1](index, audit)
             if time.monotonic()-last >= 1:
                 report(file.tell()-start,plan['bytes'])
                 last = time.monotonic()
+    file.truncate()
     suffix = "-alternative" if reuse is not None else ""
     if tuning is None:
         savejson(work/f'errors-{profile}{suffix}.json',audit)

@@ -238,3 +238,30 @@ test('tab 5 quality preset is localized and reaches export only for mixed profil
   assert.ok(!calls[2].includes('--quality'))
   tool.job.emit('close',0)
 })
+
+test('quantization resume selects a stored job and confirms its save mode',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.stats.quantResume=[{id:'a'.repeat(32),name:'test',profile:'Q4_K_M',source:'models',status:'KL 2/32'},
+    {id:'b'.repeat(32),name:'other',profile:'Q4_K_M',source:'models',status:'joint 5/60',replace:true}]
+  ui.setTab(4)
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  tool.qIndex=0
+  tool.input('',{upArrow:true})
+  assert.equal(tool.qIndex,7)
+  tool.input('',{return:true})
+  tool.input('',{escape:true})
+  assert.equal(calls.length,0)
+  tool.input('',{rightArrow:true})
+  tool.input('',{return:true})
+  assert.equal(tool.confirming,'resume')
+  for(const language of languages){
+    ui.t=translator(language)
+    const text=Screen({ui,columns:120,rows:30}).props.children
+      .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+    assert.ok(text.includes(ui.t('qResumeReplace')))
+  }
+  tool.input('',{return:true})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(calls,[['--resume-replace','b'.repeat(32)]])
+  tool.job.emit('close',0)
+})

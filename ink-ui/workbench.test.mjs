@@ -18,6 +18,26 @@ function session(){
   return ui
 }
 
+test('tab 5 switches between separate IQ2 budgets and output folders',()=>{
+  const ui=session(), tool=ui.tools
+  ui.stats.formats=[
+    {profile:'IQ2_S',bpw:2.75,sub:'IQ2_S',rco:true,bpwRange:[2.6987,8.5]},
+    {profile:'IQ2_S_M',bpw:2.90,sub:'IQ2_S_M',rco:true,bpwRange:[2.859,8.5]},
+  ]
+  ui.setTab(4)
+  tool.format='IQ2_S'
+  tool.qIndex=1
+  const screen=()=>Screen({ui,columns:142,rows:38}).props.children
+    .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+  for(const [profile,bpw] of [['IQ2_S','2.75'],['IQ2_S_M','2.90']]){
+    assert.equal(tool.profile.profile,profile)
+    assert.ok(screen().includes(bpw+' bpw'))
+    assert.ok(screen().includes('quantization\\'+profile+'\\'))
+    tool.input('',{rightArrow:true})
+  }
+  assert.equal(tool.profile.profile,'IQ2_S')
+})
+
 function launcher(){
   const child=new EventEmitter()
   child.stdin=new PassThrough()

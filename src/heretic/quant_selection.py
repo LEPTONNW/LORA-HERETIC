@@ -91,9 +91,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None):
     from quality_data31 import GSQ_STEPS, REFIT_STEPS
     from .quant_report import quality_report
     from .quant_repair import refine
-    from .quantization import RCO
+    from .quantization import RCO, current_plan
+    from .quant_budget import check_iq2_plan
 
     mixed = profile in RCO
+    if mixed and not current_plan(work/f"plan-{profile}.json", profile):
+        raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
     plan = json.loads((work/f"plan-{profile}.json").read_bytes()) if mixed else None
     plans = [("balanced" if mixed else "fixed",plan)]
     if mixed and "alternative" in plan:
@@ -129,6 +132,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None):
                     k:[prior["plan"][k],v] for k,v in result["plan"].items() if prior["plan"][k]!=v}
                 result["repair"] = details
                 shared = {r["name"]:r for r in details["remeasured"]}
+            if profile == "IQ2_S_M":
+                floors = check_iq2_plan(result["plan"], gguf=True)
+                result["precision_floor"] = dict(layers=list(range(52,60)), minimum_formats=floors,
+                                                 allocator_signature=plan["allocator_signature"])
             quality = quality_report(handle,label=tag)
             result["quality"] = quality
             rank = selection_key(quality)

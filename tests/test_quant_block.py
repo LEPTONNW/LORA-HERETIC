@@ -118,7 +118,11 @@ class BlockTests(TestCase):
                 state[qb.NAMES[name]] = target.bfloat16()
             previous = rows.student.clone()
             with patch.object(qb.Packed, "decode", decode):
+                ref, propagated = qb.propagate(self.cfg, index, state, packed, rows, self.cpu, 1)
+                self.assertFalse(propagated.requires_grad)
+                self.assertFalse(torch.equal(ref, propagated))
                 candidate, meta = qb.run_layer(self.cfg, index, state, packed, rows, self.cpu, steps=4)
+                torch.testing.assert_close(rows.teacher,ref,rtol=0,atol=0)
                 block, context = qb._context(self.cfg, index, state, self.pos, self.seg, self.cpu)
                 matrices = {k: decode(p) for k, p in (candidate or packed).items()}
                 expected = qb.forward(block, previous[:1], matrices, None, *context[0], 1)[1]
@@ -152,6 +156,9 @@ class BlockTests(TestCase):
         self.assertEqual(indices, [*range(14), 14, 19])
         _, _, _, prior = qb.windows(ids[:14], ids[14:], ids, ids, legacy=True)
         self.assertEqual(prior, [0, 4, 9, 13, 14, 19])
+        _, _, _, balanced = qb.windows(ids[:14], ids[14:], ids, ids, balanced=True)
+        self.assertEqual(len(set(balanced)), 10)
+        self.assertEqual(balanced[-3:], [13,14,19])
         stream = qb.Streams(None, None, None, None, 65)
         draws = [j for i in range(qb.STEPS) for j in stream.batch(i)]
         self.assertEqual(draws, [*range(65), *range(63)])
@@ -160,6 +167,12 @@ class BlockTests(TestCase):
         self.assertTrue(torch.equal(chosen, pos) and torch.equal(pos, seg))
 
     def test_restart_restores_residual_and_repairs_torn_layer(self):
+        self._test_resume(None)
+
+    def test_selective_resume_restores_forward_only_stream(self):
+        self._test_resume([1])
+
+    def _test_resume(self, selected):
         import json
         import tempfile
         from pathlib import Path
@@ -185,7 +198,14 @@ class BlockTests(TestCase):
                 gguf=SimpleNamespace(GGML_QUANT_SIZES={kind:(32,34)}),
                 layerweights=lambda *a:{qb.NAMES["q"]:torch.zeros(1,32)})
             calls = []
+            def propagate(config,i,state,packed,rows,device,parts):
+                self.assertEqual(i, 0)
+                calls.append(i)
+                return rows.teacher, rows.student + 1
             def simulate(config,i,state,packed,rows,device,**kwargs):
+                if selected:
+                    self.assertEqual(i, 1)
+                    self.assertEqual(kwargs["steps"],qb.BALANCED_STEPS)
                 calls.append(i)
                 self.assertEqual(float(rows.student.mean()), i+0.)
                 if len(calls) == 2:
@@ -198,11 +218,17 @@ class BlockTests(TestCase):
                   patch.dict(sys.modules, dense31=d, capture_dense31=SimpleNamespace(
                       Gemma4TextConfig=lambda **kw:cfg)),
                   patch.object(quant_report, "_Weights",return_value=reader),
+                  patch.object(qb,"sizing",return_value=(1,1,1)),
+                  patch.object(qb,"propagate",propagate),
                   patch.object(qb,"run_layer",simulate)):
-                job = qr.Job("d"*32, ["--quality","high"])
+                job = qr.Job("d"*32, ["--quality","balanced" if selected else "high"])
                 job.bind("models","IQ2_S","test","sig","tok",root,"alloc",None)
                 with self.assertRaises(KeyboardInterrupt):
-                    qb.refine_blocks(out, parent=parent, job=job)
-                result = qb.refine_blocks(out, parent=parent, job=qr.Job(job.key))
+                    qb.refine_blocks(out, parent=parent, job=job, selected=selected)
+                result = qb.refine_blocks(out, parent=parent, job=qr.Job(job.key), selected=selected)
+                if selected:
+                    self.assertEqual(result["selected_layers"], [1])
+                    self.assertEqual(result["forward_only_layers"], [0])
+                    self.assertEqual(result["layers"][0]["backward_passes"],0)
                 self.assertEqual(len(result["layers"]),2)
                 self.assertEqual(calls,[0,1,1])

@@ -12,26 +12,52 @@ from .quant_rco import transport as transport
 
 # Soft limits include calibration. Never abort an export or publish a partial file.
 MODES = {
-    "balanced": dict(seconds=7200, reserve=600, choices=4, steps=(64, 48, 32, 16),
-                     proposals=5, iterations=48, feedback=12),
+    # Seven allocation candidates and one selective block refinement.
+    "balanced": dict(seconds=10800, reserve=600, block_reserve=1800,
+                     choices=(6, 5, 4, 4), steps=(96, 64, 32, 16),
+                     proposals=7, iterations=96, feedback=24, blocks=6),
     "high": dict(seconds=28800, reserve=1500, block_reserve=2700, kl_reserve=10800, choices=8, steps=(256, 128, 64, 32),
                  proposals=14, iterations=120, feedback=24),
 }
 
 
 
-def tiers(rows, schedule):
-    def risk(row):
-        estimates = row["types"]["IQ2_S"]
-        return (estimates["validation"] + estimates["nmse"]) * row["influence"]
+def _risk(row, fmt):
+    estimates = row["types"][fmt]
+    value = (estimates["validation"] + estimates["nmse"]) * row["influence"]
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"Invalid sensitivity for {row['name']} at {fmt}")
+    return value
 
-    ranked = sorted(rows, key=risk, reverse=True)
-    return {row["name"]: schedule[sum(i >= len(rows)*p for p in (.1, .3, .7))]
+
+def tiers(rows, schedule, assignment=None):
+    # HQ keeps its original ordering so saved jobs can replay their encodings.
+    if assignment is None:
+        ranked = sorted(rows, key=lambda row: _risk(row, "IQ2_S"), reverse=True)
+    else:
+        eligible = [r for r in rows if assignment[r["name"]] in ("IQ2_S", "IQ3_S")]
+        ranked = sorted(eligible, key=lambda r: _risk(r, assignment[r["name"]]), reverse=True)
+    return {row["name"]: schedule[sum(i >= len(ranked)*p for p in (.1, .3, .7))]
             for i, row in enumerate(ranked)}
 
 
+def sensitive_blocks(rows, assignment, layers, limit):
+    """Combine assigned-format risk with newly accumulated selection drift."""
+    risk = [0.] * len(layers)
+    for row in rows:
+        i = row["layer"]
+        if i == len(layers):  # Tied input/output embedding.
+            continue
+        risk[i] += _risk(row, assignment[row["name"]])
+    drift = [x["selection_hidden_state_nmse"] for x in layers]
+    jump = [max(0., v - (drift[i-1] if i else 0.)) for i, v in enumerate(drift)]
+    peak_risk, peak_jump = max(risk) or 1., max(jump) or 1.
+    scores = [r / peak_risk + j / peak_jump for r, j in zip(risk, jump, strict=True)]
+    return sorted(sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:limit])
+
+
 def feedback_weights(rows, history, round_no):
-    """Attribute a bounded fraction of the observed KL delta to changed formats.
+    """Attribute a bounded fraction of the selection score delta to changed formats.
 
     This is a heuristic. With several simultaneous changes a KL difference
     is not a per-tensor causal estimate. Use layer drift for local evidence.
@@ -73,7 +99,9 @@ class Search:
         self.cutoff = (started + self.config["seconds"] - self.config["reserve"]
                        - self.config.get("block_reserve", 0) - self.config.get("kl_reserve", 0))
         self.rows, self.plan, self.solve = rows, plan, solve
-        self.schedule = tiers(rows, self.config["steps"])
+        self.schedule = {} if mode == "balanced" else tiers(rows, self.config["steps"])
+        self.winning_schedule = {}
+        self.reencode = set()
         self.history, self.seen, self.runs = [], set(), []
         self.done = "candidate_limit"
         self.raw = False
@@ -90,8 +118,17 @@ class Search:
     def expired(self):
         return not self.replay and self.clock() >= self.cutoff
 
+    def prepare_layout(self, assignment):
+        if self.mode == "balanced":
+            self.schedule = tiers(self.rows, self.config["steps"], assignment)
+            # Never reuse a tensor whose dtype stayed the same but whose tier changed.
+            self.reencode = {k for k, v in self.schedule.items() if self.winning_schedule.get(k) != v}
+
     def policy(self, name):
-        return dict(choices=self.config["choices"], steps=0 if self.raw else self.schedule[name],
+        choices = self.config["choices"]
+        if self.mode == "balanced":
+            choices = choices[self.config["steps"].index(self.schedule[name])]
+        return dict(choices=choices, steps=0 if self.raw else self.schedule[name],
                     expired=self.expired)
 
     def allocate(self, weights, round_no):
@@ -110,7 +147,7 @@ class Search:
                               samples=out.get("samples"),
                               best_proxy=out["best"]["objective"],
                               min_checkpoint=min(out["objectives"], default=None),
-                              feedback_kl=min((h["rank"][0] for h in self.history),default=None)))
+                              feedback_kl=min((h["mean_kl"] for h in self.history),default=None)))
         if self.groups:
             self.runs[-1]["group_budgets"] = out["initial"]["group_budgets"]
         return out
@@ -169,8 +206,13 @@ class Search:
         estimate = self.estimate
         if layout is not None and self.winning_layout and len(self.history) == 1:
             weights = [row.get("n", 1) for row in self.rows]
+            tiers_changed = set()
+            if self.mode == "balanced":
+                schedule = tiers(self.rows, self.config["steps"], layout["plan"])
+                tiers_changed = {k for k, v in schedule.items() if self.winning_schedule.get(k) != v}
             changed = sum(size for size, row in zip(weights, self.rows)
-                          if layout["plan"][row["name"]] != self.winning_layout[row["name"]])
+                          if row["name"] in tiers_changed or
+                          layout["plan"][row["name"]] != self.winning_layout[row["name"]])
             estimate = max(self.first_eval, estimate * (.3 + .7*changed/sum(weights)))
         return bool(self.replay) or self.cutoff - self.clock() > estimate
 
@@ -183,10 +225,12 @@ class Search:
         drift = [x["selection_hidden_state_nmse"] for x in quality["layers"]]
         if not all(math.isfinite(x) and x >= 0 for x in drift):
             raise ValueError("Invalid selection drift")
-        self.history.append(dict(rank=rank, plan=layout["plan"], drift=drift))
+        self.history.append(dict(rank=rank, plan=layout["plan"], drift=drift,
+                                 mean_kl=rank[1] if self.mode == "balanced" else rank[0]))
         if self.best is None or rank < self.best:
             self.no_gain, self.best = 0, rank
             self.winning_layout = layout["plan"]
+            self.winning_schedule = self.schedule
         else:
             self.no_gain += 1
 
@@ -197,7 +241,9 @@ class Search:
                     kl_reserve_seconds=self.config.get("kl_reserve", 0),
                     elapsed_seconds=round(self.clock()-self.started, 3),
                     stage_limit=self.config["proposals"], stop=self.done, runs=self.runs,
-                    choices=self.config["choices"], matrix_step_limits=self.schedule,
+                    choices=self.config["choices"], matrix_step_limits=(
+                        self.winning_schedule if self.mode == "balanced" else self.schedule),
                     method="IQ joint code/scale refinement and projected Adam with discrete DP",
-                    feedback="selection KL and hidden-state drift during proxy search",
+                    feedback=("selection mean/P95 KL score and hidden-state drift" if self.mode == "balanced"
+                              else "selection KL and hidden-state drift during proxy search"),
                     kl_backward="see kl_optimization" if self.mode == "high" else "off")

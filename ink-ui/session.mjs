@@ -340,7 +340,7 @@ export class Session {
     this.notice = ''
     const c = value.toLowerCase()
     const interrupt = key.ctrl && c === 'c'
-    if (this.tab>=4 && this.tools.input(value,key))return
+    if ((this.tools.exportPrompt || this.tab>=4) && this.tools.input(value,key))return
     if (this.tools.job && (interrupt || (!this.tab && (key.escape || c==='q')))){
       this.setTab(4); this.tools.confirming='cancel';return
     }

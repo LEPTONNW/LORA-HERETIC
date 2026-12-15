@@ -151,6 +151,12 @@ class GroupTests(TestCase):
                         self.assertEqual(item["plan"][g.EMBED],out["initial"]["plan"][g.EMBED])
 
     def test_selection_checkpoints_and_reports_the_winning_budgets(self):
+        self._group_search("high")
+
+    def test_balanced_groups_resume_without_kl_backward(self):
+        self._group_search("balanced")
+
+    def _group_search(self, mode):
         from heretic import quant_kl, quant_block, quant_resume, quant_selection, quant_search
         from heretic import quant_report, quantization as q
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
@@ -178,7 +184,7 @@ class GroupTests(TestCase):
                 handle.flush()
                 return dict(plan=assigned,types={},actual_bpw=plan["payload_bpw"],target_bpw=2.75)
             def quality(handle, *, label, reference):
-                metrics = dict(kl_divergence=.2,vocabulary=262144,kl_direction="source || gguf",
+                metrics = dict(kl_divergence=.2,kl_p95=.7,vocabulary=262144,kl_direction="source || gguf",
                                unit="nats",positions=10,top1_matches=8,top1_agreement_pct=80.)
                 return dict(metrics=metrics, layers=layers[handle][:60], shared=layers[handle][-1],
                             selection=dict(token_ids_sha256="test",metrics=metrics))
@@ -189,21 +195,22 @@ class GroupTests(TestCase):
                 return None,{},dict(steps=2, selected=False)
             def run():
                 return quant_selection.choose(root/"tmp","IQ2_S","test",root,
-                                               quality_mode="high", group_source=(root,None))
-            modes = dict(quant_search.MODES["high"], iterations=2, feedback=1, proposals=3)
+                                               quality_mode=mode, group_source=(root,None))
+            modes = dict(quant_search.MODES[mode], iterations=2, feedback=1, proposals=3)
             modules = dict(allocate31=NS(solve=solve),export31=NS(write_candidate=write),
                            quality_data31=NS(GSQ_STEPS=32,REFIT_STEPS=48))
-            with (patch.dict(sys.modules, modules),patch.dict(quant_search.MODES,high=modes),
+            with (patch.dict(sys.modules, modules),patch.dict(quant_search.MODES,{mode:modes}),
                   patch.object(quant_selection, "_publish_bytes"),
                   patch.object(quant_selection.shutil,"disk_usage",return_value=NS(free=2**40)),
-                  patch.object(quant_block,"refine_blocks",return_value=dict(layers=[])),
-                  patch.object(quant_kl,"refine",side_effect=kl_pass),
+                  patch.object(quant_block,"refine_blocks",return_value=dict(layers=[])) as blocks,
+                  patch.object(quant_kl,"refine",side_effect=kl_pass) as backward,
                   patch.object(quant_report,"quality_report",side_effect=quality),
                   patch.object(quant_resume,"HOME",root/"resume")):
-                job = quant_resume.Job("a"*32, ["--quality","high"])
+                job = quant_resume.Job("a"*32, ["--quality",mode])
+                module, stage = (quant_kl,"refine") if mode == "high" else (quant_block,"refine_blocks")
                 job.bind("output","IQ2_S","test","sig","tok",root,q.allocator_signature(),None)
                 with patch.object(quant_resume,"active",job), patch.object(
-                        quant_kl,"refine",side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        module,stage,side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                     run()
                 self.assertTrue(job.state["search_finished"])
                 self.assertEqual(job.state["group_context"]["trial"],7)
@@ -216,7 +223,11 @@ class GroupTests(TestCase):
                 with patch.object(quant_resume,"active",quant_resume.Job(job.key)):
                     final = run()
             report = final["rco_groups"]
-            self.assertEqual(report["joint_kl_steps"],2)
+            self.assertEqual(report["joint_kl_steps"],2 if mode == "high" else 0)
+            if mode == "balanced":
+                backward.assert_not_called()
+                self.assertEqual(len(set(blocks.call_args.kwargs["selected"])),6)
+                self.assertTrue(final["plan_selection"]["search"]["matrix_step_limits"])
             self.assertEqual(sum(report["measured_bytes"].values())+base["fixed_f32_bytes"],base["bytes"])
             self.assertTrue(all("group_budgets" in item for item in final["plan_selection"]["candidates"]))
             json.dumps(final,allow_nan=False)

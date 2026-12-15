@@ -464,6 +464,57 @@ export function tabAt(ui,columns,rows,x,y) {
   return screen.zones.findIndex(({start,end})=>x>=start && x<end)
 }
 
+// Paint the popup and derive click targets from the same terminal cell widths.
+function exportDialog(ui,w,height){
+  const t=ui.t, prompt=ui.tools.exportPrompt
+  const {format,quality,mixed,output,proceed}=prompt
+  const width=Math.min(78,w), left=Math.floor((w-width)/2), inner=width-6
+  const lines=[], border=title('│',mint)
+  const edge=(a,b)=>lines.push(row(w,bg,pad(left),title(a+'─'.repeat(width-2)+b,mint)))
+  const line=(...content)=>{
+    const cells=fit(width-2,'  ',fit(inner,...content),'  ')
+    lines.push(row(w,bg,pad(left),border,cells.map(s=>({...s,fill:s.fill||panel})),border))
+  }
+  const center=value=>line(pad(Math.floor((inner-size(parts(value)))/2)),value)
+  const steps=[]
+  if(quality==='high_plus')steps.push('qNextPlus')
+  steps.push(!mixed?'qNextFixed':quality==='fast'?'qNextFast':'qNextRco')
+  if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint')
+  if(mixed && quality==='balanced')steps.push('qNextBalanced')
+  steps.push('qNextSave')
+  const roomy=height>=19
+  edge('╭','╮')
+  line(split(inner,title('✓ '+t('qMeasured'),mint),title(format+' · '+t('qMode_'+quality),blue)))
+  line(sub(fileTail(output+'.gguf',inner)))
+  if(roomy)line()
+  line(title(t('qContinue')))
+  for(const [i,key] of steps.entries())line(title('0'+(i+1)+'  ',violet),piece(t(key),soft))
+  if(roomy)line()
+  line(chip('!',gold),title(' '+t(quality==='high_plus'?'qUltraWarning':'qTimeWarning'),gold))
+  if(roomy)line()
+
+  const button=(label,active)=>piece(' '+(active?'› ':'  ')+label+'  ',active?black:ink,true,active?mint:raised)
+  const start=button(t('qExport'),proceed), later=button(t('qLater'),!proceed)
+  const gap=3, a=widthOf(start.text), b=widthOf(later.text)
+  const offset=Math.floor((inner-a-b-gap)/2)
+  const buttonRow=lines.length
+  line(pad(offset),start,pad(gap),later)
+  center(sub(t('qNextKeys')))
+  edge('╰','╯')
+  const top=Math.floor((height-lines.length)/2)
+  const x=left+3+offset+1
+  return {lines,top,y:top+buttonRow+1,start:x,firstEnd:x+a,later:x+a+gap,end:x+a+gap+b}
+}
+
+export function exportActionAt(ui,columns,rows,x,y){
+  if(!ui.tools.exportPrompt || columns<59 || rows<15)return null
+  const box=exportDialog(ui,columns-1,rows-1)
+  if(y!==box.y)return null
+  if(x>=box.start && x<box.firstEnd)return 'export'
+  if(x>=box.later && x<box.end)return 'later'
+  return null
+}
+
 function toolRows(ui,w,space){
   const q=ui.tab===4, t=ui.t, tool=ui.tools, status=tool.server
   const rows=[]
@@ -508,7 +559,7 @@ function toolRows(ui,w,space){
   }
   if(q && tool.confirming==='resume'){
     const c=tool.resumeChoice
-    banner(t('qResume'),(c.gsq_percent?t('qMode_high_plus')+' '+c.gsq_percent+'% · ':'')+c.status)
+    banner(t('qResume'),t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')+' · '+c.status)
     rows.push(inset(w,panel,title(c.source+' · '+c.profile+' · '+c.name,blue)))
     if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
     rows.push(inset(w,panel,title(t('qResumeAsk'),gold)))
@@ -533,13 +584,14 @@ function toolRows(ui,w,space){
     if(space>=7)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
     if(tool.checkpoint && !tool.job){
       const c=tool.checkpoint
-      line(7,t('qResume'),'‹ '+c.profile+(c.gsq_percent?' · GSQ+ '+c.gsq_percent+'%':'')+' · '+c.status+' · '+c.name+' ›',mint)
+      const mode=t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')
+      line(7,t('qResume'),'‹ '+mode+' · '+c.profile+' · '+c.status+' · '+c.name+' ›',mint)
     }
     line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
       const mode=tool.quality
-      const goal={fast:'20–40 min',balanced:'1–2 h',high:'8 h+'}[mode]
+      const goal={fast:'20–40 min',balanced:'2–3 h',high:'8 h+'}[mode]
       line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
     if(space>=15 && !tool.repair){
@@ -631,6 +683,11 @@ function frame(ui,{w,height,top},now) {
   const hints=ui.tab>=3 || ready ? help : t('reading')
   const footer=notice ? [title(notice,gold),widthOf(notice+hints)+8<=w?sub('    '+hints):''] : sub(hints)
   all.push(inset(w,raised,footer))
+  if(ui.tools.exportPrompt){
+    const dialog=exportDialog(ui,w,height)
+    return all.map((line,i)=>dialog.lines[i-dialog.top] ??
+      (i===height-1?row(w,bg):row(w,bg,line.spans.map(s=>muted(s.text)))))
+  }
   return all
 }
 

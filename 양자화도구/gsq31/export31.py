@@ -151,6 +151,8 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
             # The second assignment only needs new codes for changed formats.
             # Copy after row refinement, so all common tensors are byte-identical.
             previous = shared.get(key)
+            if previous is not None and source.get(key) in getattr(tuning, "reencode", ()):
+                previous = None
             override = getattr(tuning, "overrides", {}).get(key)
             if override is not None:
                 if override.kind != t.dtype or override.data.nbytes != t.nbytes:
@@ -183,7 +185,8 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
                         if t.dtype in EXTRA:
                             write_native(file,pool,reader,*entry.shape,t.dtype,cache[tag][1])
                         else:
-                            policy = tuning.policy(orig) if tuning is not None else None
+                            policy = (tuning.policy(orig) if tuning is not None
+                                      and t.dtype in (Q.IQ2_S, Q.IQ3_S) else None)
                             audit[key] = write_lattice(file,reader,entry,t.dtype,cache[tag],policy)
             if file.tell()-pos != t.nbytes:
                 raise IOError(f"Incomplete {key}")

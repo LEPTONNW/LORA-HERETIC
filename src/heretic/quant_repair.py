@@ -375,7 +375,7 @@ def _candidate(raw, kind, original, baseline, h, z, scale, profile):
     return encoded.cpu().contiguous().numpy().reshape(raw.shape)
 
 
-def refine(path, profile, report, *, shared=None):
+def refine(path, profile, report, *, shared=None, reencoded=()):
     """Operate on the unpublished candidate only. Keep rows with lower GSQ loss."""
     import torch
     import dense31 as d
@@ -394,7 +394,7 @@ def refine(path, profile, report, *, shared=None):
             name = info["name"]
             tensor, key = tensors[name], keys[name]
             kind = tensor.tensor_type
-            if shared and shared[name]["new_format"] == kind.name:
+            if shared and key not in reencoded and shared[name]["new_format"] == kind.name:
                 info.update(shared[name])
                 continue
             scale = (float(tensors[name.removesuffix(".weight")+".scale"].data.reshape(-1)[0])

@@ -25,9 +25,32 @@ export class Workbench {
     const tokens=Math.round(16777216*20*percent/100)
     return {percent,tokens,steps:Math.ceil(tokens/4096),windows:Math.ceil(tokens/(20*4096))*4}
   }
+  exportPrompt=null
+  selectionKey(){
+    return JSON.stringify([this.sourcePath,this.source?.name,this.repair?.id,this.repair?.receipt,
+      this.format,this.quality,this.outputName()])
+  }
+  answerExport(proceed){
+    const prompt=this.exportPrompt, ui=this.ui
+    if(!prompt)return
+    this.exportPrompt=null
+    this.qIndex=4
+    ui.dirty=true
+    ui.notice=''
+    if(!proceed){
+      ui.notice=ui.t('qDeferred')
+      return
+    }
+    if(ui.tab!==4)ui.setTab(4)
+    if(!this.source || !this.profile || this.repair || prompt.key!==this.selectionKey()){
+      ui.notice=ui.t('qSelectionChanged')
+      return
+    }
+    // Let the normal export path handle GPU availability and High Quality+ settings.
+    return this.quant(false)
+  }
   configurePlus(start){
-    const signature=()=>JSON.stringify([this.sourcePath,this.source?.name,this.repair?.receipt,this.format,this.name,this.quality])
-    this.plus={draft:String(this.plusPercent),replace:true,start,signature,expected:signature()}
+    this.plus={draft:String(this.plusPercent),replace:true,start,expected:this.selectionKey()}
     this.confirming='plus'
   }
   plusInput(value,key){
@@ -38,7 +61,7 @@ export class Workbench {
     }else if(key.return){
       if(!this.plusPlan){this.ui.notice=this.ui.t('qPlusRange');return}
       this.confirming=''
-      if(p.signature()!==p.expected){this.ui.notice=this.ui.t('qMissing');this.plus=null;return}
+      if(this.selectionKey()!==p.expected){this.ui.notice=this.ui.t('qMissing');this.plus=null;return}
       this.plusPercent=this.plusPlan.percent
       this.plus=null
       p.start(this.plusPercent)
@@ -107,9 +130,12 @@ export class Workbench {
     clearInterval(this.timer)
     this.job?.stdin.end('cancel\n')
   }
-  async refresh(){
-    if (this.checking) return
-    this.checking=true
+  refresh(){
+    // Joining a scan from the log tab can start a tab refresh and an export together.
+    if(!this.checking)this.checking=this.refreshServer().finally(()=>{this.checking=null})
+    return this.checking
+  }
+  async refreshServer(){
     try {
       const response=await fetch(local+'/api/health',{signal:AbortSignal.timeout(1500),redirect:'error'})
       let health={}
@@ -117,7 +143,7 @@ export class Workbench {
       this.server={...health,online:true,legacy:!health.project,
         other:health.app!=='heretic-trial-chat' || !!(health.project && health.project!==this.ui.stats.project)}
     } catch { this.server={} }
-    finally{this.checking=false; if(this.ui.tab>=4)this.ui.dirty=true}
+    finally{if(this.ui.tab>=4)this.ui.dirty=true}
   }
   log(child,quant){
     for(const stream of [child.stdout,child.stderr]){
@@ -151,8 +177,8 @@ export class Workbench {
     return spawn(this.python,['-u','-m','heretic.quantization',...args],this.options)
   }
   async quant(measure,approved=null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null){
-    if(this.preparing || this.job)return
-    const source=this.source
+    if(this.preparing || this.job || this.exportPrompt)return
+    const source=this.source, selection=this.selectionKey()
     const plus=!measure && this.quality==='high_plus'
     if(plus && percent==null && !approved && !this.repair && source){
       this.configurePlus(p=>this.quant(false,null,fresh,p))
@@ -164,6 +190,7 @@ export class Workbench {
     const ui=this.ui
     if(ui.closing)return
     if(this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
+    if(selection!==this.selectionKey()){ui.notice=ui.t(measure?'qMissing':'qSelectionChanged');ui.dirty=true;return}
     const output=measure?this.name:this.outputName()
     if(!this.source || !this.profile || this.repair && !approved ||
         plus!==(!measure && this.quality==='high_plus') ||
@@ -190,7 +217,7 @@ export class Workbench {
     if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>c.id===saved.id && c.replace===saved.replace)){
       this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
     }
-    this.selectedQuality=saved.quality==='high_plus'?'high_plus':'high'
+    this.selectedQuality=['balanced','high_plus'].includes(saved.quality)?saved.quality:'high'
     if(saved.gsq_percent)this.plusPercent=saved.gsq_percent
     this.format=saved.profile
     this.sourcePath=saved.source
@@ -201,6 +228,10 @@ export class Workbench {
   }
   runQuant(args,profile,approved){
     const ui=this.ui
+    const scan=profile==='GSQ' && !approved ? {
+      key:this.selectionKey(),quality:this.quality,format:this.format,mixed:!!this.profile?.rco,
+      output:this.outputName(),proceed:false
+    } : null
     const job=this.job=this.launchQuant(args)
     // A resumed export keeps its original name even if it predates quality suffixes.
     const resuming=args[0]==='--resume' || args[0]==='--resume-replace'
@@ -220,6 +251,10 @@ export class Workbench {
       }
       const kept=approved && code===3
       this.jobStatus=code===0?'qDone':kept?'qKept':code===130?'qStop':'qFailed'
+      if(scan && code===0 && !ui.closing){
+        this.jobStatus='qMeasured'
+        this.exportPrompt=scan
+      }
       ui.logs.add(ui.t(this.jobStatus),code===0?'SAVE':kept?'TUI':'ERROR')
       ui.notice=ui.t(this.jobStatus)
       ui.dirty=true
@@ -267,6 +302,15 @@ export class Workbench {
   }
   input(value,key){
     const ui=this.ui
+    if(this.exportPrompt){
+      const prompt=this.exportPrompt
+      if(key.leftArrow || key.upArrow)prompt.proceed=true
+      else if(key.rightArrow || key.downArrow)prompt.proceed=false
+      else if(key.tab)prompt.proceed=!prompt.proceed
+      else if(key.escape || (key.ctrl && value==='c'))this.answerExport(false)
+      else if(key.return)this.answerExport(prompt.proceed)
+      return true
+    }
     if(this.editing){
       if(key.escape || key.ctrl && value==='c')this.editing=false
       else if(key.return){this.filename=this.draft.trim().replace(/\.gguf$/i,'');this.editing=false}

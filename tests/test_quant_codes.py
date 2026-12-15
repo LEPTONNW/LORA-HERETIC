@@ -40,6 +40,10 @@ class CodeTests(TestCase):
         kind = self.gguf.GGMLQuantizationType[fmt]
         width, size = self.gguf.GGML_QUANT_SIZES[kind]
         data = self.rng.integers(0, 256, (shape[0], shape[1]//width, size), dtype=np.uint8)
+        if fmt == "IQ1_M":
+            words = data[...,48:].view("<u2")
+            bits = np.array(.0003,dtype="<f2").view("<u2")
+            words[:] = (words & 0xfff) | ((bits << np.array([12,8,4,0],dtype=np.uint16)) & 0xf000)
         for offset in qb.SCALES[fmt]:
             j = offset % size
             data[..., j:j+2].view("<f2")[:] = .0003

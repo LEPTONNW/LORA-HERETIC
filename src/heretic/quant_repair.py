@@ -381,7 +381,7 @@ def _candidate(raw, kind, original, baseline, h, z, scale, profile):
         weights = importance(h.sqrt() if profile in q.RCO else h)
         data = memoryview(original.bfloat16().cpu().contiguous().view(iq.torch.uint8).numpy()).cast("B")
         return encoder(kind)(data,*original.shape,kind,scale,weights).reshape(raw.shape)
-    if kind.name in ("IQ2_XS","IQ3_XXS"):
+    if kind.name in ("IQ1_S","IQ1_M","IQ2_XXS","IQ2_XS","IQ3_XXS","IQ4_XS"):
         from native31 import candidate
         _, encoded, _ = candidate(original,h.sqrt(),kind,True)
     else:

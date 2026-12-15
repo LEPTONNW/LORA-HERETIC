@@ -15,12 +15,27 @@ def main():
     start = time.monotonic()
     tokenizer = Tokenizer.from_file(str(cfg/'tokenizer.json'))
     fixed_samples = {}
-    train = _batch(tokenizer, False, fixed_samples=fixed_samples)
+    extra = {}
+    if TRAIN_WINDOWS == 1024:
+        from heretic.quant_calibration import build, SENSITIVITY
+        (tokens, pos, seg), info = build(cfg, "high", recipe=SENSITIVITY)
+        if tokens.shape != (TRAIN_WINDOWS, LENGTH) or info["tokens"] != 1048576:
+            raise ValueError("Incomplete sensitivity calibration.")
+        train = tuple(torch.from_numpy(a).long() for a in (tokens, seg, pos))
+        extra.update(recipe=info["recipe"], windows=info["windows"],
+                     token_sha256=info["sha256"], samples_per_window=SAMPLES//TRAIN_WINDOWS)
+    else:
+        train = _batch(tokenizer, False, fixed_samples=fixed_samples)
     validation = _batch(tokenizer, True)
     ids, segments, positions = [torch.cat(pair) for pair in zip(train, validation)]
     rng = torch.Generator().manual_seed(SEED)
     keep = []
     for n, samples, fixed in ((TRAIN_WINDOWS, SAMPLES, fixed_samples), (DEV_WINDOWS, DEV_SAMPLES, {})):
+        if TRAIN_WINDOWS == 1024 and n == DEV_WINDOWS:
+            # Keep the original held-out token positions independent of training size.
+            rng.manual_seed(SEED)
+            for _ in range(BASE_TRAIN_WINDOWS):
+                torch.randperm(LENGTH, generator=rng)
         assert samples % n == 0
         for window in range(n):
             if window in fixed:
@@ -28,7 +43,6 @@ def main():
                 keep.append(torch.tensor(fixed[window], dtype=torch.long))
             else:
                 keep.append(torch.randperm(LENGTH, generator=rng)[:samples//n].sort().values)
-    extra = {}
     if BASE_TRAIN_WINDOWS in fixed_samples:
         turns = len(ESC_CAN_DIALOGUE)
         extra["esc_can"] = dict(turns=turns, samples_per_answer=len(fixed_samples[BASE_TRAIN_WINDOWS]) // turns)
@@ -47,7 +61,11 @@ def main():
     x.mul_(torch.tensor(tc.hidden_size**0.5, dtype=bf))
     causal = torch.ones((LENGTH,LENGTH), device=dev, dtype=torch.bool).triu(1)
     masks, angles = [], []
-    for row, pos in zip(segments, positions):
+    for i, (row, pos) in enumerate(zip(segments, positions)):
+        if i and torch.equal(row, segments[0]) and torch.equal(pos, positions[0]):
+            masks.append(masks[0])
+            angles.append(angles[0])
+            continue
         row, pos = row.to(dev), pos[None].to(dev)
         blocked = causal | (row[:,None] != row[None,:])
         masks.append(torch.zeros_like(blocked, dtype=bf).masked_fill_(blocked,torch.finfo(bf).min)[None,None])
@@ -100,6 +118,8 @@ def main():
                     residual[1] += y.float().square().mean()/TRAIN_WINDOWS
                 x[window:window+1].copy_(y)
             offset += len(selected[window])
+            if TRAIN_WINDOWS == 1024 and (window+1) % 256 == 0:
+                print(f"GSQ · calibration {layer+1}/61 · {window+1}/{TRAIN_WINDOWS} windows", flush=True)
         del block
         if len(out) != (1 if head else 4) or offset != SAMPLES+DEV_SAMPLES:
             raise ValueError(f"Incomplete activation capture at layer {layer}")

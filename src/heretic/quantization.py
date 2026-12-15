@@ -216,7 +216,7 @@ def retain_tokenizer(source):
 
 def work_dir(signature):
     h = hashlib.sha256(signature.encode())
-    h.update(b"gsq31/base-64/v1")
+    h.update(b"gsq31/public-1024/iq2-wide-v1")
     for path in sorted(TOOLS.iterdir()):
         # Allocation and serialization do not change GSQ measurements.
         if path.name not in {"allocate31.py", "export31.py"} and path.suffix in {".py", ".cu", ".jsonl", ".txt"}:
@@ -233,25 +233,26 @@ def work_dir(signature):
             if capture.is_file() and capture.resolve() == capture and plain(capture):
                 info = json.loads(capture.read_bytes())
                 if (info.get("signature") == signature and info.get("sampled_train") == 4096
-                        and info.get("train_tokens") == 65536 and "esc_can" not in info):
+                        and info.get("train_tokens") == 1048576 and "esc_can" not in info):
                     return folder
     return CACHE / key
 
 
 def _capture_work(signature, job):
-    """Only an existing, model-bound checkpoint can address a 65-window cache."""
+    """Pin older 64/65-window captures to their original model-bound job."""
     current = work_dir(signature)
     state = job.state if job else {}
     saved = state.get("identity")
     if not saved:
         if job:
-            state["capture_windows"] = 64
+            state["capture_windows"] = 1024
         return current, False
-    if state.get("capture_windows") == 64:
+    if state.get("capture_windows") == 1024:
         return current, False
+    count = state.get("capture_windows",65)
     key = saved["work"]
     if (saved.get("signature") != signature or not re.fullmatch("[0-9a-f]{64}", key)
-            or key == current.name or state.get("capture_windows",65) != 65):
+            or key == current.name or count not in (64,65)):
         raise ValueError("Invalid legacy sensitivity checkpoint.")
     prior = CACHE / key
     manifest = prior / "capture.json"
@@ -261,13 +262,13 @@ def _capture_work(signature, job):
         if manifest.resolve() != manifest or not manifest.is_file() or not plain(manifest):
             raise ValueError("Invalid legacy capture path.")
         info = json.loads(manifest.read_bytes())
-        if (info.get("signature") != signature or info.get("train_tokens") != 66560
-                or info.get("sampled_train") != 4160 or not info.get("esc_can")):
+        if (info.get("signature") != signature or info.get("train_tokens") != count*1024
+                or info.get("sampled_train") != count*64 or bool(info.get("esc_can")) != (count==65)):
             raise ValueError("Legacy sensitivity data differs from the checkpoint.")
     elif state.get("stage") != "setup":
         raise ValueError("Missing legacy sensitivity manifest.")
-    state["capture_windows"] = 65
-    return prior, True
+    state["capture_windows"] = count
+    return prior, count == 65
 
 
 def allocator_signature():
@@ -282,23 +283,25 @@ def allocator_signature():
 _OLD_SINGLE = "3418e4fc27bac46ddb4a3c9bdc65d920e88c4a4d4ee0be585fd2c9540d1ebae1"
 _FIRST_GROUPED = "d79a9684c0b039ab77b2501d48eb474263eeabb45e117a0324023b9475b35832"
 _GUARDED = "14460b343b4e024a0982eb550fee650877f95c7dbf349f587ef816a1f04c4080"
+_WIDE = "d3649bf57b8a80a5cf9b69480bcb13a397988c81b8d9ede47f680f1bf170a878"
 
 
 def _legacy_allocator(saved, current):
-    return saved == _OLD_SINGLE and current in (_FIRST_GROUPED, _GUARDED)
+    return saved == _OLD_SINGLE and current in (_FIRST_GROUPED, _GUARDED, _WIDE)
 
 
 def _compatible_allocator(saved, current):
-    # The guard only changes the allocator when a new job supplies floors.
+    # Old jobs keep their original capture directory and format grid.
     return (saved == current or _legacy_allocator(saved, current)
-            or (saved == _FIRST_GROUPED and current == _GUARDED))
+            or (saved == _FIRST_GROUPED and current in (_GUARDED, _WIDE))
+            or (saved == _GUARDED and current == _WIDE))
 
 
 def current_plan(path, profile, *, target_bpw=None):
     if not path.is_file():
         return False
     try:
-        from .quant_budget import check_iq2_plan
+        from .quant_budget import WIDE_ORDER, WIDE_PROFILES, check_iq2_plan, check_wide_plan
 
         expected = TARGETS[profile] if target_bpw is None else target_bpw
         plan = json.loads(path.read_bytes())
@@ -306,13 +309,21 @@ def current_plan(path, profile, *, target_bpw=None):
         if not _compatible_allocator(previous, current):
             return False
         layouts = (plan, plan["alternative"]) if "alternative" in plan else (plan,)
+        wide = "iq_formats" in plan
         for layout in layouts:
             if layout["profile"] != profile or layout["target"] != expected:
                 return False
             if len(layout["plan"]) != 411 or not 0 <= expected - layout["payload_bpw"] < .001:
                 return False
+            if wide:
+                if profile not in WIDE_PROFILES or layout["iq_formats"] != list(WIDE_ORDER):
+                    return False
+                check_wide_plan(layout["plan"])
+                for key, floor in layout["projection_floors"].items():
+                    if WIDE_ORDER.index(layout["plan"][key]) < WIDE_ORDER.index(floor):
+                        return False
             if profile == "IQ2_S_M":
-                check_iq2_plan(layout["plan"])
+                check_iq2_plan(layout["plan"], wide=wide)
         return True
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
@@ -479,6 +490,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         from .quant_plus import prepare
         plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
+                      HERETIC_GSQ_WIDE="1" if not job or job.state["capture_windows"]==1024 else "0",
                       HERETIC_GSQ_LEGACY_65="1" if legacy_window else "0",
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))

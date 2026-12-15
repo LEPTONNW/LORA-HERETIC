@@ -2,7 +2,7 @@
 Optimize a nonlinear projection reconstruction proxy under a hard GGUF byte budget.
 """
 from dense31 import *
-from heretic.quant_budget import check_iq2_plan, iq2_floors
+from heretic.quant_budget import check_iq2_plan, iq2_floors, WIDE_ORDER, wide_grid, check_wide_plan
 from heretic.quantization import allocator_signature
 from heretic.quant_rco import retract, sample, update
 from quality_data31 import RCO_STEPS, SEED
@@ -33,6 +33,9 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
         'IQ3_S': original,
         'Q4_K_M': ['Q4_K','Q6_K'],
     }[qt]
+    wide = wide_grid(qt, rows)
+    if wide:
+        T = list(WIDE_ORDER)
     torch.manual_seed(SEED + (search['round_no'] if advanced else 0))
     sizes=np.array([gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType[k]] for k in T])
     cost=(n[:,None]//sizes[:,0])*sizes[:,1]
@@ -78,14 +81,14 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
 
     def objective(decision):
         return losses_by_group(decision).sum()
-    # A tied embedding is shared with the output head. Keep at least Q5_0.
+    # The new IQ profiles protect the tied embedding and output head at Q8_0.
     low=cost[:,0].sum()+fixed
     cap=int((target*nt/8-low)//unit)
     B=(low+cap*unit-fixed)/1.e7
     allow=np.ones_like(inc,dtype=bool)
-    allow[-1,:] = [q in ('Q5_0','Q8_0','Q6_K') for q in T]
+    allow[-1,:] = [q == 'Q8_0' if wide else q in ('Q5_0','Q8_0','Q6_K') for q in T]
     if qt == 'IQ2_S_M':
-        floors = iq2_floors()
+        floors = iq2_floors(wide=wide)
         if not floors.keys() <= set(names):
             raise ValueError("Missing Gemma 4 projection in the IQ2_S_M sensitivity table.")
         for i, name in enumerate(names):
@@ -93,12 +96,13 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
                 allow[i, :T.index(floors[name])] = False
         print(f"RCO · {qt} · {target:g} bpw · 52–59층 최소 정밀도 보호 "
               f"({len(floors)}개 행렬)", flush=True)
-    if advanced and "projection_floors" in search:
-        floors = search["projection_floors"]
+    if wide or (advanced and "projection_floors" in search):
+        floors = search.get("projection_floors") if advanced else None
         if floors is None:
             from heretic.quant_guard import precision_floors
             floors = precision_floors(rows, T, cost, allow, int(target*nt/8)-fixed)
-            search["projection_floors"] = floors
+            if advanced:
+                search["projection_floors"] = floors
         for i, name in enumerate(names):
             if name in floors:
                 allow[i, :T.index(floors[name])] = False
@@ -213,8 +217,10 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
             break
     def describe(choice):
         assignment={k:T[v] for k,v in zip(names,choice)}
+        if wide:
+            check_wide_plan(assignment)
         if qt == 'IQ2_S_M':
-            check_iq2_plan(assignment)
+            check_iq2_plan(assignment, wide=wide)
         size=int(fixed+cost[idxs,choice].sum())
         actual=8*size/nt
         if actual != achieved or not allow[idxs,choice].all():
@@ -223,6 +229,8 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
         weights={k:int(n[choice==j].sum()) for j,k in enumerate(T)}
         weighted=float((development.numpy()[idxs,choice]*n).sum()/n.sum())
         details = dict(group_budgets=grouped.report(labels,n,choice)) if grouped else {}
+        if wide:
+            details.update(iq_formats=T, projection_floors=floors)
         return dict(profile=qt,target=target,payload_bpw=actual,bytes=size,stored_elements=nt,
                     fixed_f32_bytes=fixed,unit_bytes=unit,quantized_matrices=len(R),
                     counts=dict(counts),elements=weights,plan=assignment,

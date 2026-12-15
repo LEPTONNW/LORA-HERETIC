@@ -128,6 +128,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     if mixed and not current_plan(plan_file, profile, target_bpw=target_bpw):
         raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
     plan = json.loads(plan_file.read_bytes()) if mixed else None
+    wide = bool(plan and plan.get("iq_formats"))
     plans = [("balanced" if mixed else "fixed",plan)]
     if mixed and "alternative" in plan:
         plans.append(("development",plan["alternative"]))
@@ -277,7 +278,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     key: row for key, row in {**previous, **search.audit}.items()
                     if result["plan"].get(key) in ("IQ2_S","IQ3_S") and "tile_steps" in row}
             if profile == "IQ2_S_M":
-                floors = check_iq2_plan(result["plan"], gguf=True)
+                floors = check_iq2_plan(result["plan"], gguf=True, wide=wide)
                 result["precision_floor"] = dict(layers=list(range(52,60)), minimum_formats=floors,
                                                  allocator_signature=plan["allocator_signature"])
             eval_started = time.monotonic()
@@ -379,7 +380,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                             result["repair"]["changed_formats"] = {
                                 k:[prior["plan"][k],v] for k,v in result["plan"].items() if prior["plan"][k]!=v}
                         if profile == "IQ2_S_M":
-                            check_iq2_plan(result["plan"], gguf=True)
+                            check_iq2_plan(result["plan"], gguf=True, wide=wide)
                         step_report["selected"] = True
                         if job:
                             state.update(slot=slot, tag=tag, digest=job.seal(winner))
@@ -470,6 +471,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             result["plan_selection"]["search"] = search.summary()
             calibration["rco_steps"] = sum(x.get("steps",0) for x in search.runs)
             print(f"GGUF · {quality_mode} · {search.done} · {len(records)} measurements",flush=True)
+        if wide:
+            result["iq_formats"] = plan["iq_formats"]
+            result["projection_floors"] = plan["projection_floors"]
         if guarded:
             result["projection_floors"] = search.floors
             result["plan_selection"].update(order=["score_asc","kl_asc","p95_asc","top1_desc","mean_hidden_nmse_asc"],

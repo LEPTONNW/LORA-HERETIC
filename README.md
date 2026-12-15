@@ -162,7 +162,7 @@ The quality selector appears for IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S and Q4_K_
 
 **Calibration for new exports.** [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) supplies 75% of the training tokens, [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) supplies 12.5% in Korean, Japanese and Chinese, and [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu) supplies 12.5% in code. The first run downloads samples and caches token IDs in `cache/calibration` for reuse across formats. High Quality+ uses the HQ mix for KL gradients and its own percentage-based FineWeb-Edu schedule for block training.
 
-Sensitivity measurement uses 65,536 tokens and 4,096 training samples. New runs exclude the dedicated ESC/CAN examples from both sensitivity measurement and the mixed training data. The first run without a compatible cache measures sensitivity automatically. Older results remain available. The time targets are estimates.
+All mixed profiles start with the same Fast sensitivity pass over **1,048,576 tokens** (1,024 windows of 1,024 tokens). It measures channel statistics over the full input and samples four positions per window for 4,096 activation samples. RCO reuses the measured errors. Joint block training uses 262,144 tokens in Balanced and 524,288 in High Quality. New runs exclude the dedicated ESC/CAN examples from both sensitivity measurement and the mixed training data. The first run without a compatible cache measures sensitivity automatically. Older results remain available. The time targets are estimates.
 
 To pause a Balanced, High Quality or High Quality+ job, press **C** on tab 5 and confirm. Select **Resume export** on the same tab, choose the saved job with the arrow keys and confirm with Enter. The checkpoint keeps completed candidates, KL optimizer state where applicable and the accepted layer outputs under `cache/quant-resume`. An unfinished unit may run again. Keep the original model and cache in place until the job finishes.
 
@@ -184,7 +184,9 @@ The tool keeps one reusable set of calibration tensors in `cache\gsq31` (about 2
 | IQ3_XS | 3.30 | Q8_0 | 8.50 |
 | IQ3_S | 3.50 | NVFP4 | 4.50 |
 
-**Choosing an IQ2 preset.** `IQ2_S` keeps the original 2.75 bpw allocation. `IQ2_S_M` reserves at least Q5_0 for 12 matrices and IQ3_S for 41 more in layers 52–59. Both use the standard IQ2_S GGUF file type. `IQ2_S_M` is a LORA HERETIC preset recorded in `rco.profile` and the JSON report. To keep both files, select the same source safetensors in tab 5 and export each preset to its own folder under `quantization/`. The 2.75 bpw results below apply only to `IQ2_S`.
+**Mixed precision for IQ2 and IQ3.** The allocator can choose from 11 formats per matrix, from `IQ1_S` and `IQ1_M` through `Q8_0`. It uses the measured error and byte budget to decide where low precision is worthwhile. The tied input embedding and output head stay at `Q8_0`. The GGUF sidecar reports the share of matrix weights in each format under `weight_share_pct`.
+
+**Choosing an IQ2 preset.** `IQ2_S` targets 2.75 bpw. `IQ2_S_M` uses Q8_0 for 12 matrices and at least IQ3_S for 41 more in layers 52–59. Both use the standard IQ2_S GGUF file type. `IQ2_S_M` is a LORA HERETIC preset recorded in `rco.profile` and the JSON report. To keep both files, select the same source safetensors in tab 5 and export each preset to its own folder under `quantization/`. The 2.75 bpw results below were measured with an earlier `IQ2_S` allocation.
 
 Mixed profiles target a bit budget across the text weights. Fixed profiles use the bit rate of their matrix blocks. IQ3_XS is a mixed profile specific to this project. Inspect `plan` in the report for the actual block types.
 

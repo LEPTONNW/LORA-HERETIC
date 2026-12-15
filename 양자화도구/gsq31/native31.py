@@ -9,7 +9,10 @@ from dense31 import QUANT_TOOLS, gguf, np, os, torch
 from heretic.trial_gguf import _encoder
 
 Q = gguf.GGMLQuantizationType
+ISOLATED = (Q.IQ2_XS, Q.IQ3_XXS, Q.IQ1_S, Q.IQ1_M, Q.IQ2_XXS, Q.IQ4_XS)
 EXTRA = (Q.IQ2_XS, Q.IQ3_XXS, Q.Q4_K, Q.Q6_K)
+if os.environ.get("HERETIC_GSQ_WIDE") == "1":
+    EXTRA += (Q.IQ1_S, Q.IQ1_M, Q.IQ2_XXS, Q.Q2_K, Q.IQ4_XS)
 
 
 @lru_cache
@@ -62,7 +65,7 @@ def encode_xs(raw, rows, cols, kind, h):
 
 def candidate(w, h, kind, pack):
     raw = memoryview(w.bfloat16().cpu().contiguous().view(torch.uint8).numpy()).cast("B")
-    if kind in (Q.IQ2_XS, Q.IQ3_XXS):
+    if kind in ISOLATED:
         data = encode_xs(raw, *w.shape, kind, importance(h))
     else:
         data = encoder(kind)(raw, *w.shape, kind, 1, importance(h))

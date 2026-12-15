@@ -134,7 +134,8 @@ def _encoder(gg, q, formats):
     gg.ggml_quantize_init.restype = None
     sizes = {q.NVFP4: (64, 36), q.Q8_0: (32, 34), q.Q6_K: (256, 210), q.Q4_K: (256, 144)}
     # b12977 export-only types selected by llama-quantize --dry-run.
-    for name, size in {"IQ2_XS": 74, "IQ3_S": 110, "IQ3_XXS": 98, "IQ2_S": 82,
+    for name, size in {"IQ1_S": 50, "IQ1_M": 56, "IQ2_XXS": 66, "IQ4_XS": 136,
+                       "IQ2_XS": 74, "IQ3_S": 110, "IQ3_XXS": 98, "IQ2_S": 82,
                        "Q2_K": 84, "Q3_K": 110, "Q5_K": 176}.items():
         if hasattr(q, name):
             sizes[getattr(q, name)] = (256, size)

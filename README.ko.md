@@ -117,6 +117,30 @@ Trial을 적용한 모델로 GGUF를 만들려면 **`5 양자화`에서 방금 �
 2. `가중치 민감도 측정`은 411개 행렬의 출력 오차를 추정하고 비트 배정 계획을 만듭니다. `GGUF로 양자화`를 바로 실행해도 필요한 측정과 배정을 먼저 수행합니다.
 3. `GGUF로 양자화`가 끝나면 `quantization\<형식 폴더>\`에 최종 GGUF와 레이어별 배정·품질 보고서 `.gguf.json`이 함께 저장됩니다.
 
+### GSQ · RCO 양자화 비교표
+
+<p align="center">
+  <a href="docs/images/gsq-rco/ko/full.png"><img src="docs/images/gsq-rco/ko/card.svg" width="48%" alt="GSQ · RCO 양자화 비교표 한국어판 전체 보기"></a>
+  <a href="docs/images/gsq-rco/en/full.png"><img src="docs/images/gsq-rco/en/card.svg" width="48%" alt="Open the full GSQ and RCO quantization comparison in English"></a>
+</p>
+
+<details>
+<summary>주제별 비교표 9장 펼쳐보기</summary>
+
+| 구분 | 한국어 | English |
+| --- | --- | --- |
+| GSQ 1.1 | [양자화 및 코드 최적화](docs/images/gsq-rco/ko/01-gsq-codes.png) | [Quantization and code optimization](docs/images/gsq-rco/en/01-gsq-codes.png) |
+| GSQ 1.2 | [Attention·MLP 및 블록 최적화](docs/images/gsq-rco/ko/02-gsq-blocks.png) | [Attention, MLP and block optimization](docs/images/gsq-rco/en/02-gsq-blocks.png) |
+| GSQ 1.3 | [보정 데이터 및 검증](docs/images/gsq-rco/ko/03-gsq-calibration.png) | [Calibration data and validation](docs/images/gsq-rco/en/03-gsq-calibration.png) |
+| GSQ 1.4 | [메모리 관리 및 실행 방식](docs/images/gsq-rco/ko/04-gsq-memory.png) | [Memory management and execution](docs/images/gsq-rco/en/04-gsq-memory.png) |
+| RCO 2.1 | [최적화 알고리즘](docs/images/gsq-rco/ko/05-rco-algorithm.png) | [Optimization algorithm](docs/images/gsq-rco/en/05-rco-algorithm.png) |
+| RCO 2.2 | [목적함수 및 실제 모델 최적화](docs/images/gsq-rco/ko/06-rco-objectives.png) | [Objectives and full-model optimization](docs/images/gsq-rco/en/06-rco-objectives.png) |
+| RCO 2.3 | [탐색 규모 및 예산 관리](docs/images/gsq-rco/ko/07-rco-budgets.png) | [Search limits and budget management](docs/images/gsq-rco/en/07-rco-budgets.png) |
+| GSQ 3 | [모드별 블록 코드 후보](docs/images/gsq-rco/ko/08-gsq-candidates.png) | [Block code candidates by mode](docs/images/gsq-rco/en/08-gsq-candidates.png) |
+| GSQ · RCO 4 | [모드별 구현과 원논문의 주요 차이](docs/images/gsq-rco/ko/09-paper-comparison.png) | [How the modes compare with the papers](docs/images/gsq-rco/en/09-paper-comparison.png) |
+
+</details>
+
 ### 양자화 품질 선택
 
 LORA HERETIC은 [GSQ](https://arxiv.org/html/2604.18556v3)와 [RCO](https://arxiv.org/html/2605.00649v3)를 참고해 GGUF의 IQ 코드 묶음과 실제 블록 크기에 맞춘 혼합 정밀도 양자화를 구현했습니다. 아래 시간은 RTX 5090 Laptop에서 Gemma 4 31B 한 종류를 내보낼 때의 **설계 목표**입니다. 균형과 고품질의 실제 소요 시간과 성능은 아직 측정하지 않았습니다.

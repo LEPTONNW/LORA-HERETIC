@@ -115,6 +115,30 @@ To keep the ARA changes, open **5 Quantize** and **choose the merged model you j
 2. **Measure weight sensitivity** estimates output errors for 411 matrices and prepares the allocation plan. You can also go straight to **Export GGUF**, which runs the necessary measurements first.
 3. **Export GGUF** writes the final file and its `.gguf.json` report to `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
 
+### GSQ and RCO quantization charts
+
+<p align="center">
+  <a href="docs/images/gsq-rco/en/full.png"><img src="docs/images/gsq-rco/en/card.svg" width="48%" alt="Open the full GSQ and RCO quantization comparison in English"></a>
+  <a href="docs/images/gsq-rco/ko/full.png"><img src="docs/images/gsq-rco/ko/card.svg" width="48%" alt="GSQ · RCO 양자화 비교표 한국어판 전체 보기"></a>
+</p>
+
+<details>
+<summary>Browse the 9 individual charts by topic</summary>
+
+| Section | English | 한국어 |
+| --- | --- | --- |
+| GSQ 1.1 | [Quantization and code optimization](docs/images/gsq-rco/en/01-gsq-codes.png) | [양자화 및 코드 최적화](docs/images/gsq-rco/ko/01-gsq-codes.png) |
+| GSQ 1.2 | [Attention, MLP and block optimization](docs/images/gsq-rco/en/02-gsq-blocks.png) | [Attention·MLP 및 블록 최적화](docs/images/gsq-rco/ko/02-gsq-blocks.png) |
+| GSQ 1.3 | [Calibration data and validation](docs/images/gsq-rco/en/03-gsq-calibration.png) | [보정 데이터 및 검증](docs/images/gsq-rco/ko/03-gsq-calibration.png) |
+| GSQ 1.4 | [Memory management and execution](docs/images/gsq-rco/en/04-gsq-memory.png) | [메모리 관리 및 실행 방식](docs/images/gsq-rco/ko/04-gsq-memory.png) |
+| RCO 2.1 | [Optimization algorithm](docs/images/gsq-rco/en/05-rco-algorithm.png) | [최적화 알고리즘](docs/images/gsq-rco/ko/05-rco-algorithm.png) |
+| RCO 2.2 | [Objectives and full-model optimization](docs/images/gsq-rco/en/06-rco-objectives.png) | [목적함수 및 실제 모델 최적화](docs/images/gsq-rco/ko/06-rco-objectives.png) |
+| RCO 2.3 | [Search limits and budget management](docs/images/gsq-rco/en/07-rco-budgets.png) | [탐색 규모 및 예산 관리](docs/images/gsq-rco/ko/07-rco-budgets.png) |
+| GSQ 3 | [Block code candidates by mode](docs/images/gsq-rco/en/08-gsq-candidates.png) | [모드별 블록 코드 후보](docs/images/gsq-rco/ko/08-gsq-candidates.png) |
+| GSQ · RCO 4 | [How the modes compare with the papers](docs/images/gsq-rco/en/09-paper-comparison.png) | [모드별 구현과 원논문의 주요 차이](docs/images/gsq-rco/ko/09-paper-comparison.png) |
+
+</details>
+
 ### Quality presets
 
 LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. It adapts [GSQ](https://arxiv.org/html/2604.18556v3) to legal IQ code groups and [RCO](https://arxiv.org/html/2605.00649v3) to GGML block sizes. The table gives planning targets for a single Gemma 4 31B export on an RTX 5090 Laptop. The two new presets still need full-model timing and quality benchmarks.

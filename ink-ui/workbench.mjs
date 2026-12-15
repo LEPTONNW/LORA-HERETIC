@@ -10,6 +10,8 @@ const local='http://127.0.0.1:18761'
 const qualitySuffix={fast:'Fast',balanced:'Balance',high:'HQ',high_plus:'Ultra'}
 const baseName=name=>name.replace(/(?:-(?:Fast|Balance|HQ|Ultra))+$/i,'')
 
+export const formatBpw=value=>value.toFixed(4).replace(/(\.\d{2})0+$/,'$1').replace(/(\.\d{3})0$/,'$1')
+
 export class Workbench {
   constructor(ui,python,options) {
     this.ui=ui
@@ -79,12 +81,12 @@ export class Workbench {
     }
   }
   get quality(){return this.profile?.rco?this.selectedQuality:'fast'}
-  get qualityRow(){return 5}
+  get qualityRow(){return 6}
   resumeIndex=0
   get checkpoints(){return this.ui.stats.quantResume || []}
   get checkpoint(){return this.checkpoints[this.resumeIndex] || this.checkpoints[0]}
   get quantRows(){
-    const rows=[0,1,2,3,4]
+    const rows=[0,1,2,3,4,5]
     if(this.profile?.rco)rows.splice(2,0,this.qualityRow)
     if(this.checkpoint && !this.job)rows.unshift(7)
     return rows
@@ -98,6 +100,7 @@ export class Workbench {
   pending=''
   confirming=''
   editing=false
+  jobBpw=null
   job=null
   jobStatus=''
   detail=''
@@ -110,11 +113,20 @@ export class Workbench {
   get repair(){return this.source?.id ? this.source : null}
   get name(){
     return this.filename || (this.repair ?
-      Array.from(baseName(this.repair.name)).slice(0,110).join('')+'-R'+this.repair.id.slice(0,8) : this.source?.name || '')
+      Array.from(baseName(this.repair.name)).slice(0,100).join('')+'-R'+this.repair.id.slice(0,8) : this.source?.name || '')
   }
-  outputName(){
+  get enteredBpw(){
+    const limits=this.profile?.bpwRange
+    const text=this.draft?.trim() || ''
+    if(!limits || !/^[0-9]+(?:\.[0-9]{1,4})?$/.test(text))return null
+    const n=Number(text)
+    return n>0 && n<9 && n>=limits[0] && n<=limits[1] ? n : null
+  }
+  outputName(bpw=null){
     if(!this.name)return ''
-    const suffix='-'+qualitySuffix[this.quality]
+    if(bpw==null && this.repair)bpw=this.profile?.bpw
+    const bits=bpw!=null && !this.filename?'-'+formatBpw(bpw)+'bpw':''
+    const suffix=bits+'-'+qualitySuffix[this.quality]
     const stem=Array.from(baseName(this.name)).slice(0,128-suffix.length).join('')
     return baseName(stem)+suffix
   }
@@ -159,29 +171,29 @@ export class Workbench {
     child.stdin.on('error',()=>{})
     if(quant)child.once('error',error=>this.ui.logs.add(error.message,'ERROR'))
   }
-  confirmRepair(file,fresh=false,percent=null){
+  confirmRepair(file,targetBpw=null,fresh=false,percent=null){
     if(this.job || this.preparing || !file?.receipt)return
     if(this.sourcePath!==file.folder)this.filename=''
     this.sourcePath=file.folder
     this.format=file.profile
     this.ui.setTab(4)
-    this.qIndex=4
+    this.qIndex=targetBpw==null?4:5
     if(this.quality==='high_plus' && percent==null){
-      this.configurePlus(p=>this.confirmRepair(file,fresh,p))
+      this.configurePlus(p=>this.confirmRepair(file,targetBpw,fresh,p))
       return
     }
-    this.approval={...file,fresh,percent,quality:this.quality,output:this.outputName()}
+    this.approval={...file,fresh,percent,quality:this.quality,targetBpw,output:this.outputName(targetBpw)}
     this.confirming='repair'
   }
   launchQuant(args){
     return spawn(this.python,['-u','-m','heretic.quantization',...args],this.options)
   }
-  async quant(measure,approved=null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null){
+  async quant(measure,approved=null,targetBpw=approved?.targetBpw ?? null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null){
     if(this.preparing || this.job || this.exportPrompt)return
     const source=this.source, selection=this.selectionKey()
     const plus=!measure && this.quality==='high_plus'
     if(plus && percent==null && !approved && !this.repair && source){
-      this.configurePlus(p=>this.quant(false,null,fresh,p))
+      this.configurePlus(p=>this.quant(false,null,targetBpw,fresh,p))
       return
     }
     this.preparing=true
@@ -191,23 +203,26 @@ export class Workbench {
     if(ui.closing)return
     if(this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
     if(selection!==this.selectionKey()){ui.notice=ui.t(measure?'qMissing':'qSelectionChanged');ui.dirty=true;return}
-    const output=measure?this.name:this.outputName()
+    const output=measure?this.name:this.outputName(targetBpw)
     if(!this.source || !this.profile || this.repair && !approved ||
         plus!==(!measure && this.quality==='high_plus') ||
         plus && (!Number.isInteger(percent) || percent<1 || percent>100 ||
                  source?.folder!==this.source.folder || source.name!==this.source.name) ||
         fresh && (source?.folder!==this.source.folder || source.name!==this.source.name) ||
-        approved && (approved.id!==this.repair?.id || approved.receipt!==this.repair?.receipt ||
-          approved.quality!==this.quality || approved.output!==output || approved.profile!==this.format)){
+        approved && (!['separate','replace'].includes(approved.mode) ||
+          approved.id!==this.repair?.id || approved.receipt!==this.repair?.receipt ||
+          approved.quality!==this.quality || approved.output!==output || approved.profile!==this.format || approved.targetBpw!==targetBpw)){
       ui.notice=ui.t('qMissing');ui.dirty=true;return
     }
     const profile=measure?'GSQ':this.profile.profile
-    const args=approved?['--replace-approved',approved.id,approved.receipt,approved.output]:
+    const separate=approved?.mode==='separate'
+    const args=approved?[separate?'--save-separate':'--replace-approved',approved.id,approved.receipt,approved.output]:
       [this.source.folder,profile,output]
+    if(targetBpw!=null)args.unshift('--bpw',formatBpw(targetBpw))
     if(fresh)args.unshift('--fresh-measurements')
     if(plus)args.unshift('--gsq-percent',String(percent))
     if(!measure && this.quality!=='fast')args.unshift('--quality',this.quality)
-    return this.runQuant(args,profile,approved)
+    return this.runQuant(args,profile,approved,targetBpw,separate)
   }
   async resume(saved){
     if(!saved || this.job || this.preparing)return
@@ -224,9 +239,9 @@ export class Workbench {
     this.filename=saved.name
     this.qIndex=4
     this.runQuant([saved.replace?'--resume-replace':'--resume',saved.id],saved.profile,
-      saved.replace?saved:null)
+      saved.replace?saved:null,null,false)
   }
-  runQuant(args,profile,approved){
+  runQuant(args,profile,approved,targetBpw,separate){
     const ui=this.ui
     const scan=profile==='GSQ' && !approved ? {
       key:this.selectionKey(),quality:this.quality,format:this.format,mixed:!!this.profile?.rco,
@@ -237,20 +252,21 @@ export class Workbench {
     const resuming=args[0]==='--resume' || args[0]==='--resume-replace'
     this.jobOutput=profile==='GSQ'?'':resuming?this.filename:args.at(-1)
     this.jobStatus='toolWorking'
-    this.detail=profile+' · '+this.sourcePath
+    this.jobBpw=targetBpw
+    this.detail=profile+(targetBpw==null?'':' · '+formatBpw(targetBpw)+' bpw')+' · '+this.sourcePath
     this.since=Date.now()
     ui.logs.add(this.detail,'STAGE')
     this.log(job,true)
     job.once('close',code=>{
       this.job=null
       this.confirming=''
-      if(approved && code===0){
+      if(approved && !separate && code===0){
         this.sourcePath=''
         this.filename=''
         if(this.fileId===approved.id)this.fileId=''
       }
-      const kept=approved && code===3
-      this.jobStatus=code===0?'qDone':kept?'qKept':code===130?'qStop':'qFailed'
+      const kept=approved && !separate && code===3
+      this.jobStatus=code===0?(separate?'qSavedSeparate':'qDone'):kept?'qKept':code===130?'qStop':'qFailed'
       if(scan && code===0 && !ui.closing){
         this.jobStatus='qMeasured'
         this.exportPrompt=scan
@@ -263,12 +279,25 @@ export class Workbench {
   launchWeb(args){
     return spawn('powershell.exe',args,this.options)
   }
-  async web(action,trial){
+  web(action,trial){
     const ui=this.ui
-    if(this.pending || ui.openingChat)return
+    if(this.pending || ui.openingChat || ui.closing)return
     if(this.server.other){ui.notice=ui.t('chatOther');return}
     if(action==='open' && !trial && this.fileId && !this.file){ui.notice=ui.t('qMissing');return}
+    return this.webTask=this.runWeb(action,trial)
+  }
+  async stopForExit(){
+    // A pending start or browser launch may not have bound the port yet.
+    // The launcher checks live project identity even if the last poll was stale.
+    const stopping=this.pending==='stop'
+    const completed=await this.webTask
+    if(stopping && completed)return true
+    return this.runWeb('quit')
+  }
+  async runWeb(action,trial){
+    const ui=this.ui
     const args=['-NoProfile','-ExecutionPolicy','Bypass','-File',join(this.options.cwd,'trial-chat','start.ps1')]
+    if(action==='quit')args.push('-StopServer','-OnTuiExit')
     if(action==='stop')args.push('-StopServer')
     if(action==='start')args.push('-NoBrowser')
     if(action==='open'){
@@ -295,10 +324,12 @@ export class Workbench {
       this.pending=''
       ui.openingChat=false
     }
+    if(ui.closing || action==='quit')return code===0
     ui.notice=code!==0?ui.t('qFailed'):action==='stop'?ui.t('chatIdle'):action==='start'?ui.t('chatAlive'):
       trial?ui.t('chatOpened',trial):ui.t('webChat')+' · '+local
     ui.dirty=true
     await this.refresh()
+    return code===0
   }
   input(value,key){
     const ui=this.ui
@@ -313,6 +344,13 @@ export class Workbench {
     }
     if(this.editing){
       if(key.escape || key.ctrl && value==='c')this.editing=false
+      else if(key.return && this.editing==='bpw'){
+        const bpw=this.enteredBpw
+        if(bpw===null){ui.notice=ui.t('qBpwInvalid');return true}
+        this.editing=false
+        if(this.repair)this.confirmRepair(this.repair,bpw)
+        else this.quant(false,null,bpw)
+      }
       else if(key.return){this.filename=this.draft.trim().replace(/\.gguf$/i,'');this.editing=false}
       else if(key.backspace)this.draft=Array.from(this.draft).slice(0,-1).join('')
       else if(key.ctrl && value==='u')this.draft=''
@@ -331,8 +369,8 @@ export class Workbench {
           if(!this.source || source.folder!==this.source.folder || source.name!==this.source.name ||
              source.id!==this.source.id || source.receipt!==this.source.receipt){
             ui.notice=ui.t('qMissing')
-          }else if(this.repair)this.confirmRepair(this.repair,fresh)
-          else this.quant(true,null,fresh)
+          }else if(this.repair)this.confirmRepair(this.repair,null,fresh)
+          else this.quant(true,null,null,fresh)
         }
         return true
       }
@@ -342,9 +380,10 @@ export class Workbench {
         return true
       }
       if(this.confirming==='repair'){
-        if(value.toLowerCase()==='y' && !key.ctrl && !key.meta){
+        const action=value.toLowerCase()
+        if((action==='s' || action==='y') && !key.ctrl && !key.meta){
           this.confirming=''
-          this.quant(false,this.approval)
+          this.quant(false,{...this.approval,mode:action==='s'?'separate':'replace'})
         }else if(key.escape || value.toLowerCase()==='n' || key.ctrl && value==='c')this.confirming=''
         return true
       }
@@ -396,6 +435,12 @@ export class Workbench {
         this.detail=this.jobStatus=''
       }
       if(i===2 && key.return){this.draft=baseName(this.outputName());this.editing=true}
+      if(i===5 && key.return){
+        if(!this.source || !this.profile){ui.notice=ui.t('qMissing');return true}
+        if(!this.profile.bpwRange){ui.notice=ui.t('qBpwFixed');return true}
+        this.draft=''
+        this.editing='bpw'
+      }
       if(i===3 && key.return){
         if(!this.source || !this.profile){ui.notice=ui.t('qMissing');return true}
         this.measurement={source:{...this.source},fresh:false}

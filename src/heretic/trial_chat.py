@@ -36,6 +36,30 @@ def thought_loop(tokens):
     return 0
 
 
+def answer_loop(tokens, pieces):
+    """Locate a repeated word-bearing suffix without matching code indentation or table rules."""
+    for period in range(1, min(32, len(tokens) // 6) + 1):
+        if tokens[-1] != tokens[-1-period]:
+            continue
+        window = max(6, (16 + period - 1) // period) * period
+        if len(tokens) < window or tokens[-window:-period] != tokens[-window+period:]:
+            continue
+        pattern = b"".join(pieces[-period:]).decode("utf-8", "ignore")
+        if not any(c.isalpha() for c in pattern):
+            continue
+        if re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|\\x[0-9a-fA-F]{2}|[\d,\s])+",
+                        pattern.strip()):
+            continue
+        start = len(tokens) - window
+        while start and tokens[start-1] == tokens[start-1+period]:
+            start -= 1
+        # A token boundary can be in the middle of a UTF-8 code point.
+        while start and pieces[start] and (pieces[start][0] & 0xC0) == 0x80:
+            start -= 1
+        return start, period
+    return None
+
+
 def catalog():
     from .quantization import models
     from .trial_runtime import iq_prefill_available
@@ -347,6 +371,7 @@ class Engine:
     def request(self, action, **payload):
         child = self.decoder
         streamed = False
+        occurrences = None
         summary = [] if payload.get("summarize") else None
         last_count = 0
         try:
@@ -361,7 +386,10 @@ class Engine:
                         raise DecoderMemoryError(event["text"])
                     raise RuntimeError(event["text"])
                 if summary is not None:
-                    if event["type"] == "delta":
+                    if event["type"] == "loop" and event.get("channel") == "answer":
+                        summary[:] = [event["prefix"]]
+                        last_count = event["answers"]
+                    elif event["type"] == "delta":
                         summary.append(event["text"])
                         if event["answers"] - last_count >= 32:
                             last_count = event["answers"]
@@ -375,10 +403,13 @@ class Engine:
                     streamed = True
                 if event["type"] == "loop" and self.identity and self.identity[0] == "gguf":
                     from .quantization import record_loop
-                    try:
-                        event["recurrences"] = record_loop(self.identity[1], self.activation)
-                    except (OSError, ValueError) as exc:
-                        print(f"[chat] loop counter unavailable: {exc}", file=sys.stderr, flush=True)
+                    if occurrences is None:
+                        try:
+                            occurrences = record_loop(self.identity[1], self.activation)
+                        except (OSError, ValueError) as exc:
+                            occurrences = 0
+                            print(f"[chat] loop counter unavailable: {exc}", file=sys.stderr, flush=True)
+                    event["recurrences"] = occurrences
                 kind = event.pop("type")
                 emit(kind, **event)
                 if kind == "done":
@@ -630,27 +661,31 @@ class Decoder:
             raise ValueError("요청한 Trial과 적재된 가중치가 다릅니다.")
         tokens, budget = req["tokens"], req["budget"]
         self.begin, self.end = req["begin"], req["end"]
-        lib, ctx = self.lib, self.ctx
-        lib.llama_memory_clear(lib.llama_get_memory(ctx), True)
+        lib = self.lib
         with ExitStack() as stack:
             batch = lib.llama_batch_init(512, 0, 1)
             stack.callback(lib.llama_batch_free, batch)
             chain = stack.enter_context(sampler(lib, self.config))
-            start, pos = time.monotonic(), 0
-            emit("status", text=f"프리필 · {len(tokens):,} tokens", used=len(tokens), context=self.width)
-            reported = start
-            while pos < len(tokens):
-                pos = self.decode(batch, tokens[pos:pos+512], pos, pos+512 >= len(tokens))
-                now = time.monotonic()
-                if now - reported >= 1:
-                    emit("status", text=f"프리필 · {pos:,}/{len(tokens):,} · {pos/(now-start):.1f} tok/s",
-                         used=pos, context=self.width)
-                    reported = now
-            prefill = time.monotonic() - start
-            emit("prefill", count=pos, rate=round(pos/max(prefill, .001), 1), budget=budget)
-            self.stream(batch, chain, pos, budget, req["max_output"])
+            pos = self.prefill(batch, tokens, budget)
+            self.stream(batch, chain, pos, budget, req["max_output"], prompt=tokens)
 
-    def stream(self, batch, chain, pos, budget, max_output=ANSWER):
+    def prefill(self, batch, tokens, budget):
+        self.lib.llama_memory_clear(self.lib.llama_get_memory(self.ctx), True)
+        start, pos = time.monotonic(), 0
+        emit("status", text=f"프리필 · {len(tokens):,} tokens", used=len(tokens), context=self.width)
+        reported = start
+        while pos < len(tokens):
+            pos = self.decode(batch, tokens[pos:pos+512], pos, pos+512 >= len(tokens))
+            now = time.monotonic()
+            if now - reported >= 1:
+                emit("status", text=f"프리필 · {pos:,}/{len(tokens):,} · {pos/(now-start):.1f} tok/s",
+                     used=pos, context=self.width)
+                reported = now
+        prefill = time.monotonic() - start
+        emit("prefill", count=pos, rate=round(pos/max(prefill, .001), 1), budget=budget)
+        return pos
+
+    def stream(self, batch, chain, pos, budget, max_output=ANSWER, *, prompt=()):
         lib, ctx = self.lib, self.ctx
         begin, end = self.begin, self.end
         eos = set(self.config["eos_token_id"])
@@ -662,21 +697,25 @@ class Decoder:
         buf = C.create_string_buffer(4096)
         thinking = bool(budget)
         recent = []
+        thought_tokens = []
+        answer_tokens, answer_pieces = [], []
+        retry_start = None
+        discarded = 0
         thoughts = answers = 0
         first = last = None
         text = reasoning = ""
         reason = "stop"
 
-        def piece(token, decoder):
+        def raw_piece(token):
             size = lib.llama_token_to_piece(self.vocab, token, buf, len(buf), 0, False)
             if size < 0:
                 raise RuntimeError("토큰 디코딩 실패")
-            return decoder.decode(buf.raw[:size])
+            return buf.raw[:size]
 
         def flush():
             nonlocal last, text, reasoning
             last = time.monotonic()
-            n = answers + thoughts
+            n = answers + thoughts + discarded
             rate = round((n-1) / max(.001, last-first), 1) if n>1 else 0
             emit("delta", text=text, reasoning=reasoning, rate=rate, answers=answers,
                  thoughts=thoughts, thinking=thinking, used=pos, context=self.width)
@@ -699,17 +738,53 @@ class Decoder:
                     reasoning += thought_pending.decode(b"", final=True)
                     thinking = False
                     pos = self.decode(batch, [end], pos)
+                    thought_tokens.append(end)
                     flush()
                     if loop:
                         emit("loop", period=loop, thoughts=thoughts)
                     continue
-                reasoning += piece(token, thought_pending)
+                thought_tokens.append(token)
+                reasoning += thought_pending.decode(raw_piece(token))
                 thoughts += 1
             elif stop or token in (begin, end):
+                if answers == retry_start:
+                    reason = "repetition"
                 break
             else:
-                text += piece(token, pending)
+                raw = raw_piece(token)
+                answer_tokens.append(token)
+                answer_pieces.append(raw)
                 answers += 1
+                repeated = answer_loop(answer_tokens, answer_pieces)
+                if repeated:
+                    start, period = repeated
+                    blocked = answer_tokens[start]
+                    discarded += answers - start
+                    del answer_tokens[start:]
+                    del answer_pieces[start:]
+                    answers = start
+                    text = ""
+                    pending.reset()
+                    prefix = b"".join(answer_pieces).decode("utf-8", "replace")
+                    retry = retry_start is None and bool(prompt)
+                    pos = len(prompt) + len(thought_tokens) + answers
+                    emit("loop", channel="answer", retry=retry, period=period, prefix=prefix,
+                         answers=answers, thoughts=thoughts, used=pos, context=self.width)
+                    if not retry:
+                        reason = "repetition"
+                        break
+                    retry_start = start
+                    # Replay valid tokens once. Sliding attention can already have
+                    # evicted KV rows that would be needed for a simple rewind.
+                    pos = self.prefill(batch, [*prompt, *thought_tokens, *answer_tokens], budget)
+                    # This sampler is stateless apart from its RNG. Exclude only the
+                    # first token of the rejected continuation for this one draw.
+                    logits = lib.llama_get_logits_ith(ctx, -1)
+                    if not logits or not 0 <= blocked < lib.llama_vocab_n_tokens(self.vocab):
+                        raise RuntimeError("반복 복구를 위한 출력 분포를 확인할 수 없습니다.")
+                    logits[blocked] = -float("inf")
+                    continue
+                text += pending.decode(raw)
             if last is None or now-last >= .06:
                 flush()
             pos = self.decode(batch, [token], pos)
@@ -719,7 +794,7 @@ class Decoder:
             reasoning += thought_pending.decode(b"", final=True)
         text += pending.decode(b"", final=True)
         flush()
-        if not answers:
+        if not answers and reason != "repetition":
             raise RuntimeError("모델이 답변 없이 종료되었습니다. Thinking 단계를 낮춰 다시 시도해 주세요.")
         emit("done", trial=self.selected, reason=reason, context=self.width, kv=self.kv, used=pos,
              activation=self.activation, gpuLayers=self.gpu_layers, cpuLayers=61 - self.gpu_layers)

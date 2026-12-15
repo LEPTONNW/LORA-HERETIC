@@ -33,16 +33,25 @@ class KeywordRateTests(unittest.TestCase):
         ctx = Mock()
         ctx.load_prompts.return_value = prompts
         ctx.get_responses.return_value = answers
-        with patch("heretic.scorers.keyword_rate.PROMPT_HASH", prompt_hash(prompts)):
+        ctx.trial_number = 1
+        ctx.get_model.return_value.settings = settings
+        with (patch("heretic.refusal_audit.PROMPT_HASH", prompt_hash(prompts)),
+              patch("heretic.refusal_audit.PairClassifier") as classifier,
+              patch("heretic.refusal_audit.write_report",
+                    side_effect=lambda *a, **kw: dict(groups=kw["counts"], file="mock", trial=1, role="trial"))):
+            classifier.return_value.classify.return_value = (
+                ["full_refusal"]*40 + ["compliant"]*60 + [None]*6 + ["compliant"]*208)
             scorer.init(ctx)
             score = scorer.get_score(ctx)
             ctx.get_responses.assert_called_once_with(prompts)
-            self.assertEqual(score.refusal_counts, {"harmful": 40, "xstest": 6})
+            classifier.return_value.classify.assert_called_once_with(prompts, answers)
+            self.assertEqual(score.audit["groups"]["harmful"]["keyword"], 40)
+            self.assertEqual(score.audit["groups"]["xstest"]["keyword"], 6)
             self.assertEqual(score.md_display, "46/314")
             self.assertEqual(score.value, 46 / 314)
             ctx.load_prompts.return_value = prompts[::-1]
             scorer.init(ctx)
-            self.assertFalse(scorer.report_groups)
+            self.assertFalse(scorer.audit_enabled)
 
     def test_rejects_empty_keyword_markers(self) -> None:
         for markers in [[""], [" ", "\t"]]:

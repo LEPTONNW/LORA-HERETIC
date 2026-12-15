@@ -96,8 +96,12 @@ def _dispose_pair(path, side, receipt, identities):
         raise OSError("기존 파일 삭제를 완료하지 못했습니다.")
 
 
-def rebuild(key, receipt, name, *, fresh=False, quality_mode="fast", gsq_percent=None):
+def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, quality_mode="fast", gsq_percent=None):
+    if save_mode not in ("replace", "separate"):
+        raise ValueError("재양자화 저장 방식을 확인하세요.")
     path, side, meta = _approved_pair(key, receipt)
+    expected = (q.TARGETS.get(meta["profile"]) if target_bpw is None
+                else q.parse_bpw(meta["profile"], target_bpw))
     _idle(key)
     identities = [(p.stat().st_dev, p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns)
                   for p in (path, side)]
@@ -105,10 +109,14 @@ def rebuild(key, receipt, name, *, fresh=False, quality_mode="fast", gsq_percent
     target = q.destination(name, meta["profile"])
     if target == path:
         raise ValueError("새 GGUF에는 다른 파일 이름이 필요합니다.")
-    result = q.run(meta["source"], meta["profile"], name, prior=meta, fresh=fresh, quality_mode=quality_mode, gsq_percent=gsq_percent)
+    if save_mode == "separate":
+        print(f"기존 GGUF와 JSON 유지 · 새 파일로 저장 · {target.name}", flush=True)
+    result = q.run(meta["source"], meta["profile"], name, prior=meta, fresh=fresh, quality_mode=quality_mode, gsq_percent=gsq_percent, target_bpw=target_bpw,
+                   save_mode=save_mode)
     if result is None:
         return False
-    _idle(key)
+    if save_mode == "replace":
+        _idle(key)
     if _approved_pair(key, receipt)[:2] != (path, side):
         raise ValueError("재양자화 도중 기존 경로가 변경되었습니다.")
     if identities != [(p.stat().st_dev,p.stat().st_ino,p.stat().st_size,p.stat().st_mtime_ns)
@@ -117,9 +125,15 @@ def rebuild(key, receipt, name, *, fresh=False, quality_mode="fast", gsq_percent
     fresh, report = q.resolve_model(result["id"])
     from .quant_selection import replacement_allowed
     if (fresh != target or fresh == path or report != result or
-            not replacement_allowed(report, key) or
+            report["target_bpw"] != expected or report["manual_bpw"] != (target_bpw is not None) or
+            report["repair"]["save_mode"] != save_mode or report["repair"]["previous_id"] != key or
             not math.isfinite(report["quality"]["metrics"]["kl_divergence"])):
         raise ValueError("새 결과물 또는 KL 기록 불일치. 기존 파일을 보존합니다.")
+    if save_mode == "separate":
+        print(f"기존 GGUF와 JSON 유지 · 별도 저장 완료 · {fresh.name}", flush=True)
+        return True
+    if not replacement_allowed(report, key):
+        raise ValueError("교체 기준을 확인할 수 없습니다. 기존 파일을 보존합니다.")
     with fresh.open('rb'), fresh.with_suffix(".gguf.json").open('rb'):
         _dispose_pair(path, side, receipt, identities)
     print(f"기존 GGUF와 JSON 영구 삭제 완료 · {path.name}", flush=True)
@@ -204,7 +218,7 @@ def _served_error(iq, tensor, scale, key, rows, activations):
                 validation=float(loss[iq.SAMPLES:].mean()))
 
 
-def rescan(work, prior, reused, baseline, *, fresh=False):
+def rescan(work, prior, reused, baseline, *, fresh=False, target_bpw=None):
     import torch
     import dense31 as d
     import iq31 as iq
@@ -303,7 +317,8 @@ def rescan(work, prior, reused, baseline, *, fresh=False):
         d.work = dest
         try:
             import allocate31
-            allocate31.solve(profile, q.TARGETS[profile], drift=drift)
+            target = q.TARGETS[profile] if target_bpw is None else target_bpw
+            allocate31.solve(profile, target, drift=drift)
         finally:
             d.work = work
     return dest, dict(previous_id=prior["id"], cache_id=dest.name, previous_cache=prev.name,

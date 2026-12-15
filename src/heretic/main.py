@@ -791,7 +791,9 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         print(f"* {trial_format} setup unloaded. Keeping the temporary file for trials. Loading BF16 cache...")
         model.layer_stream.populate_cache()
 
-    evaluator = Evaluator(settings, model, defer_baseline=use_quantized)
+    # A finished study can enter the results menu without regenerating any answers.
+    evaluator = Evaluator(settings, model, defer_baseline=layerwise_job)
+    refusal_scorer = evaluator.refusal_scorer() if layerwise_job else None
 
     if settings.evaluate_model is not None:
         print()
@@ -880,7 +882,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         modifier.modify_model(ctx, parameters)
         print("* Evaluating...")
         send("phase", text="거부율 평가   ·   314문항")
-        scores = evaluator.get_scores()
+        scores = evaluator.get_scores(trial_number=trial_index)
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
@@ -964,25 +966,39 @@ def _run(trial_files: ExitStack, leases: ExitStack):
             return model.layer_stream.text_weights(selected_text())
         return nullcontext()
 
-    def optimize_pending(count: int) -> None:
-        nonlocal start_time, trial_base, restored_entries
-        if count <= 0:
+    def prepare_search_baseline(engine):
+        if not layerwise_job:
             return
+        # Extra trials and reviews can run after a LoRA has been selected.
+        if engine is not None:
+            engine.baseline = True
+        adapter_context = nullcontext() if engine is not None else model.model.disable_adapter()
+        with adapter_context:
+            evaluator.prepare_baseline()
+        study.set_user_attr("layer_baselines", model.layer_stream.baseline_scores)
+        if engine is not None:
+            engine.baseline = False
+
+    def evaluation_session():
+        nonlocal trial_base, restored_entries
         restored_files.close()
         restored_entries = None
+        if layerwise_job:
+            model.layer_stream.populate_cache()
         if use_quantized:
             from .trial_engine import temporary_base, trial_session
 
             if trial_base is None:
                 trial_base = trial_files.enter_context(temporary_base(model, study))
-            session = trial_session(model, trial_base)
-        else:
-            session = nullcontext()
-        with session as engine:
-            if engine is not None:
-                evaluator.prepare_baseline()
-                study.set_user_attr("layer_baselines", model.layer_stream.baseline_scores)
-                engine.baseline = False
+            return trial_session(model, trial_base)
+        return nullcontext()
+
+    def optimize_pending(count: int) -> None:
+        nonlocal start_time, trial_base
+        if count <= 0:
+            return
+        with evaluation_session() as engine:
+            prepare_search_baseline(engine)
             start_time = time.perf_counter()
             try:
                 study.optimize(objective_wrapper, n_trials=count,
@@ -991,6 +1007,28 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                 trial_files.close()
                 trial_base = None
                 raise
+
+    def run_review(selected, saved_folder=None):
+        nonlocal trial_base, restored_entries
+        from .trial_review import review, review_saved
+
+        if refusal_scorer is None:
+            raise ValueError("The ordered 314-prompt layerwise study is required.")
+        try:
+            if saved_folder is None:
+                with evaluation_session() as engine:
+                    prepare_search_baseline(engine)
+                    record = review(refusal_scorer, model, selected, engine=engine)
+            else:
+                restored_files.close()
+                restored_entries = None
+                digest = study.user_attrs.get("trial_base_sha256") if use_quantized else None
+                record = review_saved(refusal_scorer, model, selected, saved_folder, digest)
+        finally:
+            trial_files.close()
+            trial_base = None
+        # Preserve historical objectives, the Pareto front and the trial budget.
+        study.set_user_attr(f"audit_{record['role']}_{selected.user_attrs['index']}", record)
 
     if not reproduction_mode:
         if study is None:
@@ -1070,6 +1108,9 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                 for trial in sorted_trials
             ]
 
+            if refusal_scorer is not None:
+                choices.append(Choice(title="Review any completed trial by number", value="review_index"))
+
             choices.append(
                 Choice(
                     title="Run additional trials",
@@ -1097,6 +1138,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                 )
 
         while trial_loop_active:
+            review_only = False
             # Ensure a predefined trial is only processed once.
             if settings.trial_index is not None:
                 trial_loop_active = False
@@ -1129,6 +1171,17 @@ def _run(trial_files: ExitStack, leases: ExitStack):
 
                 if trial is None or trial == "":
                     return
+
+                if trial == "review_index":
+                    number = questionary.text("Completed trial number to review").ask()
+                    if not number:
+                        continue
+                    trial = next((t for t in completed_trials
+                                  if str(t.user_attrs["index"]) == number.strip()), None)
+                    if trial is None:
+                        print("[yellow]No completed trial with that number.[/]")
+                        continue
+                    review_only = True
 
                 if trial == "continue":
                     while True:
@@ -1196,6 +1249,16 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                 print(f"* 선택한 Trial의 병합 기준 [bold]{trial_format or 'BF16'}[/]")
 
             action_loop_active = True
+            standard_actions = [] if review_only else [
+                Choice(title="Save the model to a local folder", value="save"),
+                Choice(title="Upload the model to Hugging Face", value="upload"),
+                Choice(title="Chat with the model", value="chat"),
+                Choice(title="Benchmark the model", value="benchmark"),
+            ]
+            review_choices = [
+                Choice(title="Review baseline and trial in search precision", value="review"),
+                Choice(title="Review saved BF16 model (slow)", value="review_saved"),
+            ] if refusal_scorer is not None else []
 
             while action_loop_active:
                 # Ensure a predefined action is only executed once.
@@ -1210,22 +1273,8 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                     questionary.select(
                         f"What do you want to do with the {settings.modified_model_type} model?",
                         choices=[
-                            Choice(
-                                title="Save the model to a local folder",
-                                value="save",
-                            ),
-                            Choice(
-                                title="Upload the model to Hugging Face",
-                                value="upload",
-                            ),
-                            Choice(
-                                title="Chat with the model",
-                                value="chat",
-                            ),
-                            Choice(
-                                title="Benchmark the model",
-                                value="benchmark",
-                            ),
+                            *standard_actions,
+                            *review_choices,
                             Choice(
                                 title="Exit program"
                                 if reproduction_mode
@@ -1247,7 +1296,20 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                 # another action can be tried, instead of the program crashing and losing
                 # the optimized model.
                 try:
+                    if layerwise_job and action in ("save", "upload", "chat", "benchmark"):
+                        model.layer_stream.populate_cache()
                     match action:
+                        case "review" | "review_saved":
+                            folder = None
+                            if action == "review_saved":
+                                folder = questionary.path("Folder with merged safetensors",
+                                                          default=str(OUTPUT), only_directories=True).ask()
+                                if not folder:
+                                    continue
+                            try:
+                                run_review(trial, folder)
+                            except KeyboardInterrupt:
+                                print("[yellow]Review stopped. Original trial scores retained.[/]")
                         case "save":
                             save_directory = ask_if_unset(
                                 settings.save_directory,

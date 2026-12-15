@@ -15,10 +15,11 @@ def report(done, total):
     print(f"GGUF {100*done/max(total,1):.1f}% · {done/2**30:.2f} / {total/2**30:.2f} GiB", flush=True)
 
 
-def prepare(profile, name, target, plan=None):
+def prepare(profile, name, target, plan=None, *, target_bpw=None):
     if plan is None:
         plan = json.loads((work/f'plan-{profile}.json').read_bytes())
-    if plan['profile'] != profile or plan['target'] != TARGETS[profile]:
+    expected = TARGETS[profile] if target_bpw is None else target_bpw
+    if plan['profile'] != profile or plan['target'] != expected:
         raise ValueError("잘못된 배분 계획입니다.")
     model = Gemma4Model(cfg, gguf.LlamaFileType.MOSTLY_BF16, target, model_name=name,
                         hparams=json.loads((cfg/'config.json').read_bytes()))
@@ -43,7 +44,7 @@ def prepare(profile, name, target, plan=None):
     writer.add_string('gsq.method','Activation-weighted lattice refinement and projection sensitivity')
     writer.add_string('rco.method','Projected assignment with exact byte-budget DP')
     writer.add_float32('rco.text_bpw',plan['payload_bpw'])
-    writer.add_float32('rco.target_bpw',TARGETS[profile])
+    writer.add_float32('rco.target_bpw',expected)
     for key, original in source.items():
         t = tensors[key]
         if tuple(t.shape) != store.entries[original].shape:
@@ -123,8 +124,8 @@ def write_lattice(file, reader, entry, kind, axes, policy=None):
 
 
 @torch.inference_mode()
-def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
-    writer, source, plan = prepare(profile,name,Path(file.name),plan)
+def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tuning=None):
+    writer, source, plan = prepare(profile,name,Path(file.name),plan,target_bpw=target_bpw)
     shared = {} if reuse is None else {t.name:t for t in gguf.GGUFReader(reuse).tensors}
     from heretic.quant_resume import encoder_progress
     progress = encoder_progress(file, plan, tuning)
@@ -205,7 +206,7 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, tuning=None):
     report(plan['bytes'],plan['bytes'])
 
 
-def inspect(path, profile):
+def inspect(path, profile, *, target_bpw=None):
     reader = gguf.GGUFReader(path)
     if profile in ("IQ2_S", "IQ2_S_M"):
         if (reader.fields["general.file_type"].contents() != int(gguf.LlamaFileType.MOSTLY_IQ2_S)
@@ -242,8 +243,8 @@ def inspect(path, profile):
     matrix_bpw = 8*matrices/MATRIXSIZE
     payload_bpw = 8*payload/elements
     actual = payload_bpw if profile in RCO else matrix_bpw
-    target = TARGETS.get(profile)
-    if target is not None and abs(actual-target) >= .001:
+    target = TARGETS.get(profile) if target_bpw is None else target_bpw
+    if target is not None and (abs(actual-target) >= .001 or (profile in RCO and actual > target)):
         raise ValueError(f"{profile} BPW {actual} ≠ {target}")
     print(f"{profile} · {actual:.5f} bpw · matrices {matrix_bpw:.5f} · payload {payload_bpw:.5f}")
     size = os.fstat(path.fileno()).st_size if hasattr(path,"fileno") else path.stat().st_size
@@ -253,12 +254,12 @@ def inspect(path, profile):
                 layer_bytes=layers,lookup=lookup)
 
 
-def write_candidate(file, profile, name, *, plan=None, reuse=None, tuning=None):
+def write_candidate(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tuning=None):
     if profile in RCO:
-        write_mix(file,profile,name,plan=plan,reuse=reuse,tuning=tuning)
+        write_mix(file,profile,name,plan=plan,reuse=reuse,target_bpw=target_bpw,tuning=tuning)
     else:
         stream = SimpleNamespace(store=store,layers=range(60),cache=SimpleNamespace(safe_mode=False))
         write_base(stream,library(),file,profile,progress=report,export_name=name)
     file.flush()
     os.fsync(file.fileno())
-    return inspect(file,profile)
+    return inspect(file,profile,target_bpw=target_bpw)

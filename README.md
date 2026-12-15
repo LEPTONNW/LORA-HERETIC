@@ -71,6 +71,8 @@ In **2 Trials**, press `K` to filter by KL or `B` to jump to the starred candida
 
 **2 Trials** shows refusal counts and rates for 100 harmful requests, 214 benign requests and all 314 prompts. Ranking still uses the combined score and KL. The combined rate is the sum of both counts divided by 314. For older runs with only a total, `≈` marks estimates that assume equal rates across groups. Trial 96 recorded 46/314 (14.65%), which projects to about 15 and 31 refusals. Only recorded group counts show how the rates actually differ.
 
+**Review a trial.** The first layerwise evaluation downloads the [ModernBERT refusal classifier](https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier). It runs locally on the CPU for the baseline and each trial. The semantic rate counts full and partial refusals among nonempty answers. Empty answers, repetitions and disagreements with keyword matching appear separately. Press `D` in **2 Trials** to cycle through reports. The results menu can recheck a completed trial in the search precision or evaluate a saved BF16 merge. Rechecks leave the recorded rankings intact.
+
 ![Trials 51–100 with refusal counts, KL divergence and modified layer counts](docs/images/02-trials.jpg)
 
 <details>
@@ -115,7 +117,11 @@ To keep the ARA changes, open **5 Quantize** and **choose the merged model you j
 2. **Measure weight sensitivity** estimates output errors for 411 matrices and prepares the allocation plan. You can also go straight to **Export GGUF**, which runs the necessary measurements first.
 3. **Export GGUF** writes the final file and its `.gguf.json` report to `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
 
+**Manual BPW** lets you enter a target within the range shown for the selected mixed format. After measuring sensitivity, choose whether to export now or later. A new export can reuse the measurements.
+
 ### GSQ and RCO quantization charts
+
+The charts show the earlier training schedule. For current token counts and optimization steps, see the mode descriptions on this page.
 
 <p align="center">
   <a href="docs/images/gsq-rco/en/full.png"><img src="docs/images/gsq-rco/en/card.svg" width="48%" alt="Open the full GSQ and RCO quantization comparison in English"></a>
@@ -148,14 +154,17 @@ LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. 
 | **Fast** (default) | 20–40 min | 2 choices, 32 updates, then scale correction | Existing allocation and up to two encoded candidates |
 | **Balanced** | 2–3 h target | 4–6 choices, 16–96 joint updates | Up to 7 allocations and 1 block refinement |
 | **High Quality** | 8 h target, may run longer | 8 choices, 32–256 joint updates | Up to 16 eligible candidates |
+| **High Quality+** | Depends on selected percentage | High Quality allocation with a larger block training budget | 1–100% of 335,544,320 tokens per block |
 
 The quality selector appears for IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S and Q4_K_M. Joint IQ code and scale refinement runs only on **IQ2_S and IQ3_S tensors**. Q4_K_M allocates Q4_K and Q6_K blocks. Fixed profiles retain their existing encoder. Sensitivity-only runs prepare the common measurements. The extra work starts on export or approved requantization.
 
-**Balanced** ranks IQ matrices by the sensitivity measured for their assigned format. It runs up to 96 initial RCO updates and 24 per feedback round. Candidates are ranked by 95% mean KL plus 5% 95th-percentile KL on the selection set. Six layers with high sensitivity or growing residual error get eight joint Attention and MLP updates each. Intervening layers carry the residuals forward. The final comparison keeps the better candidate. The time target is an estimate.
+**Balanced** ranks IQ matrices by the sensitivity measured for their assigned format. It runs up to 96 initial RCO updates and 24 per feedback round. Candidates are ranked by 95% mean KL plus 5% 95th-percentile KL on the selection set. Six layers with high sensitivity or growing residual error each receive 33 joint Attention and MLP updates. Intervening layers carry the residuals forward. The final comparison keeps the better candidate. The time target is an estimate.
+
+**Calibration for new exports.** Balanced uses 133,120 training tokens per selected layer and High Quality uses 266,240 per layer. The exporter combines English passages from [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) with local multilingual, programming and ESC/CAN examples. It samples four topics by keyword, caches token IDs in `cache/calibration` and reuses them across formats. High Quality+ uses its own percentage-based FineWeb-Edu schedule. The first download requires internet access. The repository excludes the token caches. The time targets above predate this larger calibration set.
 
 To pause a Balanced, High Quality or High Quality+ job, press **C** on tab 5 and confirm. Select **Resume export** on the same tab, choose the saved job with the arrow keys and confirm with Enter. The checkpoint keeps completed candidates, KL optimizer state where applicable and the accepted layer outputs under `cache/quant-resume`. An unfinished unit may run again. Keep the original model and cache in place until the job finishes.
 
-**High Quality** also refines Attention and MLP together within each layer of the leading candidate. It keeps each matrix format and jointly learns legal GGML code indices and scale multipliers with Lion. Each block uses 32 Lion steps, averaging gradients over four 1,024-token windows per step with independent Gumbel draws. Two passes through 64 training windows process 131,072 tokens per block. Two separate windows provide validation. The block pass includes the original code among 4 choices for 2-bit, 5 for 3–4-bit and up to 6 for higher precisions. When the code tables exceed the GPU budget, two 32 MiB buffers stream tiles from RAM. The quantized stream carries earlier errors into the next layer. The BF16 stream supplies the target. The final pass uses a 95% VRAM target for full layers, 90% for split layers and 85% on an out-of-memory retry. The JSON report records peaks and acceptance in `block_refinement`.
+**High Quality** also refines Attention and MLP together within each layer of the leading candidate. It keeps each matrix format and jointly learns legal GGML code indices and scale multipliers with Lion. Each block uses 65 Lion steps with independent Gumbel draws over four 1,024-token windows per step. Each of the 260 training windows is used once. Two separate windows provide validation. The block pass includes the original code among 4 choices for 2-bit, 5 for 3–4-bit and up to 6 for higher precisions. When the code tables exceed the GPU budget, two 32 MiB buffers stream tiles from RAM. The quantized stream carries earlier errors into the next layer. The BF16 stream supplies the target. The final pass uses a 95% VRAM target for full layers, 90% for split layers and 85% on an out-of-memory retry. The JSON report records peaks and acceptance in `block_refinement`.
 
 **Balanced and High Quality assign four separate byte budgets** for regular attention, regular MLP, ARA-modified attention output projections and ARA-modified MLP down projections. Each round derives feasible budgets from sensitivity and prior selection results. RCO optimizes each group independently. High Quality then uses one joint full-model KL backward pass per sample while preserving the winning budgets. Unmodified models use two groups. The GGUF report records budgets and measured tensor sizes in `rco_groups`. Existing sensitivity measurements can be reused.
 
@@ -183,16 +192,16 @@ In **6 Serve**, choose the saved GGUF under **Test model**, then select **ON · 
 
 - **Before connecting**, choose a context length of 16K, 32K, 64K, 128K, 160K or 256K and a Q4, NVFP4, Q8 or FP16 KV cache. Start with 16K and Q8 if you are unsure how much memory is available.
 - **During chat**, adjust Thinking from Off to Max, expand or collapse the model’s thinking output, and monitor tokens per second and context usage. You can queue questions while the model responds. Chat renders code blocks and tables, and summarizes earlier turns as the context fills.
-- **When you finish**, the gold **Free GPU** button unloads the model. Choose **OFF · Stop server** in the terminal to shut down the server. Refreshing or closing the browser tab clears the conversation.
+- **When you finish**, the gold **Free GPU** button unloads the model. Choose **OFF · Stop server** in the terminal to shut down the server. Refreshing or closing the browser tab clears the conversation. Press `Q` in the idle TUI to stop this project's server and exit.
 
 ![Local IQ2_S chat showing generation speed, context usage and collapsible thinking output](docs/images/07-chat.jpg)
 
 Web chat supports completed trials from quantized four-stage searches and GGUFs created by this project. NVFP4 KV caching, the NVFP4 GGUF loader for tied embeddings and Blackwell FP4 prefill require [additional native builds](docs/setup-windows.md). Available memory and CPU offloading affect the practical context length and speed.
 
-If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_S_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another quantization pass over the linked source safetensors. Keep the merged model and report for this step.
+Web chat detects repetitive answer fragments, removes the loop and tries once to continue from the last good text. If the retry fails, chat excludes that turn from the next request. If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_S_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another quantization pass over the linked source safetensors. Keep the merged model and report for this step.
 
 > [!WARNING]
-> **To create another format and keep your existing GGUF, select the same source safetensors again.** Selecting an existing GGUF under `quantization` starts a same-format replacement workflow. If you approve with `Y` and the new file meets the quality criteria, the program **permanently deletes the old GGUF and its matching JSON**. See the [replacement criteria in Korean](QUANTIZATION.md).
+> **To keep the existing GGUF, press `S` to save a separate candidate.** Pressing `Y` authorizes replacement. If the candidate passes the [quality checks](QUANTIZATION.md), the program permanently deletes the old GGUF and its matching JSON. To export a different format, choose the same source safetensors again.
 
 ## Quick start
 
@@ -290,6 +299,7 @@ IQ3_S matched at 84 more positions and took 2.68 GiB more disk space. These perc
 2. The quantization tools draw on [GSQ](https://arxiv.org/abs/2604.18556) by Alireza Dadgarnia, Soroush Tabesh, Mahdi Nikdan, Michael Helcig, Eldar Kurtic, Maximilian Kleinegger and Dan Alistarh, and [RCO](https://arxiv.org/abs/2605.00649) by Michael Helcig and Dan Alistarh.
 3. [Georgi Gerganov](https://github.com/ggerganov) and the [llama.cpp contributors](https://github.com/ggml-org/llama.cpp) provide GGML, GGUF and the inference engine.
 4. [LEPTONNW](https://github.com/LEPTONNW), known as [RoundRobin237](https://huggingface.co/RoundRobin237) on Hugging Face, developed this fork and ran the experiments. [OpenAI Codex](https://openai.com/codex/) assisted with implementation, analysis and documentation.
+5. **Calibration data.** Anton Lozhkov, Loubna Ben Allal, Leandro von Werra and Thomas Wolf (Hugging Face, 2024) published [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) under the [Open Data Commons Attribution License v1.0](https://opendatacommons.org/licenses/by/1-0/). The [Common Crawl Terms of Use](https://commoncrawl.org/terms-of-use) also apply. See the [model card attribution example](CONTRIBUTORS.md#fineweb-edu).
 
 This modified version was published on December 14, 2026 under the original [GNU AGPL v3.0 or later](LICENSE). See [credits and third-party notices](CONTRIBUTORS.md) for the detailed acknowledgments.
 

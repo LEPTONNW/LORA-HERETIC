@@ -43,6 +43,7 @@ export class Session {
   index = 0
   historyIndex = null
   historyStart = null
+  auditRole = ''
   openingChat = false
   eligible = false
   checked = new Set()
@@ -85,6 +86,14 @@ export class Session {
   get historyRows() {
     const {scores,kl_limit}=this.study
     return this.eligible ? scores.filter(row=>row[2]<=(kl_limit ?? 0.1)) : scores
+  }
+  auditOptions(id) {
+    const trials=this.study.audits?.[id] ?? {}
+    const baseline=this.study.baseline_audit
+    const sources=[trials.trial, trials.review, trials.saved].filter(x=>x?.groups)
+    if (!sources.length && (id || !baseline?.groups)) sources.push({role:'missing'})
+    if (baseline?.groups) sources.push(baseline)
+    return sources
   }
   historyWindow(length) {
     const focus=Math.min(this.historyIndex ?? length-1,length-1)
@@ -131,7 +140,7 @@ export class Session {
     lines(monitor.stdout, msg => {
       const first = !this.ready
       this.accept(msg)
-      if (!first || !this.home || this.issue) return
+      if (this.closing || !first || !this.home || this.issue) return
       if (flag === '--resume' && this.study.precision) this.launch(true)
       if (flag === '--start-nvfp4' && (!this.study.precision || msg.legacy)) {
         this.auto = 'NVFP4'
@@ -158,7 +167,18 @@ export class Session {
       const prev = this.study
       this.study = study
       const changed = prev.run_id !== study.run_id
-      if (changed) {this.historyIndex = this.historyStart = null; this.eligible = false}
+      if (changed) {this.historyIndex = this.historyStart = null; this.eligible = false; this.auditRole=''}
+      const last=study.last_review
+      if (last?.file && prev.last_review?.file!==last.file) {
+        const i=study.scores.findIndex(([id])=>id===last.trial)
+        if(i>=0) {
+          this.eligible=false
+          this.historyIndex=i
+          this.historyStart=null
+          this.auditRole=last.role
+          this.logs.add(t=>t('reviewReady',last.trial)+'  '+last.file,'SAVE')
+        }
+      }
       const from = changed ? 0 : prev.scores.length
       if (changed) this.logs.highlights.length = 0
       let best = null, stage = 0
@@ -335,7 +355,26 @@ export class Session {
     }
     this.text = chars.join('')
   }
+  async quit(exit) {
+    if (this.closing) return
+    this.closing=true
+    this.dirty=true
+    this.notice=this.t('quitStopping')
+    try {
+      if (await this.tools.stopForExit()) {
+        exit()
+        return
+      }
+    } catch (error) {
+      this.logs.add(error.message,'ERROR')
+    }
+    this.closing=false
+    this.notice=this.t('quitFailed')
+    this.logs.add(this.notice,'ERROR')
+    this.dirty=true
+  }
   input(value,key,exit) {
+    if (this.closing) return
     this.dirty = true
     this.notice = ''
     const c = value.toLowerCase()
@@ -361,7 +400,7 @@ export class Session {
     if (!this.stopping && key.filterLog) {this.tab=2; this.logs.cycle(); return}
     if (this.editing && !this.tab) {this.edit(value,key); return}
     if (this.tools.job && c==='q') {this.setTab(4);this.tools.confirming='cancel';return}
-    if (!this.worker && c === 'q') {exit();return}
+    if (!this.worker && c === 'q') return this.quit(exit)
     if (this.stopping && !key.leftArrow && !key.rightArrow && !key.upArrow && !key.downArrow) return
     if (key.tab) {this.setTab((this.tab+(key.shift?5:1))%6); return}
     if (/^[123456]$/.test(c)) {this.setTab(Number(c)-1);return}
@@ -379,6 +418,14 @@ export class Session {
     }
     if (this.tab === 1) {
       if (c==='w') {this.openTrialChat();return}
+      if (c==='d') {
+        const {focus}=this.historyWindow(this.historyRows.length)
+        const id=this.historyRows[focus]?.[0]
+        const options=this.auditOptions(id)
+        const index=Math.max(0,options.findIndex(r=>r.role===this.auditRole))
+        this.auditRole=options.length ? options[(index+1)%options.length].role : ''
+        return
+      }
       if (c==='k') {this.eligible=!this.eligible;this.historyIndex=this.historyStart=null;return}
       const list = this.historyRows
       const last = list.length-1

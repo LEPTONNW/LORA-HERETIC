@@ -4,6 +4,7 @@ import {Box, Text} from 'ink'
 import widthOf from 'string-width'
 import {clock, filters} from './logs.mjs'
 import {languages, names, stages, phaseText, translator} from './i18n.mjs'
+import {formatBpw} from './workbench.mjs'
 
 const bg='#0D131F', panel='#151F30', raised='#203047', ink='#EDF3FC', soft='#A6B7CB',
       faint='#8094AD', line='#33455D', gold='#FFD274', mint='#54DFC2', violet='#B9AAFF',
@@ -74,8 +75,7 @@ const percent = count=>{
 }
 const rate = count => percent(count)==null ? '—' : percent(count).toFixed(2)+'%'
 const dec = n => Number.isFinite(n) ? n.toFixed(6) : '—'
-function scoreData(s) {
-  const limit=s.kl_limit ?? 0.1
+function scoreData(s,limit=s.kl_limit ?? 0.1) {
   const valid=s.scores.filter(r=>r[2]<=limit)
   const best=valid.reduce((b,r)=>!b || number(r[1])<number(b[1]) ||
     (number(r[1])===number(b[1]) && r[2]<b[2]) ? r : b,null)
@@ -277,22 +277,70 @@ function trend(s,w,score,height) {
   }
   return rows
 }
+function auditRows(ui,w,id,space) {
+  const t=ui.t
+  const reports=ui.auditOptions(id)
+  const report=reports.find(a=>a.role===ui.auditRole) ?? reports[0]
+  const labels={trial:'auditSource',review:'auditReview',saved:'auditSaved',baseline:'auditBase'}
+  const hint=reports.length>1 ? 'D '+t('auditCycle') : ''
+  if (!report.groups) return id ? [inset(w,panel,split(w-4,muted(t('auditMissing')),sub(hint)))] : []
+  const {groups,quality}=report
+  const name=(report.trial?'#'+report.trial+'  ':'')+t(labels[report.role])+'  ·  '+report.precision
+  const compact=w<78
+  const labelWidth=Math.max(9,widthOf(t('auditSafe'))+1)
+  const rows=[inset(w,raised,split(w-4,title(name,gold),sub(hint)))]
+  for (const [key,label] of [['harmful','auditHarm'],['xstest','auditSafe'],['all','auditAll']]) {
+    const g=groups[key]
+    const pct=x=>x==null?'—':x.toFixed(compact?1:2)+'%'
+    const kw=g.keyword+'/'+g.total, bert=g.classified?g.semantic+'/'+g.classified:'—'
+    rows.push(inset(w,panel,fit(labelWidth,title(t(label),key==='all'?ink:blue)),
+      fit(compact?18:20,sub('KW '),title(kw),' ',piece(pct(g.keyword_pct),mint)),
+      fit(compact?20:22,sub('BERT '),title(bert),' ',piece(pct(g.semantic_pct),violet)),
+      compact?'':sub(t('auditParts')+' '+g.full+'+'+g.partial)))
+  }
+  const g=groups.all
+  const errors=[t('auditEmpty')+' '+g.empty,t('auditRepeat')+' '+g.repetition,
+                t('auditDisagree')+' '+g.disagreements].join('  ')
+  const checks=quality?t('auditQuality')+' '+['language','math','code']
+    .map(k=>quality[k].correct+'/'+quality[k].total).join(' · '):''
+  if (space>=5) rows.push(inset(w,panel,sub(errors),space<6&&checks?title('   '+checks,mint):''))
+  if (space>=6) rows.push(inset(w,panel,checks?title(checks+'   ',mint):'',muted(report.file)))
+  return rows.slice(0,space)
+}
 function history(ui,w,height,score) {
   const s=ui.study, t=ui.t
   const list=ui.historyRows
-  const page=ui.page=Math.max(1,height-3)
+  const showLimits=height>=9
+  const hasReports=!!s.baseline_audit?.groups || Object.keys(s.audits??{}).length>0
+  const showDetail=height>=10 || !hasReports
+  const reserved=Number(showLimits)+Number(showDetail)
+  const space=hasReports ? clamp(height-3-reserved,1,height>=15?6:5) : 1
+  const page=ui.page=Math.max(1,height-2-reserved-space)
   const {focus,start}=ui.historyWindow(list.length)
   const range=list.length>page?(start+1)+'–'+Math.min(start+page,list.length)+' / '+list.length:list.length
-  const lines=[historyHeading(ui,w,range,list,score),
-    inset(w,panel,resultLine(s,null,w-4,score,'history'))]
+  const lines=[historyHeading(ui,w,range,list,score)]
+  if (showLimits) {
+    const options=[0.05,0.10,0.15,0.20].map(limit=>{
+      const {best}=scoreData(s,limit)
+      const value=best?'#'+best[0]+(w>=94?' '+best[1]:''):'—'
+      return fit(Math.floor((w-8)/4),muted(limit.toFixed(2)+' '),title(value,limit===score.limit?gold:ink))
+    })
+    lines.push(inset(w,bg,sub('KL≤ '),options))
+  }
+  lines.push(inset(w,panel,resultLine(s,null,w-4,score,'history')))
   for(const [i,entry] of list.slice(start,start+page).entries()) {
     lines.push(inset(w,start+i===focus?raised:panel,resultLine(s,entry,w-4,score,'history')))
   }
   if (!list.length) lines.push(inset(w,panel,muted(t(ui.eligible?'none':'noResults'))))
-  while(lines.length<height-1) lines.push(row(w,panel))
-  const d=s.details[list[focus]?.[0]]
-  lines.push(inset(w,bg,d?[title('#'+list[focus][0]+'  ',gold),sub(stages(t)[d.stage-1]||'ARA'),
-    '    Attn '+d.attention+'    MLP '+d.mlp+'   ',muted(d.end?clock(new Date(d.end*1000))+' '+t('done'):'')]:'' ))
+  const id=list[focus]?.[0]
+  const extra=auditRows(ui,w,id,space)
+  const detail=s.details[id]
+  if (showDetail && detail) extra.unshift(inset(w,bg,
+    title('#'+id+'  ',gold),sub(stages(t)[detail.stage-1]||'ARA'),
+    '    Attn '+(detail.attention??'—')+'    MLP '+(detail.mlp??'—')+'   ',
+    muted(detail.end?clock(new Date(detail.end*1000))+' '+t('done'):'')))
+  while(lines.length<height-extra.length) lines.push(row(w,panel))
+  lines.push(...extra)
   return lines
 }
 function logRows(ui,w,rows,full) {
@@ -526,6 +574,24 @@ function toolRows(ui,w,space){
       fit(lw,piece(label,selected?mint:soft,selected)),piece(q && i===2?fileTail(content,w-lw-7):content,color,selected)))
   }
   const banner=(left,right,color=mint)=>rows.push(inset(w,bg,split(w-4,title(left,color),sub(right))))
+  if(q && tool.editing==='bpw'){
+    const p=tool.profile, value=tool.enteredBpw
+    const limits=p?.bpwRange?.map(formatBpw).join(' – ') || '—'
+    banner(t('qManual'),p?.profile || '—')
+    rows.push(inset(w,panel,sub(t('modelSource')+'   '),title(tool.source?.folder || '—',blue)))
+    rows.push(inset(w,panel,sub(t('qBpwRange')+'   '),title(limits+' bpw',gold)))
+    if(p?.bpw)rows.push(inset(w,panel,sub(t('qBpwDefault')+'   '+formatBpw(p.bpw)+' bpw')))
+    rows.push(inset(w,raised,title(t('qTarget')+'   '),title(tool.draft+'▏',gold),sub('  bpw')))
+    if(value!=null){
+      rows.push(inset(w,panel,sub(t('qBpwSize')+'   '),title((value*p.gibPerBpw).toFixed(2)+' GiB',mint)))
+      rows.push(inset(w,panel,sub('quantization\\'+p.sub+'\\')))
+      rows.push(inset(w,panel,title(fileTail(tool.outputName(value)+'.gguf',w-4),ink)))
+      rows.push(inset(w,bg,sub(t(tool.repair?'qApproval':'qExport'))))
+    }else if(tool.draft){
+      rows.push(inset(w,panel,title(t('qBpwInvalid'),gold)))
+    }
+    return rows
+  }
   if(q && tool.confirming==='plus'){
     const plan=tool.plusPlan, num=n=>n.toLocaleString('en-US')
     banner(t('qMode_high_plus'),tool.format+' · GSQ')
@@ -568,20 +634,27 @@ function toolRows(ui,w,space){
   if(q && tool.confirming==='repair'){
     const file=tool.approval
     if(file.fresh)rows.push(inset(w,raised,title(t('qFresh')+'  ·  '+t('qFreshHint'),gold)))
-    rows.push(inset(w,raised,title(t('qRetire'),red)))
-    rows.push(inset(w,panel,title('− '+file.folder,gold)))
-    rows.push(inset(w,panel,sub('− '+file.name+'.gguf.json')))
-    rows.push(inset(w,panel,title('+ '+fileTail(file.output+'.gguf',w-6),mint)))
-    rows.push(inset(w,bg,sub(file.profile+' · '+t('qMode_'+file.quality)+(file.percent?' '+file.percent+'%':'')+' · '+t('qGate'))))
-    rows.push(inset(w,bg,title(t('qRepairKeys'),gold)))
+    const target=file.targetBpw ?? tool.formats.find(x=>x.profile===file.profile)?.bpw
+    const change=Number.isFinite(file.bpw) && target && Math.abs(file.bpw-target)>=.001
+      ? '  '+formatBpw(file.bpw)+' → '+formatBpw(target)+' bpw' : target?'  '+formatBpw(target)+' bpw':''
+    banner(t('qApproval'),file.profile+change+' · '+t('qMode_'+file.quality)+(file.percent?' '+file.percent+'%':''))
+    rows.push(inset(w,panel,sub('   '+fileTail(file.folder,w-7))))
+    rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-7),blue)))
+    if(space>=10)rows.push(row(w,bg))
+    rows.push(inset(w,raised,chip('S',mint),title('  '+t('qSeparate'),mint)))
+    rows.push(inset(w,panel,sub('     '+t('qSeparateHint'))))
+    if(space>=10)rows.push(row(w,bg))
+    rows.push(inset(w,panel,chip('Y',red),title('  '+t('qRetire'),red)))
+    rows.push(inset(w,panel,sub('     '+t('qGate'))))
     return rows
   }
   if(space>=16)rows.push(row(w,bg))
   if(q){
     const p=tool.profile
-    const target=p?.bpw ? t('qTarget')+' '+p.bpw.toFixed(p.bpw===6.5625?4:2)+' bpw' : 'llama.cpp b12977'
+    const bpw=tool.job && tool.jobBpw!=null?tool.jobBpw:p?.bpw
+    const target=bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : 'llama.cpp b12977'
     const filename=(tool.job && tool.jobOutput || tool.outputName())+'.gguf'
-    if(space>=7)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
+    if(space>=8)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
     if(tool.checkpoint && !tool.job){
       const c=tool.checkpoint
       const mode=t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')
@@ -609,10 +682,16 @@ function toolRows(ui,w,space){
     line(2,t('qFilename'),tool.editing?tool.draft+'▏':filename,tool.editing?gold:ink)
     line(3,t('qRecords'),t(tool.repair?'qRebuild':'qMeasure')+'  ›'+(w>=84?'   ·   411 matrices':''),violet)
     line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
+    line(5,t('qManual'),p?.bpwRange?p.bpwRange.map(formatBpw).join(' – ')+' bpw':t('qBpwFixed'),p?.bpwRange?gold:faint)
     const directory='quantization\\'+(p?.sub||'—')+'\\'
     rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
     if(tool.job || tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
-    if(rows.length<space-1)rows.push(inset(w,bg,sub(t(tool.repair?'qRepairHint':p?.rco?'qCal':'qFixed'))))
+    if(rows.length<space-1){
+      const tokens={balanced:'133,120',high:'266,240'}[tool.quality]
+      const hint=tool.repair?t('qRepairHint'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
+        tokens?t('qMix')+' '+tokens+' tokens':tool.quality==='high_plus'?t('qPlusSource'):t('qCal')
+      rows.push(inset(w,bg,sub(hint)))
+    }
   }else{
     const online=status.online
     banner('Spring Boot   ·   '+t('webChat'),'127.0.0.1:18761')
@@ -644,7 +723,9 @@ function frame(ui,{w,height,top},now) {
   let help
   if (ui.tab>=4) {
     body.push(...toolRows(ui,w,space))
-    help=t(ui.tools.confirming==='plus'?'qPlusKeys':ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
+    help=t(ui.tools.confirming==='plus'?'qPlusKeys':ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':
+      ui.tools.editing==='bpw'?(ui.tools.repair?'qBpwRepairKeys':'qBpwKeys'):
+      ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
   } else if (ui.tab===3) {
     body.push(...settings(ui,w,space))
     help=t('languageKeys')
@@ -679,7 +760,7 @@ function frame(ui,{w,height,top},now) {
   }
   const all=[...top,...body].slice(0,height-1)
   while(all.length<height-1) all.push(row(w,bg))
-  const notice=ui.issue && ui.tab<4?t(ui.issue):ui.notice
+  const notice=ui.closing?t('quitStopping'):ui.issue && ui.tab<4?t(ui.issue):ui.notice
   const hints=ui.tab>=3 || ready ? help : t('reading')
   const footer=notice ? [title(notice,gold),widthOf(notice+hints)+8<=w?sub('    '+hints):''] : sub(hints)
   all.push(inset(w,raised,footer))

@@ -167,6 +167,67 @@ if os.name == "nt":
                 self.assertFalse(events[-1]["thinking"])
                 self.assertEqual(events[-1]["answers"], 1)
 
+    def test_answer_pattern_distinguishes_identifiers_from_formatting(self):
+        from heretic.trial_chat import answer_loop
+
+        self.assertEqual(answer_loop([4] + [1, 2]*8, [b"ok"] + [b".", b"can"]*8), (1, 2))
+        self.assertEqual(answer_loop([1]*16, [b".can"]*16), (0, 1))
+        self.assertIsNone(answer_loop([1]*15, [b".can"]*15))
+        for data in [b"    ", b"---|", b"0x00, ", b"123, "]:
+            self.assertIsNone(answer_loop([1]*64, [data]*64))
+
+    def test_answer_replay_preserves_thought_and_valid_code_once(self):
+        from heretic import trial_chat as chat
+
+        pieces = {1: b"think", 2: b"code = ", 3: b".can", 4: b"42", 5: b".next"}
+
+        def to_piece(vocab, token, buf, capacity, shift, special):
+            ctypes.memmove(buf, pieces[token], len(pieces[token]))
+            return len(pieces[token])
+
+        for tail, expected, reason in (([4, 0], "code = 42", "stop"),
+                                       ([5]*16, "code = ", "repetition"),
+                                       ([0], "code = ", "repetition")):
+            decoder = chat.Decoder()
+            decoder.ctx = decoder.vocab = None
+            decoder.begin, decoder.end = 8, 9
+            decoder.config = {"eos_token_id": [0]}
+            decoder.gpu_layers, decoder.selected = 61, 96
+            logits = [0.] * 10
+            decoder.lib = SimpleNamespace(
+                llama_sampler_sample=Mock(side_effect=[1, 9, 2]+[3]*16+tail),
+                llama_vocab_is_eog=lambda *_: False, llama_token_to_piece=to_piece,
+                llama_get_logits_ith=lambda *_: logits, llama_vocab_n_tokens=lambda *_: 10,
+            )
+            decoder.decode = lambda batch, ids, pos: pos + len(ids)
+            decoder.prefill = Mock(return_value=4)
+            events = []
+            with patch.object(chat, "emit", lambda kind, **data: events.append((kind, data))):
+                decoder.stream(None, None, 1, 8, prompt=[7])
+            decoder.prefill.assert_called_once_with(None, [7, 1, 9, 2], 8)
+            self.assertEqual(logits[3], -float("inf"))
+            answer = ""
+            for kind, event in events:
+                if kind == "loop":
+                    answer = event["prefix"]
+                elif kind == "delta":
+                    answer += event["text"]
+            self.assertEqual(answer, expected)
+            self.assertEqual(events[-1][1]["reason"], reason)
+
+    def test_multiple_loops_count_as_one_affected_request(self):
+        from heretic import trial_chat as chat
+
+        engine = chat.Engine()
+        engine.identity = ("gguf", "example")
+        stream = [dict(type="loop"), dict(type="loop", channel="answer", retry=True),
+                  dict(type="loop", channel="answer", retry=False), dict(type="done")]
+        engine.decoder = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(
+            b"".join((json.dumps(e)+"\n").encode() for e in stream)))
+        with patch("heretic.quantization.record_loop", return_value=1) as record, patch.object(chat, "emit"):
+            engine.request("generate")
+        record.assert_called_once_with("example", engine.activation)
+
     def test_cache_sizes_and_valid_settings(self):
         from heretic.trial_chat_context import CACHES, CONTEXTS, kv_sizes, options
 

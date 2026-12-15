@@ -10,6 +10,7 @@ const failure = /traceback|\w*error\b|exception|failed|fatal|오류|실패/i
 const warning = /\bwarn(?:ing)?\b|memory pressure|retrying|exceeded|\bOOM\b|안전 모드|주의|초기화됩니다|휴지통|경고/i
 const important = /^(?:\* |Running trial|Optimization finished|Getting baseline|Determining optimal|Loading (?:and|model|good|bad)|Saving |Obtaining |Checking |Restoring )|(?:Refusals|KL divergence):|저장 완료/
 const phases = [
+  ['* ModernBERT', 'semanticPhase'],
   ['Building temporary', 'quantize'], ['Determining optimal', 'batch'],
   ['response prefix', 'prefix'], ['Loading and initializing scorers', 'prepareScores'],
   ['Obtaining baseline first-token', 'reference'],

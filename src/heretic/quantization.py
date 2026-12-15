@@ -14,7 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .project_paths import MODEL, OUTPUT, QUANTIZATION, QUANT_TOOLS, ROOT
-from .quant_budget import IQ2_TARGET, IQ2_S_M_TARGET, MATRIXSIZE, MODELSIZE
+from .quant_budget import IQ2_TARGET, IQ2_S_M_TARGET, MATRIXSIZE, MODELSIZE, parse_bpw
 
 TOOLS = QUANT_TOOLS / "gsq31"
 CACHE = ROOT / "cache" / "gsq31"
@@ -217,10 +217,22 @@ def retain_tokenizer(source):
 def work_dir(signature):
     h = hashlib.sha256(signature.encode())
     for path in sorted(TOOLS.iterdir()):
-        if path.suffix in {".py", ".cu", ".jsonl", ".txt"}:
+        # Allocation and serialization do not change GSQ measurements.
+        if path.name not in {"allocate31.py", "export31.py"} and path.suffix in {".py", ".cu", ".jsonl", ".txt"}:
             h.update(path.name.encode())
             h.update(path.read_bytes())
-    return CACHE / h.hexdigest()
+    key = h.hexdigest()
+    # An optional index can point to a verified pre-split cache without moving it.
+    index = CACHE / (key + ".source")
+    if index.is_file() and index.resolve() == index and plain(index):
+        previous = index.read_text(encoding="ascii").strip()
+        if re.fullmatch("[0-9a-f]{64}", previous):
+            folder = CACHE / previous
+            capture = folder / "capture.json"
+            if (capture.is_file() and capture.resolve() == capture and plain(capture)
+                    and json.loads(capture.read_bytes()).get("signature") == signature):
+                return folder
+    return CACHE / key
 
 
 def allocator_signature():
@@ -281,7 +293,7 @@ def lease():
             msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
-def calibrate(work, *, fresh=False, scan_only=False, profile=None):
+def calibrate(work, *, fresh=False, scan_only=False, profile=None, target_bpw=None):
     import torch
     from .quant_cache import delete_measurements, ensure_capture
     from .quant_resume import active as job
@@ -315,15 +327,25 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None):
     if scan_only:
         return
     import allocate31
+    plan_dir = work
+    if target_bpw is not None:
+        plan_dir = work / "manual" / f"{profile}-{target_bpw:.4f}"
+        if plan_dir.resolve() != plan_dir:
+            raise ValueError("Invalid manual BPW cache directory.")
+        plan_dir.mkdir(parents=True, exist_ok=True)
     for tag in ((profile,) if profile in RCO else RCO):
-        target = TARGETS[tag]
-        if not current_plan(work / f"plan-{tag}.json", tag):
-            print(f"RCO · {tag} · {target} bpw")
-            allocate31.solve(tag, target)
-    print(f"GSQ · RCO OK · {work}")
+        target = TARGETS[tag] if target_bpw is None else target_bpw
+        plan = plan_dir / f"plan-{tag}.json"
+        # Manual budgets live outside the shared plan set. A rescan invalidates them too.
+        if (not current_plan(plan, tag, target_bpw=target)
+                or plan.stat().st_mtime_ns < (work / "sensitivity.json").stat().st_mtime_ns):
+            print(f"RCO · {tag} · {target:g} bpw")
+            allocate31.solve(tag, target, plan_dir=plan_dir)
+    print(f"GSQ · RCO OK · {plan_dir}")
+    return plan_dir
 
 
-def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", gsq_percent=None):
+def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save_mode=None, quality_mode="fast", gsq_percent=None):
     from time import monotonic
     started = monotonic()
     if quality_mode == "high_plus":
@@ -343,6 +365,12 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", 
         label = quality_mode if gsq_percent is None else f"high_plus · {gsq_percent}%"
         print(f"GGUF · quality mode {label}", flush=True)
     from .tui_status import in_use
+    if (prior is None and save_mode is not None) or (prior is not None and save_mode not in ("replace", "separate")):
+        raise ValueError("재양자화 저장 방식을 확인하세요.")
+    if target_bpw is not None:
+        target_bpw = parse_bpw(profile, target_bpw)
+        print(f"RCO · {profile} · 수동 목표 {target_bpw:g} bpw · "
+              f"텐서 약 {MODELSIZE * target_bpw / 8 / 2**30:.2f} GiB", flush=True)
     if in_use():
         raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
     if not any(s["folder"] == source for s in sources()):
@@ -378,6 +406,8 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", 
         raise ValueError("Invalid calibration cache directory")
     legacy = False
     if job:
+        from .quant_calibration import enable_for_new_job
+        enable_for_new_job(job, quality_mode, gsq_percent)
         allocator = allocator_signature()
         previous = job.state.get("identity", {}).get("allocator")
         legacy = _legacy_allocator(previous, allocator)
@@ -406,6 +436,9 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", 
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))
+    if job and job.state.get("joint_recipe") and not job.state.get("joint_finished"):
+        from .quant_calibration import prepare as prepare_joint
+        prepare_joint(job, folder, quality_mode)
     print(f"{source} · {profile} · {store.signature[:12]}")
     pair_info = None
     if (profile == "GSQ" or profile in RCO) and (folder/"ara-weights.json").is_file():
@@ -441,16 +474,17 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", 
         baseline = quality_report(previous_path,label="previous",reference=reference)
         reuse = not fresh and (work/"sensitivity.json").is_file()
         calibrate(work, scan_only=True, fresh=fresh)
-        plan_work, repair = rescan(work, prior, reuse, baseline, fresh=fresh)
+        plan_work, repair = rescan(work, prior, reuse, baseline, fresh=fresh, target_bpw=target_bpw)
+        repair.update(save_mode=save_mode, previous_bpw=prior.get("actual_bpw"))
         if job:
             job.save("repair", repair=repair, baseline=baseline)
     elif profile in CALIBRATED or profile == "GSQ":
-        calibrate(work, fresh=fresh, profile=profile)
+        plan_work = calibrate(work, fresh=fresh, profile=profile, target_bpw=target_bpw)
     if not target:
         return
     import export31
-    if repair:
-        # Only allocate/export use the new plan. iq31 reads the source capture.
+    if plan_work != work:
+        # Only allocate/export use the job-specific plan. iq31 reads the source capture.
         export31.work = plan_work
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = job.path("publish.part") if job else target.with_suffix(f".{uuid4().hex}.partial")
@@ -459,7 +493,8 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", 
             from .quant_selection import choose
             result = choose(tmp,profile,name,plan_work,prior=prior,repair=repair,baseline=baseline,
                             group_source=(folder, pair_info) if quality_mode in ("balanced", "high") and not legacy else None,
-                            quality_mode=quality_mode, started=started, reference=reference, plus=plus)
+                            quality_mode=quality_mode, started=started, reference=reference, plus=plus,
+                            target_bpw=target_bpw)
             if result is None:
                 return None
         else:
@@ -477,6 +512,7 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", 
             quality_mode = "high_plus"
         result.update(quality_mode=quality_mode, elapsed_seconds=round(monotonic()-started,3),
                       model="gemma4-31b", profile=profile, source=source,
+                      manual_bpw=target_bpw is not None, default_bpw=TARGETS.get(profile),
                       signature=store.signature, tokenizer=retain_tokenizer(folder),
                       size=tmp.stat().st_size)
         # Publish the catalog record last so incomplete artifacts cannot be served.
@@ -571,15 +607,23 @@ def _dispatch(args):
     fresh = args[:1] == ["--fresh-measurements"]
     if fresh:
         args = args[1:]
-    if args[:1] == ["--replace-approved"]:
+    target_bpw = None
+    if args[:1] == ["--bpw"]:
+        if len(args) < 5:
+            raise ValueError("Missing manual bpw or quantization arguments.")
+        target_bpw, args = args[1], args[2:]
+    modes = {"--replace-approved": "replace", "--save-separate": "separate"}
+    if args and args[0] in modes:
         from .quant_repair import rebuild
-        if not rebuild(*args[1:], fresh=fresh, quality_mode=quality_mode, **options):
+        if len(args) != 4:
+            raise ValueError("재양자화에 필요한 파일 정보가 누락되었습니다.")
+        if not rebuild(*args[1:], fresh=fresh, quality_mode=quality_mode, target_bpw=target_bpw, save_mode=modes[args[0]], **options):
             raise SystemExit(3)
         return
     if len(args) != 3:
-        raise ValueError("Missing quantization arguments.")
+        raise ValueError("양자화 입력, 형식 및 파일 이름을 확인하세요.")
     print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
-    run(*args, fresh=fresh, quality_mode=quality_mode, **options)
+    run(*args, fresh=fresh, quality_mode=quality_mode, target_bpw=target_bpw, **options)
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
 
-from heretic.quant_selection import improved, replacement_allowed, selection_key, summary
+from heretic.quant_selection import comparable, improved, replacement_allowed, selection_key, summary
 
 
 def quality(kl=1.,hits=70):
@@ -34,6 +34,18 @@ class SelectionTests(TestCase):
         result["quality"] = quality(1.1,75)
         self.assertFalse(replacement_allowed(result,"A"))
 
+    def test_comparable_candidate_can_be_saved_separately_but_never_authorizes_removal(self):
+        old = quality(.39252, 87)
+        lower_kl = quality(.33782, 86)
+        self.assertTrue(comparable(old, lower_kl))
+        self.assertFalse(improved(old, lower_kl))
+        self.assertFalse(comparable(old, {**lower_kl, "token_ids_sha256":"other"}))
+        self.assertFalse(comparable(old, quality(float("nan"))))
+        better = quality(.30, 90)
+        gate = dict(previous=summary(old), candidate=summary(better), accepted=True)
+        result = dict(quality=better, repair=dict(previous_id="A", save_mode="separate", comparison=gate))
+        self.assertFalse(replacement_allowed(result, "A"))
+
     def test_final_scores_are_ignored_for_plan_selection(self):
         def option(dev,final):
             return dict(selection=quality(dev),metrics=quality(final)["metrics"],
@@ -54,10 +66,29 @@ class SelectionTests(TestCase):
             ids,span = data.conversation(tokenizer,prompt,answer)
             self.assertEqual("".join(chr(ids[i+1]) for i in span),answer)
         for dev,count in ((True,data.DEV_WINDOWS),(False,data.TRAIN_WINDOWS)):
-            windows = data.calibration(tokenizer,dev)
+            fixed = {}
+            windows = data.calibration(tokenizer,dev,fixed_samples=fixed)
             self.assertEqual(len(windows),count)
+            self.assertEqual(set(fixed),set() if dev else {data.BASE_TRAIN_WINDOWS})
             for ids,segments,pos in windows:
                 self.assertEqual((len(ids),len(segments),len(pos)),(data.LENGTH,)*3)
                 self.assertEqual(pos[0],0)
                 self.assertTrue(all(pos[i]==(pos[i-1]+1 if segments[i-1]==segments[i] else 0)
                                     for i in range(1,len(ids))))
+            if dev:
+                continue
+            ids,segments,_ = windows[data.BASE_TRAIN_WINDOWS]
+            dialogue = "".join(chr(v) for v,part in zip(ids,segments) if part == 0)
+            self.assertEqual(dialogue.count("<bos>"),1)
+            self.assertEqual(dialogue.count("<|turn>user\n"),4)
+            self.assertTrue(dialogue.endswith("<turn|>\n"))
+            selected = fixed[data.BASE_TRAIN_WINDOWS]
+            self.assertEqual(len(set(selected)),64)
+            self.assertEqual(len(selected),64)
+            cursor = 0
+            for prompt,answer in data.ESC_CAN_DIALOGUE:
+                self.assertNotIn(prompt,prompts)
+                cursor = dialogue.index(prompt,cursor) + len(prompt)
+                start = dialogue.index(answer,cursor)
+                cursor = start + len(answer)
+                self.assertEqual(sum(start <= p+1 < cursor for p in selected),16)

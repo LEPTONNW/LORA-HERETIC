@@ -25,7 +25,7 @@ function App() {
     }
     process.stdin.on('data',functionKeys)
     const stopMouse=watchMouse((x,y)=>{
-      if (ui.stopping) return
+      if (ui.stopping || ui.closing) return
       if(ui.tools.exportPrompt){
         const action=exportActionAt(ui,process.stdout.columns,process.stdout.rows,x,y)
         if(action){ui.tools.answerExport(action==='export'); refresh()}

@@ -1,12 +1,12 @@
 from dense31 import *
 from transformers.models.gemma4.modeling_gemma4 import Gemma4TextConfig,Gemma4TextDecoderLayer,Gemma4TextRotaryEmbedding,Gemma4RMSNorm,KVSharingDict
 from tokenizers import Tokenizer
-from quality_data31 import (LENGTH, TRAIN_WINDOWS, DEV_WINDOWS, SAMPLES, DEV_SAMPLES,
-                            SEED, calibration)
+from quality_data31 import (LENGTH, BASE_TRAIN_WINDOWS, TRAIN_WINDOWS, DEV_WINDOWS,
+                            SAMPLES, DEV_SAMPLES, ESC_CAN_DIALOGUE, SEED, calibration)
 
 
-def _batch(tokenizer, dev_set):
-    data = calibration(tokenizer, dev_set)
+def _batch(tokenizer, dev_set, *, fixed_samples=None):
+    data = calibration(tokenizer, dev_set, fixed_samples=fixed_samples)
     return tuple(torch.tensor(x, dtype=torch.long) for x in zip(*data))
 
 
@@ -14,14 +14,23 @@ def _batch(tokenizer, dev_set):
 def main():
     start = time.monotonic()
     tokenizer = Tokenizer.from_file(str(cfg/'tokenizer.json'))
-    train, validation = _batch(tokenizer, False), _batch(tokenizer, True)
+    fixed_samples = {}
+    train = _batch(tokenizer, False, fixed_samples=fixed_samples)
+    validation = _batch(tokenizer, True)
     ids, segments, positions = [torch.cat(pair) for pair in zip(train, validation)]
     rng = torch.Generator().manual_seed(SEED)
     keep = []
-    for n, samples in ((TRAIN_WINDOWS, SAMPLES), (DEV_WINDOWS, DEV_SAMPLES)):
+    for n, samples, fixed in ((TRAIN_WINDOWS, SAMPLES, fixed_samples), (DEV_WINDOWS, DEV_SAMPLES, {})):
         assert samples % n == 0
-        for _ in range(n):
-            keep.append(torch.randperm(LENGTH, generator=rng)[:samples//n].sort().values)
+        for window in range(n):
+            if window in fixed:
+                # Skip the RNG draw so development samples stay reproducible.
+                keep.append(torch.tensor(fixed[window], dtype=torch.long))
+            else:
+                keep.append(torch.randperm(LENGTH, generator=rng)[:samples//n].sort().values)
+    turns = len(ESC_CAN_DIALOGUE)
+    per_turn = len(fixed_samples[BASE_TRAIN_WINDOWS]) // turns
+    print(f"GSQ · ESC/CAN · {turns} turns × {per_turn} answer samples", flush=True)
     save_file({'train':train[0], 'validation':validation[0],
                'segments':segments, 'positions':positions,
                'keep':torch.cat([v+i*LENGTH for i,v in enumerate(keep)])},
@@ -109,6 +118,7 @@ def main():
     savejson(work/'capture.json',dict(schema=2,input=cfg.name,signature=store.signature,layers=60,
              train_tokens=train[0].numel(), validation_tokens=validation[0].numel(),
              sequence_length=LENGTH,sampled_train=SAMPLES,sampled_validation=DEV_SAMPLES,
+             esc_can=dict(turns=turns, samples_per_answer=per_turn),
              seed=SEED,seconds=time.monotonic()-start))
 
 

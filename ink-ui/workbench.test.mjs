@@ -507,7 +507,7 @@ test('measurement menu defaults to reuse, cancels safely and resets only the cho
   assert.equal(tool.measurement.fresh,false)
   press('return')
   await Promise.resolve()
-  assert.deepEqual(calls,[['output','GSQ','Trial-096']])
+  assert.deepEqual(calls,[['--measure-quality','high','output','GSQ','Trial-096']])
   tool.job.emit('close',0)
   assert.equal(tool.jobStatus,'qMeasured')
   assert.equal(tool.exportPrompt.proceed,false)
@@ -519,7 +519,7 @@ test('measurement menu defaults to reuse, cancels safely and resets only the cho
   press('rightArrow')
   press('return')
   await Promise.resolve()
-  assert.deepEqual(calls[1],['--fresh-measurements','output','GSQ','Trial-096'])
+  assert.deepEqual(calls[1],['--measure-quality','high','--fresh-measurements','output','GSQ','Trial-096'])
   tool.job.emit('close',130)
   press('return')
   assert.equal(tool.measurement.fresh,false)
@@ -542,7 +542,8 @@ async function completedScan(quality='high',profile='Q4_K_M',code=0){
   tool.input('',{downArrow:true})
   tool.input('',{return:true})
   await Promise.resolve()
-  assert.deepEqual(calls,[['--fresh-measurements','output','GSQ','Trial-096']])
+  const first=quality==='fast'?[]:['--measure-quality',quality==='balanced'?'balanced':'high']
+  assert.deepEqual(calls,[[...first,'--fresh-measurements','output','GSQ','Trial-096']])
   ui.setTab(2)
   tool.job.emit('close',code)
   return {ui,tool,calls}
@@ -715,7 +716,7 @@ test('High Quality+ offers an explicit 1–100% choice before launching the work
   assert.deepEqual(calls[0],['--quality','high_plus','--gsq-percent','10','output','Q4_K_M','Trial-096-Ultra'])
   tool.job.emit('close',0)
   await tool.quant(true)
-  assert.deepEqual(calls[1],['output','GSQ','Trial-096'])
+  assert.deepEqual(calls[1],['--measure-quality','high','output','GSQ','Trial-096'])
   tool.job.emit('close',0)
   tool.input('',{escape:true})
   ui.stats.quantResume=[{id:'a'.repeat(32),source:'models',name:'A',profile:'Q4_K_M',quality:'high_plus',gsq_percent:37}]

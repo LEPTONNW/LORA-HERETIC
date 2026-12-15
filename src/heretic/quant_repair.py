@@ -396,6 +396,9 @@ def refine(path, profile, report, *, shared=None, reencoded=()):
     import dense31 as d
     import iq31 as iq
     import numpy as np
+    from .quant_resume import active as job
+    from .quant_guard import VERSION
+    strict = bool(job and job.state.get("quality_policy") == VERSION)
     reader = d.gguf.GGUFReader(path, mode="r+")
     tensors = {t.name:t for t in reader.tensors}
     converter = d.Gemma4Model(d.cfg, d.gguf.LlamaFileType.MOSTLY_BF16, d.work/"layout.gguf",
@@ -449,7 +452,11 @@ def refine(path, profile, report, *, shared=None, reencoded=()):
                     old_risk, new_risk = risk(baseline), risk(improved)
                     if not torch.isfinite(old_risk).all() or not torch.isfinite(new_risk).all():
                         raise ValueError(f"Non-finite development loss: {name}")
-                    keep = (hi < lo) & (new_risk <= old_risk)
+                    if strict:
+                        power = (original.to(iq.bf) @ check.T).float().square().mean(1)
+                        keep = (hi < lo) & (power > 0) & (new_risk < old_risk)
+                    else:
+                        keep = (hi < lo) & (new_risk <= old_risk)
                     use = keep.cpu().numpy()
                     data[start:start+n][use] = alt.reshape(n,-1,size)[use]
                     accepted += int(np.count_nonzero(use))

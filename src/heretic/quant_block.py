@@ -209,6 +209,7 @@ class Streams:
     train: int  # Number of in-memory training windows, excluding held-out rows.
     public: object = None  # HQ+ keeps only validation rows here.
     single_pass: bool = False
+    guarded: bool = False
 
     @property
     def accumulation(self):
@@ -242,6 +243,45 @@ def sizing(config, index, packed, rows):
         # Replay the prefix with one extra BF16 block and a single causal context.
         fixed += count*2 + 2*length**2 + 4*length*spec.head_dim + 128*MIB
     return fixed, variable, units
+
+
+def guard_block_rows(index, state, packed, proposed, device):
+    """Filter the chosen Lion proposal on the same local split before propagation."""
+    import dense31 as d
+    import iq31 as iq
+    from safetensors import safe_open
+    from .quant_codes import read_ids
+    from .quant_joint import choose_rows
+    from .quant_measure import tile_size
+    from .quant_repair import _unpack
+
+    kept, changes = {}, {}
+    with safe_open(d.capture_name(index), framework="pt", device="cpu") as capture:
+        for name, p in proposed.items():
+            base = packed[name]
+            key = NAMES[name]
+            branch = d.group(key)
+            x, h, z = iq.imp_x({k:capture.get_tensor(k).to(device)
+                                for k in (branch, branch+"_ms")}, branch)
+            kept[name] = changes[name] = 0
+            tile = tile_size(p.shape[1])
+            for start in range(0,p.shape[0],tile):
+                old = base.data[start:start+tile]
+                new = p.data[start:start+tile]
+                shape = (len(old),p.shape[1])
+                before = _unpack(old,p.kind,shape,1.,device=device)
+                after = _unpack(new,p.kind,shape,1.,device=device)
+                use, _, _ = choose_rows(state[key][start:start+tile].to(device).float(),
+                                         before, after, h, z, x[iq.SAMPLES:])
+                mask = use.cpu().numpy()
+                new[~mask] = old[~mask]
+                kept[name] += int(mask.sum())
+                def ids(data):
+                    return read_ids(data.reshape(-1,data.shape[-1]), p.kind.name)
+                changes[name] += int(np.count_nonzero(ids(old) != ids(new)))
+                del before, after
+            del x, h, z
+    return kept, changes
 
 
 def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_bytes=None):
@@ -384,7 +424,17 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     finally:
         transfers.close()
     del transfers, gains, moments
+    retained = None
     with torch.no_grad():
+        if proposed and rows.guarded:
+            retained, changes = guard_block_rows(index, state, packed, proposed, device)
+            for name, p in proposed.items():
+                base[name].copy_(p.decode())
+            best = evaluate(base)
+            if best >= before or not any(retained.values()):
+                proposed, best, best_step = None, before, 0
+                changes = dict.fromkeys(packed, 0)
+                retained = dict.fromkeys(packed, 0)
         for name, p in (proposed or packed).items():
             base[name].copy_(p.decode())
         # Carry only the hard accepted block into the next layer.
@@ -408,6 +458,8 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                 steps=steps, backward_passes=draws, gradient_accumulation=accum,
                 unique_train_tokens=min(total, window_count*inputs.shape[1]),
                 processed_train_tokens=total)
+    if retained is not None:
+        meta["accepted_rows"] = retained
     if public:
         meta.update(validation_every=2, history_stride=stride, gsq_percent=budget.percent)
     return proposed, ref, nxt, meta
@@ -563,7 +615,8 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         for dest in embeds:
             dest.mul_(torch.tensor(config.hidden_size**.5, dtype=d.bf))
         del dest, matrix, pair
-    stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed)
+    stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed,
+                     guarded=bool(job and job.state.get("quality_policy")))
     del embeds
     safe = any(a["oom"] for info in records for a in info["attempts"])
     for i in range(restored, stop):

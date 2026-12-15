@@ -373,7 +373,7 @@ class ModelKL:
 
 
 @torch.no_grad()
-def _option(key, fmt, layer_cache=None):
+def _option(key, fmt, layer_cache=None, *, policies=None):
     import dense31 as d
     import iq31 as iq
 
@@ -385,14 +385,21 @@ def _option(key, fmt, layer_cache=None):
         if layer not in layer_cache:
             layer_cache.clear()
             layer_cache[layer] = iq.get_act(layer)
-        _, h, z = iq.imp_x(layer_cache[layer], iq.slot(key))
+        x, h, z = iq.imp_x(layer_cache[layer], iq.slot(key))
     kind = d.gguf.GGMLQuantizationType[fmt]
     width, size = d.gguf.GGML_QUANT_SIZES[kind]
     w = d.read(key, "cpu")
     torch.cuda.manual_seed(int(hashlib.sha256(key.encode()).hexdigest()[:8],16))
     parts = []
-    for tile in w.split(512):
-        _, encoded, _ = iq.cand(tile.to(d.dev).float(), h, z, kind)
+    policy = policies[fmt][key] if policies and fmt in policies else None
+    from .quant_measure import tile_size
+    for tile in w.split(tile_size(w.shape[1]) if policy else 512):
+        if policy:
+            from .quant_joint import encode
+            _, encoded, _, _ = encode(tile.to(d.dev).float(), h, z, int(fmt[2]),
+                                      dict(policy, expired=None), validation=x[iq.SAMPLES:])
+        else:
+            _, encoded, _ = iq.cand(tile.to(d.dev).float(), h, z, kind)
         parts.append(encoded.cpu())
     raw = torch.cat(parts).numpy().reshape(len(w), w.shape[1]//width, size)
     return Packed(raw, kind, tuple(w.shape), width)
@@ -432,7 +439,7 @@ def _options(keys, job):
     return choices
 
 
-def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=None):
+def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=None, policies=None):
     from .quant_adjacent import ROTATE, OptionCache, fingerprint, movable, neighborhoods, spec
 
     # Keep a common set of keys so both neighborhoods can share the
@@ -484,7 +491,8 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
         raise ValueError("KL calibration schedule differs from the checkpoint.")
     states = data["optimizers"]
     layer_cache = {}
-    cache = OptionCache(job, lambda key, fmt: _option(key, fmt, layer_cache))
+    cache = OptionCache(job, lambda key, fmt: _option(key, fmt, layer_cache, policies=policies)
+                        if policies else _option(key, fmt, layer_cache))
     model, active = None, None
 
     def activate(which):
@@ -608,6 +616,8 @@ def refine(handle, search, result, job):
     current = {r["name"]:result["plan"][reader.names[r["name"]]] for r in search.rows}
     profile = search.plan["profile"]
     exclude = set(iq2_floors()) if profile == "IQ2_S_M" else set()
+    # Neighborhood moves span exactly one precision level.
+    exclude.update(key for key, floor in (search.floors or {}).items() if current[key] == floor)
     protected = {r["name"] for r in result.get("repair", {}).get("remeasured", [])}
     exclude.update(k for k in current if reader.names[k] in protected)
     deadline = search.cutoff + search.config["kl_reserve"]
@@ -632,7 +642,7 @@ def refine(handle, search, result, job):
         summary["mode"] = "legacy_pairs"
     else:
         keys, chosen, summary = _adjacent(reader, search.rows, current, exclude, profile, job, deadline,
-                                          groups=search.groups)
+                                          groups=search.groups, policies=search.policies)
     if not chosen:
         return None, {}, summary
     delta = sum(v.data.nbytes-reader.tensors[reader.names[k]].n_bytes for k,v in chosen.items())

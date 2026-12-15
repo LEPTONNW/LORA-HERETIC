@@ -50,12 +50,16 @@ def replacement_allowed(result, key):
     repair = result["repair"]
     gate = repair["comparison"]
     return (repair.get("save_mode", "replace") == "replace"
+            and result.get("same_bpw_comparison", {}).get("passed", True) is True
             and repair["previous_id"]==key and gate["accepted"] is True
             and gate["candidate"]==summary(result["quality"])
             and improved(gate["previous"],gate["candidate"]))
 
 
-def selection_key(quality, *, balanced=False):
+def selection_key(quality, *, balanced=False, guarded=False):
+    if guarded:
+        from .quant_guard import rank as composite_rank
+        return composite_rank(quality)
     # The held-out report and replacement gate never drive proposal selection.
     metrics = quality["selection"]["metrics"]
     if not _valid(metrics):
@@ -114,6 +118,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
 
     mixed = profile in RCO
     balanced = quality_mode == "balanced"
+    from .quant_guard import VERSION, WEIGHTS, publish_allowed
+    guarded = bool(job and job.state.get("quality_policy") == VERSION)
+
+    def key_for(quality):
+        return selection_key(quality, balanced=balanced, guarded=guarded)
+
     plan_file = work/f"plan-{profile}.json"
     if mixed and not current_plan(plan_file, profile, target_bpw=target_bpw):
         raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
@@ -151,10 +161,15 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         # their own updated table. Never reuse a historical allocation by name.
         source = work if repair else d.work
         rows = json.loads((source / "sensitivity.json").read_bytes())
+        policies = None
+        if guarded:
+            from .quant_measure import second_pass
+            rows, policies, calibration["second_pass"] = second_pass(source, rows, quality_mode, job)
         # Old resume records predate the per-job time target.
         seconds = job.state.get("search_seconds", (3 if balanced else 8)*3600) if job else None
         search = Search(quality_mode, started if started is not None else time.monotonic(),
                         rows, plan, allocate31.solve, seconds=seconds)
+        search.policies = policies
         if group_source is not None:
             from .quant_groups import partition, verify_payload
 
@@ -185,23 +200,31 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 if job.seal(winner) != state["digest"]:
                     raise ValueError("저장된 GGUF 후보의 체크섬이 일치하지 않습니다.")
                 result = copy.deepcopy(state["winner"])
-                options.append((selection_key(result["quality"], balanced=balanced), winner, result, state["tag"]))
+                options.append((key_for(result["quality"]), winner, result, state["tag"]))
+                if guarded:
+                    search.floors = state.get("projection_floors", {})
                 if repair:
                     shared = {v["name"]:v for v in result["repair"]["remeasured"]}
             if state.get("search_finished"):
                 plans = ()
                 search.runs = state["runs"]
                 search.done = state["stop"]
-                if balanced:
-                    search.winning_layout = state["balanced_plan"]
+                if balanced or guarded:
+                    search.winning_layout = state["balanced_plan"] if balanced else state["winning_layout"]
                     search.prepare_layout(search.winning_layout)
                     search.winning_schedule = search.schedule
         replayed = 0
         for tag, layout in plans:
             begin = time.monotonic()
-            control = bool(search and search.raw)
-            if balanced:
+            control = bool(search and search.raw and not guarded)
+            if balanced or guarded:
                 search.prepare_layout(layout["plan"])
+            if guarded:
+                if "projection_floors" in state and state["projection_floors"] != search.floors:
+                    raise ValueError("Projection protection settings changed")
+                state["projection_floors"] = search.floors
+                if options and options[0][3] == "fast_reference" and not search.raw:
+                    search.reencode = set(search.schedule)
             if job and replayed < len(records):
                 from .quant_search import fingerprint
                 row = records[replayed]
@@ -241,7 +264,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             if repair and not control:
                 details = copy.deepcopy(repair)
                 refine(handle, profile, details, shared=shared,
-                       reencoded=search.reencode if balanced else ())
+                       reencoded=search.reencode if balanced or guarded else ())
                 handle.flush()
                 os.fsync(handle.fileno())
                 result = export31.inspect(handle,profile,target_bpw=target_bpw)
@@ -266,7 +289,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 result["rco_groups"] = dict(context, budgets=budgets, measured_bytes=measured,
                                             assigned_by="sensitivity DP with selection feedback",
                                             joint_loss="none" if balanced else "full-vocabulary KL")
-            rank = selection_key(quality, balanced=balanced)
+            rank = key_for(quality)
             selection = quality["selection"]
             if records and selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
                 raise ValueError("Candidate selection inputs changed")
@@ -274,7 +297,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                 actual_bpw=result["actual_bpw"],types=result["types"]))
             elapsed = time.monotonic()-begin
             records[-1].update(seconds=round(elapsed,3), eligible=not control)
-            if balanced:
+            if balanced or guarded:
                 records[-1]["selection_score"] = rank[0]
             if search:
                 from .quant_search import fingerprint
@@ -303,7 +326,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     state.update(slot=slot, tag=tag, winner=copy.deepcopy(result), digest=job.seal(handle))
                 state.pop("encoding", None)
                 job.save("selection", records=copy.deepcopy(records), solutions=search.solutions)
-            if balanced:
+            if balanced or guarded:
                 print(f"GGUF · {tag} · KL P95 {selection['metrics']['kl_p95']:.6f} · score {rank[0]:.6f}", flush=True)
             print(f"GGUF · {tag} · selection KL {selection['metrics']['kl_divergence']:.6f} · "
                   f"top-1 {selection['metrics']['top1_agreement_pct']:.2f}%",flush=True)
@@ -311,6 +334,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         if job and not state.get("search_finished"):
             if balanced:
                 state["balanced_plan"] = search.winning_layout
+            elif guarded:
+                state["winning_layout"] = search.winning_layout
             job.save("joint" if balanced else "KL", search_finished=True, runs=search.runs, stop=search.done)
         incumbent, winner, result, tag = options[0]
         if search and not (job and state.get("joint_finished")):
@@ -326,13 +351,15 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     handle = (job.open(stack, slot) if job else
                               stack.enter_context(tempfile.NamedTemporaryFile(mode="w+b", dir=work)))
                     search.resume_encoder = False
+                    # Only the measured KL overrides may differ from the incumbent.
+                    search.reencode = set()
                     search.overrides = overrides
                     candidate = export31.write_candidate(handle, profile, name, plan=layout,
                                                           target_bpw=target_bpw, reuse=winner, tuning=search)
                     quality = quality_report(handle, label="actual_kl", reference=reference)
                     if search.groups:
                         verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
-                    rank = selection_key(quality)
+                    rank = key_for(quality)
                     selection = quality["selection"]
                     if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
                         raise ValueError("KL selection inputs changed")
@@ -340,6 +367,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                         actual_bpw=candidate["actual_bpw"], types=candidate["types"],
                                         eligible=True, seconds=round(time.monotonic()-begin, 3),
                                         report_metrics=quality["metrics"], parent=tag))
+                    if guarded:
+                        records[-1]["selection_score"] = rank[0]
                     if rank < incumbent:
                         winner.close()
                         incumbent, winner, tag = rank, handle, "actual_kl"
@@ -399,7 +428,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 quality = quality_report(scratch, label="block_joint", reference=reference)
                 if search.groups:
                     verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
-                rank = selection_key(quality, balanced=balanced)
+                rank = key_for(quality)
                 selection = quality["selection"]
                 if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
                     raise ValueError("Block selection inputs changed")
@@ -407,7 +436,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                     actual_bpw=result["actual_bpw"], types=result["types"],
                                     eligible=True, seconds=round(time.monotonic()-begin, 3),
                                     report_metrics=quality["metrics"], parent=tag))
-                if balanced:
+                if balanced or guarded:
                     records[-1]["selection_score"] = rank[0]
                 if rank < incumbent:
                     winner.close()
@@ -441,16 +470,24 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             result["plan_selection"]["search"] = search.summary()
             calibration["rco_steps"] = sum(x.get("steps",0) for x in search.runs)
             print(f"GGUF · {quality_mode} · {search.done} · {len(records)} measurements",flush=True)
+        if guarded:
+            result["projection_floors"] = search.floors
+            result["plan_selection"].update(order=["score_asc","kl_asc","p95_asc","top1_desc","mean_hidden_nmse_asc"],
+                                           score_weights=WEIGHTS, transform="x/(1+x) except disagreement")
+            result["plan_selection"]["search"]["feedback"] = "composite selection score and layer drift"
         if mixed or repair:
             result["calibration"] = calibration
         if mixed:
             print(f"RCO · selected {tag} · {result['actual_bpw']:.6f} bpw",flush=True)
+        allowed = not guarded or publish_allowed(
+            result, job, work, separate=bool(repair and repair["save_mode"] == "separate"))
         if repair:
             before, after = summary(baseline), summary(result["quality"])
             mode = repair["save_mode"]
             if mode not in ("replace", "separate") or not comparable(before, after):
                 raise ValueError("기존 파일과 새 후보의 평가 기준 또는 측정값이 유효하지 않습니다.")
-            meets_gate = improved(before, after)
+            meets_gate = (improved(before, after)
+                          and result.get("same_bpw_comparison", {}).get("passed", True))
             gate = dict(previous=before, candidate=after, meets_quality_gate=meets_gate,
                         accepted=mode == "replace" and meets_gate)
             result["repair"]["comparison"] = gate
@@ -469,5 +506,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             elif not replacement_allowed(result,prior["id"]):
                 print(f"기존 GGUF와 JSON 유지 · 개선 기준 미충족 · {work/'comparison.json'}",flush=True)
                 return None
+        if not allowed:
+            return None
         _publish_bytes(winner,tmp,profile,result)
         return result

@@ -112,6 +112,8 @@ class Search:
         self.best = None
         self.replay = 0
         self.first_stage = None
+        self.policies = None
+        self.floors = None
         self.solutions = []
         self.estimate = 0.
         self.winning_layout = None
@@ -121,12 +123,19 @@ class Search:
         return not self.replay and self.clock() >= self.cutoff
 
     def prepare_layout(self, assignment):
+        if self.policies is not None:
+            self.schedule = {key:self.policies[fmt][key]["steps"] for key,fmt in assignment.items()
+                             if fmt in self.policies}
+            self.reencode = set()
+            return
         if self.mode == "balanced":
             self.schedule = tiers(self.rows, self.config["steps"], assignment)
             # Never reuse a tensor whose dtype stayed the same but whose tier changed.
             self.reencode = {k for k, v in self.schedule.items() if self.winning_schedule.get(k) != v}
 
-    def policy(self, name):
+    def policy(self, name, fmt=None):
+        if self.policies is not None:
+            return dict(self.policies[fmt][name], expired=None, fast_reference=self.raw)
         choices = self.config["choices"]
         if self.mode == "balanced":
             choices = choices[self.config["steps"].index(self.schedule[name])]
@@ -139,11 +148,22 @@ class Search:
                       round_no=round_no)
         if self.groups:
             config["groups"] = self.groups
+        if self.policies is not None:
+            config["projection_floors"] = self.floors
         if round_no < len(self.solutions):
             out = self.solutions[round_no]
         else:
             out = self.solve(self.plan["profile"], self.plan["target"], search=config)
+            if self.policies is not None:
+                out["projection_floors"] = config["projection_floors"]
             self.solutions.append(out)
+        if self.policies is not None:
+            self.floors = out["projection_floors"]
+            if round_no == 0:
+                from .quant_guard import PROJECTIONS
+                attn, mlp = (sum(k.endswith(suffix) for k in self.floors) for suffix in PROJECTIONS)
+                print(f"RCO · {out['initial']['payload_bpw']:.6f} bpw · "
+                      f"protected Attention O {attn} · MLP Down {mlp}", flush=True)
         self.runs.append(dict(round=round_no, steps=out["steps"],
                               dp_proxy=out["initial"]["objective"], dp_draws=out.get("dp_draws"),
                               samples=out.get("samples"),
@@ -158,15 +178,16 @@ class Search:
         base = self.allocate([1.]*len(self.rows), 0)
         initial = base["initial"]
         has_iq = any(v in ("IQ2_S", "IQ3_S") for v in initial["plan"].values())
-        if has_iq and not self.expired() and self.first_stage != "joint_gsq":
+        if has_iq and (self.policies is not None or not self.expired()) and self.first_stage != "joint_gsq":
             self.raw = True
-            yield "initial_dp", initial
+            yield "fast_reference" if self.policies is not None else "initial_dp", initial
             self.raw = False
         self.seen.add(fingerprint(initial))
         yield ("joint_gsq" if has_iq else "initial_dp"), initial
         # A distinct checkpoint is worth measuring even if the surrogate DP
         # wins. A KL comparison can reverse that ordering.
-        development = base.get("development") if self.groups else self.plan.get("alternative")
+        development = (base.get("development") if self.groups or self.policies is not None
+                       else self.plan.get("alternative"))
         for tag, candidates in (("rco", (base["best"], base["checkpoint"])),
                                 ("development", (development,))):
             for candidate in candidates:
@@ -209,7 +230,7 @@ class Search:
         if layout is not None and self.winning_layout and len(self.history) == 1:
             weights = [row.get("n", 1) for row in self.rows]
             tiers_changed = set()
-            if self.mode == "balanced":
+            if self.mode == "balanced" and self.policies is None:
                 schedule = tiers(self.rows, self.config["steps"], layout["plan"])
                 tiers_changed = {k for k, v in schedule.items() if self.winning_schedule.get(k) != v}
             changed = sum(size for size, row in zip(weights, self.rows)
@@ -219,7 +240,7 @@ class Search:
         return bool(self.replay) or self.cutoff - self.clock() > estimate
 
     def observe(self, layout, rank, quality, elapsed, evaluation):
-        if self.raw:
+        if self.raw and self.policies is None:
             return
         if not self.history:
             self.first_eval = evaluation
@@ -228,7 +249,7 @@ class Search:
         if not all(math.isfinite(x) and x >= 0 for x in drift):
             raise ValueError("Invalid selection drift")
         self.history.append(dict(rank=rank, plan=layout["plan"], drift=drift,
-                                 mean_kl=rank[1] if self.mode == "balanced" else rank[0]))
+                                 mean_kl=rank[1] if self.mode == "balanced" or self.policies else rank[0]))
         if self.best is None or rank < self.best:
             self.no_gain, self.best = 0, rank
             self.winning_layout = layout["plan"]
@@ -244,7 +265,7 @@ class Search:
                     elapsed_seconds=round(self.clock()-self.started, 3),
                     stage_limit=self.config["proposals"], stop=self.done, runs=self.runs,
                     choices=self.config["choices"], matrix_step_limits=(
-                        self.winning_schedule if self.mode == "balanced" else self.schedule),
+                        self.winning_schedule if self.mode == "balanced" or self.policies else self.schedule),
                     method="IQ joint code/scale refinement and projected Adam with discrete DP",
                     feedback=("selection mean/P95 KL score and hidden-state drift" if self.mode == "balanced"
                               else "selection KL and hidden-state drift during proxy search"),

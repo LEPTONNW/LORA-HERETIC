@@ -42,7 +42,7 @@ The first decision in a new search is **which weights to use for refusal scoring
 | Base | During the search | When you save the selected trial |
 | --- | --- | --- |
 | **Original BF16** | Generate responses with the candidate applied to the original weights. | Merge the LoRA into the original BF16 weights. |
-| **Q8, NVFP4, Q6 or Q4** | Build a temporary GGUF from the original once and apply each candidate to that base in turn. | Restore the evaluation model’s text weights to BF16, then merge the LoRA. |
+| **Q8, NVFP4, Q6 or Q4** | Build a temporary GGUF from the original once and apply each candidate to that base in turn. | Restore the selected quantized text weights to BF16, merge LoRA and save both BF16 and a GGUF at the search precision. |
 
 You choose the deployment format later. In the Gemma 4 experiment, I ran the search with **NVFP4**, merged **Trial 96** and exported both **IQ2_S and IQ3_S** from that merge.
 
@@ -93,13 +93,15 @@ In the results menu, choose **Select a trial to apply** and pick a trial number.
 
 The browser and export menu keep their selections separately. Note the trial number, click **Free GPU** and choose the same number when you save.
 
-## 4. Merge the selected trial into safetensors
+## 4. Save the merged trial
 
 1. Select the trial you tested in the results menu. If you closed the session, use **Resume** to reopen the completed search.
 2. Choose **Save to a local folder** and use `output\` or a new folder inside it.
 3. Choose **Merge LoRA and save the full model**. Wait for the weight files and `kl-divergence.json` to finish writing.
 
-This merged model is the source for your final GGUF. In a filename such as `model-NVFP4-*.safetensors`, NVFP4 identifies the base used for the search. The restored text weights are stored in BF16 and retain the effects of the earlier quantization. Check `original_to_saved` in `kl-divergence.json` to compare the saved model with the original checkpoint.
+For a quantized search, the exporter verifies the trial base by SHA-256, restores its text weights to BF16 and merges the selected LoRA. The BF16 safetensors retain the initial quantization error and include the original vision weights. The accompanying text GGUF keeps the original codes for unchanged matrices and re-encodes only the updated ones. A BF16 search saves the original-precision merge alone. Check `original_to_saved` in `kl-divergence.json` for the comparison with the original checkpoint.
+
+Keep both formats, `ara-weights.json` and `layerwise-ara.json` together. GSQ and RCO read unchanged matrices from the GGUF and the updated ones from the merged BF16 shards. Quality metrics use those BF16 shards as the reference. The final GGUF report records the pair under `ara_input`.
 
 [Layerwise ARA details in Korean](LAYERWISE_ARA.md) · [Full user guide in Korean](docs/guide-ko.md)
 
@@ -109,7 +111,7 @@ To keep the ARA changes, open **5 Quantize** and **choose the merged model you j
 
 ![Tab 5 measuring sensitivity for IQ2_S using the merged Trial 96 model](docs/images/05-quantization.jpg)
 
-1. Choose a format. For a mixed profile, use **↑/↓** to highlight **Quality** and **←/→** to select a preset. Give the export a unique filename.
+1. Choose a format. For a mixed profile, use **↑/↓** to highlight **Quality** and **←/→** to select a preset. The exporter adds `-Fast`, `-Balance`, `-HQ` or `-Ultra` before `.gguf` according to the preset. Choose a new base name to keep multiple exports of the same format and quality.
 2. **Measure weight sensitivity** estimates output errors for 411 matrices and prepares the allocation plan. You can also go straight to **Export GGUF**, which runs the necessary measurements first.
 3. **Export GGUF** writes the final file and its `.gguf.json` report to `quantization\<format folder>\`. The report includes the layer assignments and quality metrics.
 
@@ -127,9 +129,11 @@ The quality selector appears for IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S and Q4_K_
 
 To pause a High Quality job, press **C** on tab 5 and confirm. Select **Resume HQ** on the same tab, choose the saved job with the arrow keys and confirm with Enter. The checkpoint keeps completed candidates, KL optimizer state and the accepted layer outputs under `cache/quant-resume`. An unfinished unit may run again. Keep the original model and cache in place until the job finishes.
 
-**High Quality** also refines Attention and MLP together within each layer of the leading candidate. It keeps the chosen formats and codes, then trains GGML scale multipliers with Lion, accumulating four windows per step. The quantized stream carries earlier errors into the next layer. The BF16 stream supplies the target. The final pass uses a 95% VRAM target for full layers, 90% for split layers and 85% on an out-of-memory retry. The JSON report records peaks and acceptance in `block_refinement`.
+**High Quality** also refines Attention and MLP together within each layer of the leading candidate. It keeps each matrix format and jointly learns legal GGML code indices and scale multipliers with Lion. Each block uses 32 Lion steps, averaging gradients over four 1,024-token windows per step with independent Gumbel draws. Two passes through 64 training windows process 131,072 tokens per block. Two separate windows provide validation. The block pass includes the original code among 4 choices for 2-bit, 5 for 3–4-bit and up to 6 for higher precisions. When the code tables exceed the GPU budget, two 32 MiB buffers stream tiles from RAM. The quantized stream carries earlier errors into the next layer. The BF16 stream supplies the target. The final pass uses a 95% VRAM target for full layers, 90% for split layers and 85% on an out-of-memory retry. The JSON report records peaks and acceptance in `block_refinement`.
 
-Balanced and High Quality learn the code probabilities and block scales together. The allocator projects the update, restores the byte budget, transports momentum and solves a discrete assignment on every enhanced step. It optimizes a reconstruction proxy. Measured **selection KL** and layer drift then guide subsequent allocations. High Quality follows this search with up to 32 updates using gradients of the actual full-vocabulary KL. Up to 24 matrices can exchange precision at the same byte budget. Two Gumbel samples per update use exact DP, bias-corrected Adam, retraction and momentum transport. The final noise-free assignment competes against the incumbent before joint block refinement. Duplicate layouts, stalled improvement or limited time can shorten the search. A running export and its integrity checks can extend past the time target.
+**High Quality assigns four separate byte budgets** for regular attention, regular MLP, ARA-modified attention output projections and ARA-modified MLP down projections. Each round derives feasible budgets from sensitivity and prior selection results. RCO optimizes each group independently, then uses one joint full-model KL backward pass per sample while preserving the winning budgets. Unmodified models use two groups. The GGUF report records budgets and measured tensor sizes in `rco_groups`. Existing sensitivity measurements can be reused.
+
+Balanced and High Quality learn the code probabilities and block scales together. The allocator projects the update, restores the byte budget, transports momentum and solves a discrete assignment on every enhanced step. It optimizes a reconstruction proxy. Measured **selection KL** and layer drift then guide subsequent allocations. High Quality follows this search with up to 32 updates using gradients of the actual full-vocabulary KL. Every eligible decoder matrix (up to 410) compares its current format with one adjacent precision under the same byte budget. When both directions are feasible, the search switches every eight steps and keeps separate optimizer states. Embeddings and protected matrices stay fixed. Two Gumbel samples per update use exact DP, bias-corrected Adam, retraction and momentum transport. The final noise-free assignment competes against the incumbent before joint block refinement. Duplicate layouts, stalled improvement or limited time can shorten the search. A running export and its integrity checks can extend past the time target.
 
 Check `plan_selection.candidates` for per-stage scores, `plan_selection.search` for iterations and stopping reason, and `iq_refinement` for the chosen IQ tensors. The raw IQ control is diagnostic only. The final report uses separate answers. For the exact procedure, see the [quantization guide (Korean)](QUANTIZATION.md).
 
@@ -202,7 +206,7 @@ To enable web chat, build the server once from the project root.
 gradle.bat -p .\trial-chat bootJar
 ```
 
-Plan for about 58.25 GiB for the original weights. During the NVFP4 merge, the temporary restored model and the final export can take about 116 GiB of additional space together. The first IQ2_S export needs about 46 GiB for calibration and candidate files. See the [Windows setup guide in Korean](docs/setup-windows.md) for the directory layout and optional native builds.
+Plan for about 58.25 GiB for the original weights. An NVFP4 search saves roughly 58.25 GiB of merged BF16 shards and 16.1 GiB of merged GGUF. Allow about 93.1 GiB of extra space during export if the temporary evaluation GGUF is on the same drive. The first IQ2_S export needs about 46 GiB for calibration and candidate files, plus scratch space for High Quality. See the [Windows setup guide in Korean](docs/setup-windows.md) for the directory layout and optional native builds.
 
 ### 3. Open the terminal UI
 

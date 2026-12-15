@@ -212,8 +212,21 @@ def _write_input_lookup(file, decode, output_pos, output, scale, progress=None):
             progress()
 
 
-def write_base(stream, gg, file, precision, *, progress=None, export_name=None):
-    """Stream the unmodified text tensors, never the vision weights or a merged model."""
+def _copy_packed(source, target, item, digest):
+    source.seek(item.offset)
+    remaining = item.length
+    while remaining:
+        raw = source.read(min(16 * 1024**2, remaining))
+        if not raw or target.write(raw) != len(raw):
+            raise IOError("Incomplete packed Trial matrix")
+        digest.update(raw)
+        remaining -= len(raw)
+
+
+def write_base(stream, gg, file, precision, *, progress=None, export_name=None, reuse=None):
+    """Write a text GGUF, optionally keeping exact codes from the evaluated Trial."""
+    if reuse is not None and (not export_name or reuse[1].precision != precision):
+        raise ValueError("Trial precision mismatch during merged export")
     from .utils import print
     store = stream.store
     if (not export_name and store.root != PROJECT / "models") or len(stream.layers) != 60:
@@ -314,9 +327,9 @@ def write_base(stream, gg, file, precision, *, progress=None, export_name=None):
             progress(file.tell() - data_start, payload)
             next_report = now + 1
 
-    available = shutil.disk_usage(PROJECT).free
+    available = shutil.disk_usage(Path(file.name).parent if export_name else PROJECT).free
     if available < payload:
-        raise OSError(f"Temporary {precision} needs {payload/1e9:.2f} GB. Only {available/1e9:.2f} GB available.")
+        raise OSError(f"{export_name or 'Temporary'} {precision} needs {payload/1e9:.2f} GB. Only {available/1e9:.2f} GB available.")
     lookup_bytes = tensors["token_embd.weight"].nbytes
     layer_bytes = [0] * (len(stream.layers) + 1)
     for key, tensor in tensors.items():
@@ -354,7 +367,16 @@ def write_base(stream, gg, file, precision, *, progress=None, export_name=None):
                 reader.seek(entry.offset)
                 scale = np.float32(1)
                 matrix = None
-                if tied and key == "token_embd.weight":
+                name = hf_names[key]
+                cached = (reuse[1].weights[name] if reuse is not None and name not in reuse[2]
+                          and len(entry.shape) == 2 else None)
+                if cached is not None:
+                    if cached.kind != info.dtype.name or cached.length != info.nbytes:
+                        raise ValueError(f"Different Trial matrix layout: {name}")
+                    scale = np.float32(cached.scale)
+                    if key in scale_keys:
+                        scales[scale_keys[key]] = scale
+                elif tied and key == "token_embd.weight":
                     # GGML GET_ROWS uses the block scales, without a global multiplier.
                     scales["token_embd.scale"] = scale
                 elif key == "output.weight":
@@ -374,6 +396,9 @@ def write_base(stream, gg, file, precision, *, progress=None, export_name=None):
                 cols = entry.shape[-1]
                 remaining = math.prod(entry.shape[:-1])
                 block = max(1, min(2**21 // cols, math.ceil(remaining / workers)))
+                if cached is not None:
+                    _copy_packed(reuse[0], file, cached, digest)
+                    remaining = 0
                 while remaining:
                     jobs = []
                     for _ in range(workers):

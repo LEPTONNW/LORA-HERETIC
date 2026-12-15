@@ -96,17 +96,16 @@ def _dispose_pair(path, side, receipt, identities):
         raise OSError("기존 파일 삭제를 완료하지 못했습니다.")
 
 
-def rebuild(key, receipt, name, *, fresh=False, quality_mode="fast"):
+def rebuild(key, receipt, name, *, fresh=False, quality_mode="fast", gsq_percent=None):
     path, side, meta = _approved_pair(key, receipt)
     _idle(key)
     identities = [(p.stat().st_dev, p.stat().st_ino, p.stat().st_size, p.stat().st_mtime_ns)
                   for p in (path, side)]
-    if not name:
-        name = path.stem[:110] + "-R" + uuid4().hex[:8]
+    name = q.output_name(name, quality_mode, repair_stem=path.stem)
     target = q.destination(name, meta["profile"])
     if target == path:
         raise ValueError("새 GGUF에는 다른 파일 이름이 필요합니다.")
-    result = q.run(meta["source"], meta["profile"], name, prior=meta, fresh=fresh, quality_mode=quality_mode)
+    result = q.run(meta["source"], meta["profile"], name, prior=meta, fresh=fresh, quality_mode=quality_mode, gsq_percent=gsq_percent)
     if result is None:
         return False
     _idle(key)

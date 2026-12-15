@@ -38,6 +38,7 @@ def _decoder(gg, kind):
         "Q8_0": ("q8_0", 32, 34),
         "Q6_K": ("q6_K", 256, 210),
         "Q4_K": ("q4_K", 256, 144),
+        "Q5_K": ("q5_K", 256, 176),
         "NVFP4": ("nvfp4", 64, 36),
     }[kind]
     fn = getattr(gg, "dequantize_row_" + symbol)
@@ -144,10 +145,17 @@ def _measure(evaluator, entries, label):
     return score.value
 
 
-def save_trial(evaluator, trial, destination, text_entries, digest):
+def save_trial(evaluator, trial, destination, trial_base, digest):
     model = evaluator.model
     stream = model.layer_stream
     precision = model.settings.trial_format or "BF16"
+    text_entries = None
+    if precision != "BF16":
+        from .trial_pair import trial_entries
+
+        text_entries = trial_entries(stream.store, trial_base, precision, digest, destination)
+    elif trial_base is not None or digest is not None:
+        raise ValueError("BF16 export cannot use a quantized Trial base")
     kl = evaluator.layerwise_kl()
     trial_score = next(
         score["score"]["value"] for score in trial.user_attrs["scores"] if score["name"] == kl.name
@@ -162,6 +170,13 @@ def save_trial(evaluator, trial, destination, text_entries, digest):
     saved = Checkpoint(Path(destination))
     if saved.entries.keys() != stream.store.entries.keys():
         raise ValueError("Saved model does not contain the complete source tensor set.")
+    pair = None
+    if text_entries is not None:
+        from .trial_pair import export_pair
+
+        changed = {k for k, mod in stream.projections.items()
+                   if torch.count_nonzero(mod.lora_B["default"].weight.detach()).item()}
+        pair = export_pair(saved, trial.user_attrs["index"], trial_base, changed)
     merged = {name: e for name, e in saved.entries.items() if name.startswith("model.language_model.")}
     base_kl = 0.0 if text_entries is None else _measure(evaluator, text_entries, precision + " 복원본")
     final_kl = _measure(evaluator, merged, precision + " 병합본")
@@ -170,6 +185,7 @@ def save_trial(evaluator, trial, destination, text_entries, digest):
         "base_precision": precision,
         "text_storage_dtype": "BF16",
         "packed_text_sha256": digest,
+        "merged_gguf": pair,
         "reference": "original BF16",
         "metric": "mean first-token KL(reference || candidate), nats",
         "prompts": kl.scorer.settings.model_dump(mode="json")["prompts"],

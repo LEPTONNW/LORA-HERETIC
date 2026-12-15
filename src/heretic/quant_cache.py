@@ -11,7 +11,6 @@ from pathlib import Path
 from uuid import uuid4
 
 from .project_paths import ROOT
-from .win_recycle import recycle
 
 _ID = re.compile(r"[0-9a-f]{64}")
 _LAYERS = {f"activation-{i:02}" for i in range(60)} | {"head"}
@@ -52,8 +51,8 @@ def _manifest(folder):
     return data["signature"]
 
 
-def recycle_measurements(work: Path, signature: str, profiles) -> int:
-    """Reset only the selected capture's shared measurements and derived plans under lease."""
+def delete_measurements(work: Path, signature: str, profiles) -> int:
+    """Permanently delete only this capture's shared measurements and default plans."""
     _check_directory(work)
     if _manifest(work) != signature or not _complete(_files(work)):
         raise ValueError(f"민감도 기록과 원본 모델을 확인할 수 없습니다. {work}")
@@ -82,13 +81,18 @@ def recycle_measurements(work: Path, signature: str, profiles) -> int:
             if (not os.path.samestat(previous, now) or previous.st_size != now.st_size
                     or previous.st_mtime_ns != now.st_mtime_ns or os.path.lexists(work / name)):
                 raise ValueError(f"GSQ measurement changed during reset: {name}")
-        recycle(bundle)
-        if os.path.lexists(bundle):
-            raise OSError(f"휴지통 이동을 확인할 수 없습니다. {bundle}")
+        # Stage and validate every entry before the first irreversible operation.
+        # Invalidate the completion marker first if deletion is interrupted.
+        for name in sorted(selected, key=lambda n: n != "sensitivity.json"):
+            path = bundle / name
+            path.unlink()
+            if os.path.lexists(path):
+                raise OSError(f"측정 기록 영구 삭제를 확인할 수 없습니다. {path}")
+        bundle.rmdir()
     except BaseException:
         if os.path.lexists(bundle) and bundle.resolve() == bundle:
             for name in reversed(moved):
-                if not os.path.lexists(work / name):
+                if os.path.lexists(bundle / name) and not os.path.lexists(work / name):
                     (bundle / name).rename(work / name)
             if not any(bundle.iterdir()):
                 bundle.rmdir()

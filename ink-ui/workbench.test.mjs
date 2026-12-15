@@ -210,13 +210,51 @@ test('keyboard selection, name editing and stop confirmation never launch a job 
   assert.equal(ui.tab,5)
 })
 
+test('quality suffixes match the preview and the actual export for all four modes',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.setTab(4)
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  const screen=(columns=120)=>Screen({ui,columns,rows:30}).props.children
+    .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+  for(const [mode,tag] of Object.entries({fast:'Fast',balanced:'Balance',high:'HQ',high_plus:'Ultra'})){
+    tool.selectedQuality=mode
+    const expected='Trial-096-'+tag
+    assert.equal(tool.outputName(),expected)
+    assert.ok(screen().includes(expected+'.gguf'))
+    await tool.quant(false)
+    if(mode==='high_plus'){
+      tool.input('',{return:true})
+      await Promise.resolve()
+    }
+    assert.equal(calls.at(-1).at(-1),expected)
+    assert.ok(screen().includes(expected+'.gguf'))
+    tool.job.emit('close',0)
+  }
+  tool.qIndex=2
+  tool.input('',{return:true})
+  assert.equal(tool.draft,'Trial-096')
+  tool.input('u',{ctrl:true})
+  tool.input('내모델-hq-HQ.gguf',{})
+  tool.input('',{return:true})
+  assert.equal(tool.outputName(),'내모델-Ultra')
+  tool.selectedQuality='high'
+  assert.equal(tool.outputName(),'내모델-HQ')
+  tool.filename='가'.repeat(128)
+  tool.selectedQuality='balanced'
+  assert.equal(tool.outputName(),'가'.repeat(120)+'-Balance')
+  assert.ok(screen(59).includes('-Balance.gguf'))
+  tool.filename='custom'
+  tool.format='NVFP4'
+  assert.equal(tool.outputName(),'custom-Fast')
+})
+
 test('tab 5 quality preset is localized and reaches export only for mixed profiles',async()=>{
   const ui=session(), tool=ui.tools
   ui.setTab(4)
   tool.qIndex=1
   tool.input('',{downArrow:true})
   assert.equal(tool.qIndex,tool.qualityRow)
-  for(const [quality,key] of [['balanced','rightArrow'],['high','return'],['fast','rightArrow'],['high','leftArrow']]){
+  for(const [quality,key] of [['balanced','rightArrow'],['high','return'],['high_plus','rightArrow'],['fast','rightArrow'],['high_plus','leftArrow'],['high','leftArrow']]){
     tool.input('',{[key]:true})
     assert.equal(tool.quality,quality)
     for(const language of languages){
@@ -266,6 +304,7 @@ test('quantization resume selects a stored job and confirms its save mode',async
   tool.input('',{return:true})
   await new Promise(resolve=>setImmediate(resolve))
   assert.deepEqual(calls,[['--resume-replace','b'.repeat(32)]])
+  assert.equal(tool.jobOutput,'other')
   tool.job.emit('close',0)
 })
 
@@ -308,7 +347,7 @@ test('measurement menu defaults to reuse, cancels safely and resets only the cho
   press('downArrow')
   press('return')
   await Promise.resolve()
-  assert.deepEqual(calls[2],['--quality','high','output','Q4_K_M','Trial-096'])
+  assert.deepEqual(calls[2],['--quality','high','output','Q4_K_M','Trial-096-HQ'])
   tool.job.emit('close',0)
 })
 
@@ -352,5 +391,70 @@ test('fresh GGUF remeasurement waits for the existing save approval',async()=>{
   }
   await Promise.resolve()
   assert.deepEqual(calls[0].slice(0,6),['--quality','high','--fresh-measurements','--replace-approved',file.id,file.receipt])
+  tool.job.emit('close',0)
+})
+
+test('High Quality+ offers an explicit 1–100% choice before launching the worker',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.setTab(4)
+  tool.selectedQuality='high_plus'
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  tool.qIndex=4
+  const press=k=>ui.input('',{[k]:true},()=>assert.fail('unexpected exit'))
+  press('return')
+  assert.equal(tool.confirming,'plus')
+  press('leftArrow')
+  for(let p=1;p<=100;p++){
+    assert.equal(tool.plusPlan.percent,p)
+    press('rightArrow')
+  }
+  assert.deepEqual(tool.plusPlan,{percent:100,tokens:335544320,steps:81920,windows:16384})
+  for(const language of languages){
+    ui.t=translator(language)
+    const screen=Screen({ui,columns:124,rows:32}).props.children
+      .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+    for(const part of ['335,544,320','81,920','FineWeb-Edu',ui.t('qPlusTitle')])assert.ok(screen.includes(part),part)
+  }
+  press('escape')
+  assert.equal(calls.length,0)
+  press('return')
+  ui.input('101',{})
+  press('return')
+  assert.equal(tool.confirming,'plus')
+  press('backspace')
+  assert.equal(tool.plusPlan.percent,10)
+  press('return')
+  await Promise.resolve()
+  assert.deepEqual(calls[0],['--quality','high_plus','--gsq-percent','10','output','Q4_K_M','Trial-096-Ultra'])
+  tool.job.emit('close',0)
+  await tool.quant(true)
+  assert.deepEqual(calls[1],['output','GSQ','Trial-096'])
+  tool.job.emit('close',0)
+  ui.stats.quantResume=[{id:'a'.repeat(32),source:'models',name:'A',profile:'Q4_K_M',quality:'high_plus',gsq_percent:37}]
+  await tool.resume(tool.checkpoint)
+  assert.equal(tool.plusPercent,37)
+  assert.equal(tool.quality,'high_plus')
+  assert.deepEqual(calls[2],['--resume',tool.checkpoint.id])
+  tool.job.emit('close',0)
+})
+
+test('High Quality+ preserves explicit repair approval after percentage entry',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/Q4/Model.gguf',receipt:'receipt'})
+  ui.setTab(4)
+  tool.selectedQuality='high_plus'
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  file.name='Model-Balance'
+  tool.confirmRepair(file,true)
+  assert.equal(tool.confirming,'plus')
+  tool.input('7',{})
+  tool.input('',{return:true})
+  assert.equal(tool.confirming,'repair')
+  assert.equal(calls.length,0)
+  tool.input('y',{})
+  await Promise.resolve()
+  assert.deepEqual(calls[0].slice(0,-1),['--quality','high_plus','--gsq-percent','7','--fresh-measurements','--replace-approved',file.id,file.receipt])
+  assert.equal(calls[0].at(-1),'Model-Rffffffff-Ultra')
+  assert.equal(calls[0].at(-1),tool.approval.output)
   tool.job.emit('close',0)
 })

@@ -83,23 +83,36 @@ def _measure(device, budget, percent, record):
         torch.cuda.set_per_process_memory_fraction(previous, device)
 
 
-def run_bounded(job, sizing, device, log, *, force_split=False, safe=False):
+def run_bounded(job, sizing, device, log, *, force_split=False, safe=False, cache_bytes=0):
     """job returns CPU results only. No packed weight changes before success."""
     fixed, variable, units = sizing
     parts = 1
     while device.type == "cuda":
         torch.cuda.empty_cache()
         budget = _snapshot(device)
+        streamed = bool(cache_bytes and (safe or force_split or
+                        budget.resident + fixed + variable + cache_bytes > budget.allowance(95)))
         percent, required = budget.plan(fixed, variable, units, safe=safe, force_split=force_split)
+        if streamed and percent == 95:
+            percent = 90
+            if budget.resident + fixed + variable > budget.allowance(percent):
+                percent, required = budget.plan(fixed, variable, units, force_split=True)
         if required is None:
             break
         parts = max(parts, required)
         record = dict(device=str(device), limit_pct=percent, parts=parts, oom=False)
+        kwargs = {}
+        if streamed:
+            # Keep complete logits/gradient pairs on the GPU while they fit.
+            # CPU-resident alternatives and moments use a bounded transfer ring.
+            free = budget.allowance(percent) - budget.resident - fixed - math.ceil(variable / parts)
+            kwargs["gpu_bytes"] = max(0, free)
+            record.update(streaming=True, score_budget_bytes=kwargs["gpu_bytes"])
         log.append(record)
         start = time.monotonic()
         try:
             with _measure(device, budget, percent, record):
-                result = job(device, parts)
+                result = job(device, parts, **kwargs)
             return result
         except torch.cuda.OutOfMemoryError:
             record["oom"] = True

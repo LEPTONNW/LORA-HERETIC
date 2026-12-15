@@ -35,6 +35,16 @@ function trim(text,n) {
   }
   return out+'…'
 }
+function fileTail(text,n) {
+  if(widthOf(text)<=n)return text
+  let suffix='', used=1
+  for(const c of Array.from(text).reverse()){
+    used+=widthOf(c)
+    if(used>n)break
+    suffix=c+suffix
+  }
+  return '…'+suffix
+}
 function fit(w, ...content) {
   let left = w
   const out=[]
@@ -462,9 +472,23 @@ function toolRows(ui,w,space){
     const selected=i===index,fill=selected?raised:panel
     const lw=w>88?26:Math.min(21,Math.floor(w*.31))
     rows.push(inset(w,fill,title(selected?'›  ':'   ',mint),
-      fit(lw,piece(label,selected?mint:soft,selected)),piece(content,color,selected)))
+      fit(lw,piece(label,selected?mint:soft,selected)),piece(q && i===2?fileTail(content,w-lw-7):content,color,selected)))
   }
   const banner=(left,right,color=mint)=>rows.push(inset(w,bg,split(w-4,title(left,color),sub(right))))
+  if(q && tool.confirming==='plus'){
+    const plan=tool.plusPlan, num=n=>n.toLocaleString('en-US')
+    banner(t('qMode_high_plus'),tool.format+' · GSQ')
+    rows.push(inset(w,raised,title('‹  '+(tool.plus.draft||'_')+'%  ›   ',gold),title(t('qPlusTitle')+'   1–100%',mint)))
+    if(plan){
+      rows.push(inset(w,panel,title(num(plan.tokens)+' tokens  ·  '+num(plan.steps)+' Lion steps',blue)))
+      if(space>=8)rows.push(inset(w,panel,sub('100% = 16,777,216 × 20 = 335,544,320 tokens')))
+      if(space>=9)rows.push(inset(w,panel,sub('FineWeb-Edu  ·  '+num(plan.windows)+' × 1,024 tokens')))
+    }else rows.push(inset(w,raised,title(t('qPlusRange'),red)))
+    rows.push(inset(w,panel,piece(t('qPlusSource'),mint)))
+    rows.push(inset(w,panel,piece(t('qPlusWarning'),gold)))
+    if(space>=7)rows.push(inset(w,bg,sub(t('qPlusKeys'))))
+    return rows
+  }
   if(q && tool.confirming==='measure'){
     const {source,fresh}=tool.measurement
     banner(t('qRecords'),t(source.id?'qRebuild':'qMeasure'))
@@ -484,7 +508,7 @@ function toolRows(ui,w,space){
   }
   if(q && tool.confirming==='resume'){
     const c=tool.resumeChoice
-    banner(t('qResume'),c.status)
+    banner(t('qResume'),(c.gsq_percent?t('qMode_high_plus')+' '+c.gsq_percent+'% · ':'')+c.status)
     rows.push(inset(w,panel,title(c.source+' · '+c.profile+' · '+c.name,blue)))
     if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
     rows.push(inset(w,panel,title(t('qResumeAsk'),gold)))
@@ -496,8 +520,8 @@ function toolRows(ui,w,space){
     rows.push(inset(w,raised,title(t('qRetire'),red)))
     rows.push(inset(w,panel,title('− '+file.folder,gold)))
     rows.push(inset(w,panel,sub('− '+file.name+'.gguf.json')))
-    rows.push(inset(w,panel,title('+ '+file.output+'.gguf',mint)))
-    rows.push(inset(w,bg,sub(file.profile+' · '+t('qMode_'+file.quality)+' · '+t('qGate'))))
+    rows.push(inset(w,panel,title('+ '+fileTail(file.output+'.gguf',w-6),mint)))
+    rows.push(inset(w,bg,sub(file.profile+' · '+t('qMode_'+file.quality)+(file.percent?' '+file.percent+'%':'')+' · '+t('qGate'))))
     rows.push(inset(w,bg,title(t('qRepairKeys'),gold)))
     return rows
   }
@@ -505,17 +529,18 @@ function toolRows(ui,w,space){
   if(q){
     const p=tool.profile
     const target=p?.bpw ? t('qTarget')+' '+p.bpw.toFixed(p.bpw===6.5625?4:2)+' bpw' : 'llama.cpp b12977'
+    const filename=(tool.job && tool.jobOutput || tool.outputName())+'.gguf'
     if(space>=7)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
     if(tool.checkpoint && !tool.job){
       const c=tool.checkpoint
-      line(7,t('qResume'),'‹ '+c.profile+' · '+c.status+' · '+c.name+' ›',mint)
+      line(7,t('qResume'),'‹ '+c.profile+(c.gsq_percent?' · GSQ+ '+c.gsq_percent+'%':'')+' · '+c.status+' · '+c.name+' ›',mint)
     }
     line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
       const mode=tool.quality
       const goal={fast:'20–40 min',balanced:'1–2 h',high:'8 h+'}[mode]
-      line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+t('qQualityTarget')+' '+goal,mint)
+      line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
     if(space>=15 && !tool.repair){
       let choices=[], used=0
@@ -529,10 +554,11 @@ function toolRows(ui,w,space){
       }
       if(choices.length)rows.push(inset(w,panel,choices))
     }
-    line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.name+'.gguf',tool.editing?gold:ink)
+    line(2,t('qFilename'),tool.editing?tool.draft+'▏':filename,tool.editing?gold:ink)
     line(3,t('qRecords'),t(tool.repair?'qRebuild':'qMeasure')+'  ›'+(w>=84?'   ·   411 matrices':''),violet)
     line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
-    rows.push(inset(w,bg,sub('quantization\\'+(p?.sub||'—')+'\\'),title(tool.name+'.gguf',soft)))
+    const directory='quantization\\'+(p?.sub||'—')+'\\'
+    rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
     if(tool.job || tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
     if(rows.length<space-1)rows.push(inset(w,bg,sub(t(tool.repair?'qRepairHint':p?.rco?'qCal':'qFixed'))))
   }else{
@@ -566,7 +592,7 @@ function frame(ui,{w,height,top},now) {
   let help
   if (ui.tab>=4) {
     body.push(...toolRows(ui,w,space))
-    help=t(ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
+    help=t(ui.tools.confirming==='plus'?'qPlusKeys':ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
   } else if (ui.tab===3) {
     body.push(...settings(ui,w,space))
     help=t('languageKeys')

@@ -30,6 +30,8 @@ TARGETS = {"IQ2_XS": 2.50, "IQ2_S": IQ2_TARGET, "IQ2_S_M": IQ2_S_M_TARGET,
            "Q4_K_M": 4.85, "NVFP4": 4.50, "Q6_K": 6.5625, "Q8_0": 8.50}
 RCO = ("IQ2_XS", "IQ2_S", "IQ2_S_M", "IQ3_XS", "IQ3_S", "Q4_K_M")
 CALIBRATED = RCO
+QUALITY_SUFFIX = {"fast": "Fast", "balanced": "Balance", "high": "HQ", "high_plus": "Ultra"}
+_QUALITY_END = re.compile(r"(?:-(?:Fast|Balance|HQ|Ultra))+\Z", re.ASCII | re.IGNORECASE)
 TOKEN_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json",
                "chat_template.jinja", "generation_config.json")
 
@@ -65,11 +67,35 @@ def sources():
     return result
 
 
-def destination(name, profile):
+def _validate_name(name):
     if (not name or len(name) > 128 or name != name.strip() or name.endswith(".")
             or not re.fullmatch(r"[\w .()+-]+", name) or Path(name).is_reserved()
             or name.lower().endswith(".gguf")):
         raise ValueError("파일 이름만 입력하세요. 확장자와 경로는 자동으로 붙습니다.")
+
+
+def base_name(name):
+    """Remove only trailing quality tags, leaving model names and BPW intact."""
+    return _QUALITY_END.sub("", name)
+
+
+def output_name(name, quality_mode, *, repair_stem=None):
+    """Name new exports consistently with Ink and leave old checkpoint paths intact."""
+    from .quant_resume import active
+
+    saved = active.state.get("identity") if active else None
+    if saved and (name == saved["name"] or (not name and repair_stem is not None)):
+        return saved["name"]
+    if not name and repair_stem is not None:
+        name = base_name(repair_stem)[:110] + "-R" + uuid4().hex[:8]
+    _validate_name(name)
+    suffix = "-" + QUALITY_SUFFIX[quality_mode]
+    stem = base_name(name)[:128-len(suffix)]
+    return base_name(stem) + suffix
+
+
+def destination(name, profile):
+    _validate_name(name)
     folder = QUANTIZATION / PROFILES[profile]
     for path in (QUANTIZATION, folder):
         if path.resolve() != path or (path.exists() and (not plain(path) or not path.is_dir())):
@@ -204,6 +230,16 @@ def allocator_signature():
     return digest.hexdigest()
 
 
+# The grouped revision only adds an opt-in High Quality branch to allocate31.
+# These two exact code revisions share their cached single-budget plans.
+_OLD_SINGLE = "3418e4fc27bac46ddb4a3c9bdc65d920e88c4a4d4ee0be585fd2c9540d1ebae1"
+_FIRST_GROUPED = "d79a9684c0b039ab77b2501d48eb474263eeabb45e117a0324023b9475b35832"
+
+
+def _legacy_allocator(saved, current):
+    return saved == _OLD_SINGLE and current == _FIRST_GROUPED
+
+
 def current_plan(path, profile, *, target_bpw=None):
     if not path.is_file():
         return False
@@ -212,7 +248,8 @@ def current_plan(path, profile, *, target_bpw=None):
 
         expected = TARGETS[profile] if target_bpw is None else target_bpw
         plan = json.loads(path.read_bytes())
-        if plan.get("allocator_signature") != allocator_signature():
+        previous, current = plan.get("allocator_signature"), allocator_signature()
+        if previous != current and not _legacy_allocator(previous, current):
             return False
         layouts = (plan, plan["alternative"]) if "alternative" in plan else (plan,)
         for layout in layouts:
@@ -246,7 +283,7 @@ def lease():
 
 def calibrate(work, *, fresh=False, scan_only=False, profile=None):
     import torch
-    from .quant_cache import ensure_capture, recycle_measurements
+    from .quant_cache import delete_measurements, ensure_capture
     from .quant_resume import active as job
 
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -264,10 +301,10 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None):
     # The high-quality checkpoint retains the original arguments on resume.
     # Consume the reset before the first layer so a retry continues its scan.
     if fresh and not (job and job.state.get("measurements_reset")):
-        count = recycle_measurements(work, signature, RCO)
+        count = delete_measurements(work, signature, RCO)
         if job:
             job.save(measurements_reset=True)
-        action = f"측정 기록 및 배정표 {count}개 휴지통 이동" if count else "이전 기록 없음"
+        action = f"민감도 기록 및 기본 배정표 {count}개 영구 삭제" if count else "이전 기록 없음"
         print(f"GSQ · 새로 하기 · {action} · {work.name[:12]}", flush=True)
     if not (work / "sensitivity.json").is_file():
         torch.manual_seed(314159)
@@ -286,9 +323,15 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None):
     print(f"GSQ · RCO OK · {work}")
 
 
-def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
+def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", gsq_percent=None):
     from time import monotonic
     started = monotonic()
+    if quality_mode == "high_plus":
+        from .quant_plus import parse_percent
+        gsq_percent = parse_percent(gsq_percent)
+        quality_mode = "high"
+    elif gsq_percent is not None:
+        raise ValueError("--gsq-percent requires --quality high_plus")
     if quality_mode not in ("fast", "balanced", "high") or (quality_mode != "fast" and profile not in RCO):
         raise ValueError("Choose Fast for fixed formats and sensitivity-only runs.")
     if fresh and not prior and profile != "GSQ":
@@ -297,7 +340,8 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
         mode = "새로 하기" if fresh else "기존 기록 그대로 쓰기"
         print(f"GSQ · 민감도 측정 · {mode}", flush=True)
     else:
-        print(f"GGUF · quality mode {quality_mode}", flush=True)
+        label = quality_mode if gsq_percent is None else f"high_plus · {gsq_percent}%"
+        print(f"GGUF · quality mode {label}", flush=True)
     from .tui_status import in_use
     if in_use():
         raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
@@ -308,9 +352,11 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
     target = None
     recover = bool(job and job.state.get("publication"))
     if profile != "GSQ":
+        name = output_name(name, "high_plus" if gsq_percent is not None else quality_mode)
         target = destination(name, profile)
         if not recover and (os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json"))):
             raise FileExistsError(f"같은 이름의 결과물이 있습니다. 다른 이름을 입력하세요. {target}")
+        print(f"GGUF · {target.name}", flush=True)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["HERETIC_CHAT_SOURCE"] = str(QUANT_TOOLS / "llama.cpp-b12977")
@@ -330,9 +376,15 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
     work = work_dir(store.signature)
     if work.resolve() != work:
         raise ValueError("Invalid calibration cache directory")
+    legacy = False
     if job:
+        allocator = allocator_signature()
+        previous = job.state.get("identity", {}).get("allocator")
+        legacy = _legacy_allocator(previous, allocator)
         job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
-                 allocator_signature(), prior["id"] if prior else None)
+                 previous if legacy else allocator, prior["id"] if prior else None)
+        if legacy:
+            print("RCO · resume · previous single-budget search", flush=True)
         started = job.start
         if recover:
             result = job.state["publication"]
@@ -347,10 +399,27 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
                 staged.rename(target)
             return _publish_manifest(target, job.path("publish.partial.json"), result, recovering=True)
     work.mkdir(parents=True, exist_ok=True)
+    plus = None
+    if gsq_percent is not None:
+        from .quant_plus import prepare
+        plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))
     print(f"{source} · {profile} · {store.signature[:12]}")
+    pair_info = None
+    if (profile == "GSQ" or profile in RCO) and (folder/"ara-weights.json").is_file():
+        from .trial_pair import paired_source
+        import dense31 as d
+        from native31 import library
+
+        if d.store.signature != store.signature:
+            raise ValueError("GSQ source differs from the selected checkpoint")
+        # dense31 owns its own Checkpoint in this worker. Keep an independent
+        # BF16 reader for the quality report and unchanged cache signatures.
+        shared, pair_info = paired_source(store, library)
+        d.reference_store = store
+        d.store.entries.update(shared)
     repair = baseline = None
     reference = {} if quality_mode != "fast" else None
     plan_work = work
@@ -389,7 +458,8 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
         if profile in RCO or repair:
             from .quant_selection import choose
             result = choose(tmp,profile,name,plan_work,prior=prior,repair=repair,baseline=baseline,
-                            quality_mode=quality_mode, started=started, reference=reference)
+                            group_source=(folder, pair_info) if quality_mode == "high" and not legacy else None,
+                            quality_mode=quality_mode, started=started, reference=reference, plus=plus)
             if result is None:
                 return None
         else:
@@ -399,6 +469,12 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast"):
             result["quality"] = quality_report(tmp)
         if Checkpoint(folder).signature != store.signature:
             raise ValueError("저장 중 입력 파일이 변경되었습니다.")
+        if pair_info:
+            result["ara_input"] = dict(pair_info, reference="merged BF16",
+                                       shared_weights="decoded from merged GGUF")
+        if plus is not None:
+            result["gsq_plus"] = plus.metadata
+            quality_mode = "high_plus"
         result.update(quality_mode=quality_mode, elapsed_seconds=round(monotonic()-started,3),
                       model="gemma4-31b", profile=profile, source=source,
                       signature=store.signature, tokenizer=retain_tokenizer(folder),
@@ -460,7 +536,9 @@ def listen_for_cancel():
         while b"\n" in pending:
             command, pending = pending.split(b"\n", 1)
             if command.strip() == b"cancel":
-                _thread.interrupt_main()
+                state = sys.modules.get("heretic.quant_plus_state")
+                if not state or not state.defer_pause():
+                    _thread.interrupt_main()
                 return
         if len(pending) > 64:
             return
@@ -478,21 +556,30 @@ def main():
 def _dispatch(args):
     quality_mode = "fast"
     if args[:1] == ["--quality"]:
-        if len(args) < 2 or args[1] not in ("fast", "balanced", "high"):
-            raise ValueError("--quality fast | balanced | high")
+        if len(args) < 2 or args[1] not in ("fast", "balanced", "high", "high_plus"):
+            raise ValueError("--quality fast | balanced | high | high_plus")
         quality_mode, args = args[1], args[2:]
+    options = {}
+    if quality_mode == "high_plus":
+        from .quant_plus import parse_percent
+        if args[:1] != ["--gsq-percent"] or len(args) < 2:
+            raise ValueError("High Quality+ requires --gsq-percent 1..100")
+        options["gsq_percent"] = parse_percent(args[1])
+        args = args[2:]
+    elif args[:1] == ["--gsq-percent"]:
+        raise ValueError("--gsq-percent requires --quality high_plus")
     fresh = args[:1] == ["--fresh-measurements"]
     if fresh:
         args = args[1:]
     if args[:1] == ["--replace-approved"]:
         from .quant_repair import rebuild
-        if not rebuild(*args[1:], fresh=fresh, quality_mode=quality_mode):
+        if not rebuild(*args[1:], fresh=fresh, quality_mode=quality_mode, **options):
             raise SystemExit(3)
         return
     if len(args) != 3:
         raise ValueError("Missing quantization arguments.")
     print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
-    run(*args, fresh=fresh, quality_mode=quality_mode)
+    run(*args, fresh=fresh, quality_mode=quality_mode, **options)
 
 
 if __name__ == "__main__":

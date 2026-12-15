@@ -28,7 +28,7 @@ class _Weights:
         from native31 import library
 
         self.device, self.native = device, library()
-        self.store = d.store
+        self.store = getattr(d, "reference_store", d.store)
         self.reader = d.gguf.GGUFReader(path, mode="r+" if writable else "r")
         self.tensors = {t.name: t for t in self.reader.tensors}
         converter = d.Gemma4Model(d.cfg, d.gguf.LlamaFileType.MOSTLY_BF16,

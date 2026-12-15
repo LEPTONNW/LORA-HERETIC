@@ -56,13 +56,28 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     if advanced:
         D = D * torch.tensor(search["weights"], dtype=D.dtype)[:, None, None]
     which=torch.tensor([s['layer'] for s in rows])
-    def objective(decision):
+    groups = search.get("groups") if advanced else None
+    # Independent error streams prevent a large MLP residual from steering
+    # an attention update. Actual model KL couples them in the later stage.
+    if groups:
+        labels = [groups[k] for k in names]
+        tags = list(dict.fromkeys(labels))
+        ids = np.array([tags.index(label) for label in labels])
+        which = which + 61*torch.from_numpy(ids)
+    else:
+        tags, ids = ["all"], np.zeros(len(names),dtype=np.int64)
+
+    def losses_by_group(decision):
         group=(D*decision.unsqueeze(2)).sum(1)
-        per_layer=group.new_zeros((61,group.shape[-1])).index_add(0,which,group)
-        total=per_layer.sum(dim=0)
-        cumulative=per_layer[:60].cumsum(0)
-        return (total.mean()+.065*total.std(unbiased=False)+.018*per_layer.square().sum(0).mean()
-                +.045*cumulative.mean())
+        per_layer=group.new_zeros((61*len(tags),group.shape[-1])).index_add(0,which,group)
+        per_layer=per_layer.view(len(tags),61,-1)
+        total=per_layer.sum(dim=1)
+        cumulative=per_layer[:,:60].cumsum(1)
+        return (total.mean(1)+.065*total.std(dim=1,unbiased=False)
+                +.018*per_layer.square().sum(1).mean(1)+.045*cumulative.mean((1,2)))
+
+    def objective(decision):
+        return losses_by_group(decision).sum()
     # A tied embedding is shared with the output head. Keep at least Q5_0.
     low=cost[:,0].sum()+fixed
     cap=int((target*nt/8-low)//unit)
@@ -117,12 +132,35 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     if not 0 <= target-achieved < .001:
         raise ValueError(f"{qt} · {target:g} bpw 예산에서 가능한 가장 가까운 값은 "
                          f"{achieved:.6f} bpw입니다. 목표를 조정하세요.")
-    best=float(objective(hard(picked)))
-    initial=best
+    best_values = losses_by_group(hard(picked)).numpy()
+    initial = best = float(best_values.sum())
     best_y=picked.copy()
     origin = "initial_dp"
+
+    def improve(choice, values, stage, tolerance=0.):
+        nonlocal best, origin
+        better = values < best_values - tolerance
+        if not better.any():
+            return False
+        rows = better[ids]
+        best_y[rows] = choice[rows]
+        best_values[better] = values[better]
+        best, origin = float(best_values.sum()), stage
+        return True
+
     B = float(cost[idxs,picked].sum()) / 1.e7
-    logits = retract(-D.mean(2)*3., tc, B, allowed)
+    grouped = None
+    if groups:
+        from heretic.quant_groups import GroupDP
+        # The global sensitivity DP is a feasible allocation of every byte,
+        # including the tied embedding. Freeze its subtotals for this round.
+        grouped = GroupDP(labels, cost, seed=picked, allowed=allow)
+        dp = grouped
+        logits = grouped.retract(-D.mean(2)*3.)
+        print("RCO · group MiB · " + " · ".join(
+            f"{k} {v/2**20:.2f}" for k,v in grouped.targets.items()), flush=True)
+    else:
+        logits = retract(-D.mean(2)*3., tc, B, allowed)
     moments = (torch.zeros_like(logits), torch.zeros_like(logits))
     history = []
     novel, novel_loss = None, float("inf")
@@ -136,35 +174,34 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
         losses = []
         for _ in range(samples):
             choice, x = sample(leaf, .01**phase, dp, rng)
-            loss = objective(x)
+            components = losses_by_group(x)
+            loss = components.sum()
             (loss/samples).backward()
             score = float(loss.detach())
             losses.append(score)
-            if score < best:
-                best, best_y, origin = score, choice.copy(), "projected_step"
+            improve(choice, components.detach().numpy(), "projected_step")
             if advanced and score < novel_loss and not np.array_equal(choice,picked):
                 novel, novel_loss = choice.copy(), score
-        logits, moments = update(logits, leaf.grad, moments, tc, B, allowed, i+1, .55-.38*phase)
+        if grouped:
+            logits, moments = grouped.update(logits, leaf.grad, moments, i+1, .55-.38*phase)
+        else:
+            logits, moments = update(logits, leaf.grad, moments, tc, B, allowed, i+1, .55-.38*phase)
         history.append(round(sum(losses)/samples, 6))
         if (i+1)%30==0:
             print(f"RCO · {qt} · {i+1}/{steps} · {best:.5f}",flush=True)
     final = dp(-logits.log_softmax(1))
-    final_loss = float(objective(hard(final)))
-    if final_loss < best:
-        best, best_y, origin = final_loss, final.copy(), "final_log_prob_dp"
-    elif not np.array_equal(final,picked):
+    improved = improve(final, losses_by_group(hard(final)).numpy(), "final_log_prob_dp")
+    if not improved and not np.array_equal(final,picked):
         novel = final
-    # Further exact-budget discrete improvement of the coupled reconstruction objective.
+    # Refine each incumbent with its own exact-budget DP.
     for _ in range(8):
         if advanced and search["expired"]():
             break
         x=hard(best_y).requires_grad_(True)
         objective(x).backward()
         y=dp(x.grad)
-        test=float(objective(hard(y)))
-        if test>=best-1e-7:break
-        best_y=y;best=test
-        origin = "dp_refinement"
+        if not improve(y, losses_by_group(hard(y)).numpy(), "dp_refinement", 1e-7):
+            break
     def describe(choice):
         assignment={k:T[v] for k,v in zip(names,choice)}
         if qt == 'IQ2_S_M':
@@ -176,19 +213,24 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
         counts=collections.Counter(assignment.values())
         weights={k:int(n[choice==j].sum()) for j,k in enumerate(T)}
         weighted=float((development.numpy()[idxs,choice]*n).sum()/n.sum())
+        details = dict(group_budgets=grouped.report(labels,n,choice)) if grouped else {}
         return dict(profile=qt,target=target,payload_bpw=actual,bytes=size,stored_elements=nt,
                     fixed_f32_bytes=fixed,unit_bytes=unit,quantized_matrices=len(R),
                     counts=dict(counts),elements=weights,plan=assignment,
                     validation_weighted_relative_mse=weighted,
-                    objective=float(objective(hard(choice))))
+                    objective=float(objective(hard(choice))), **details)
 
     if advanced:
+        # Never import the single-budget development layout into a grouped round.
+        extra = {}
+        if grouped and not search["round_no"]:
+            extra["development"] = describe(dp(risk))
         return dict(initial=dict(describe(picked), origin="initial_dp"),
                     best=dict(describe(best_y), origin=origin),
                     checkpoint=(dict(describe(novel), origin="projected_step")
                                 if novel is not None else None),
                     steps=len(history), objectives=history, samples=samples, dp_draws=samples*len(history),
-                    final=describe(final))
+                    final=describe(final), **extra)
     data=describe(best_y)
     data.update(allocator_signature=allocator_signature(),
                 objective_before=initial,objective_after=best,objectives=history,

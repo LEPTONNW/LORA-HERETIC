@@ -49,16 +49,21 @@ def replacement_allowed(result, key):
             and improved(gate["previous"],gate["candidate"]))
 
 
-def selection_key(quality):
-    # No final-report fields enter the choice. Prefer smaller KL, then more
-    # matches and less accumulated drift when the first two measures tie.
+def selection_key(quality, *, balanced=False):
+    # The held-out report and replacement gate never drive proposal selection.
     metrics = quality["selection"]["metrics"]
     if not _valid(metrics):
         raise ValueError("Invalid plan selection measurements")
     drift = sum(v["selection_hidden_state_nmse"] for v in quality["layers"])/len(quality["layers"])
     if not math.isfinite(drift):
         raise ValueError("Invalid candidate layer measurements")
-    return metrics["kl_divergence"], -metrics["top1_matches"], drift
+    rank = metrics["kl_divergence"], -metrics["top1_matches"], drift
+    if balanced:
+        p95 = metrics["kl_p95"]
+        if not math.isfinite(p95) or p95 < 0:
+            raise ValueError("Invalid selection KL percentile")
+        return (.95 * rank[0] + .05 * p95, *rank)
+    return rank
 
 
 def _publish_bytes(candidate, path, profile, result):
@@ -101,6 +106,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
     from .quant_resume import active as job
 
     mixed = profile in RCO
+    balanced = quality_mode == "balanced"
     if mixed and not current_plan(work/f"plan-{profile}.json", profile):
         raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
     plan = json.loads((work/f"plan-{profile}.json").read_bytes()) if mixed else None
@@ -158,17 +164,23 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 if job.seal(winner) != state["digest"]:
                     raise ValueError("저장된 GGUF 후보의 체크섬이 일치하지 않습니다.")
                 result = copy.deepcopy(state["winner"])
-                options.append((selection_key(result["quality"]), winner, result, state["tag"]))
+                options.append((selection_key(result["quality"], balanced=balanced), winner, result, state["tag"]))
                 if repair:
                     shared = {v["name"]:v for v in result["repair"]["remeasured"]}
             if state.get("search_finished"):
                 plans = ()
                 search.runs = state["runs"]
                 search.done = state["stop"]
+                if balanced:
+                    search.winning_layout = state["balanced_plan"]
+                    search.prepare_layout(search.winning_layout)
+                    search.winning_schedule = search.schedule
         replayed = 0
         for tag, layout in plans:
             begin = time.monotonic()
             control = bool(search and search.raw)
+            if balanced:
+                search.prepare_layout(layout["plan"])
             if job and replayed < len(records):
                 from .quant_search import fingerprint
                 row = records[replayed]
@@ -207,7 +219,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 raise ValueError("Search changed the requested GGUF payload budget")
             if repair and not control:
                 details = copy.deepcopy(repair)
-                refine(handle,profile,details,shared=shared)
+                refine(handle, profile, details, shared=shared,
+                       reencoded=search.reencode if balanced else ())
                 handle.flush()
                 os.fsync(handle.fileno())
                 result = export31.inspect(handle,profile)
@@ -231,8 +244,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 measured = verify_payload(quality, budgets, search.groups)
                 result["rco_groups"] = dict(context, budgets=budgets, measured_bytes=measured,
                                             assigned_by="sensitivity DP with selection feedback",
-                                            joint_loss="full-vocabulary KL")
-            rank = selection_key(quality)
+                                            joint_loss="none" if balanced else "full-vocabulary KL")
+            rank = selection_key(quality, balanced=balanced)
             selection = quality["selection"]
             if records and selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
                 raise ValueError("Candidate selection inputs changed")
@@ -240,6 +253,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                                 actual_bpw=result["actual_bpw"],types=result["types"]))
             elapsed = time.monotonic()-begin
             records[-1].update(seconds=round(elapsed,3), eligible=not control)
+            if balanced:
+                records[-1]["selection_score"] = rank[0]
             if search:
                 from .quant_search import fingerprint
                 records[-1].update(plan_sha256=fingerprint(layout), proxy=layout["objective"],
@@ -267,17 +282,21 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                     state.update(slot=slot, tag=tag, winner=copy.deepcopy(result), digest=job.seal(handle))
                 state.pop("encoding", None)
                 job.save("selection", records=copy.deepcopy(records), solutions=search.solutions)
-            print(f"GGUF · {tag} · selection KL {rank[0]:.6f} · "
+            if balanced:
+                print(f"GGUF · {tag} · KL P95 {selection['metrics']['kl_p95']:.6f} · score {rank[0]:.6f}", flush=True)
+            print(f"GGUF · {tag} · selection KL {selection['metrics']['kl_divergence']:.6f} · "
                   f"top-1 {selection['metrics']['top1_agreement_pct']:.2f}%",flush=True)
 
         if job and not state.get("search_finished"):
-            job.save("KL", search_finished=True, runs=search.runs, stop=search.done)
+            if balanced:
+                state["balanced_plan"] = search.winning_layout
+            job.save("joint" if balanced else "KL", search_finished=True, runs=search.runs, stop=search.done)
         incumbent, winner, result, tag = options[0]
-        if quality_mode == "high" and not (job and state.get("joint_finished")):
+        if search and not (job and state.get("joint_finished")):
             from .quant_block import refine_blocks
-            from .quant_kl import refine as refine_kl
 
-            if not (job and state.get("kl_finished")):
+            if quality_mode == "high" and not (job and state.get("kl_finished")):
+                from .quant_kl import refine as refine_kl
                 begin = time.monotonic()
                 layout, overrides, step_report = refine_kl(winner, search, result, job)
                 step_report.update(parent=tag)
@@ -344,7 +363,13 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 shutil.copyfileobj(winner, scratch, length=16*2**20)
                 scratch.flush()
                 os.fsync(scratch.fileno())
-            report = refine_blocks(scratch, parent=winner, job=job, plus=plus)
+            selected = None
+            if balanced:
+                from .quant_search import sensitive_blocks
+                selected = sensitive_blocks(search.rows, search.winning_layout, result["quality"]["layers"],
+                                            search.config["blocks"])
+                print(f"GSQ · Balance · joint layers (0-based) {selected}", flush=True)
+            report = refine_blocks(scratch, parent=winner, job=job, plus=plus, selected=selected)
             scratch.flush()
             os.fsync(scratch.fileno())
             report.update(parent=tag, selected=False)
@@ -353,7 +378,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 quality = quality_report(scratch, label="block_joint", reference=reference)
                 if search.groups:
                     verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
-                rank = selection_key(quality)
+                rank = selection_key(quality, balanced=balanced)
                 selection = quality["selection"]
                 if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
                     raise ValueError("Block selection inputs changed")
@@ -361,6 +386,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                                     actual_bpw=result["actual_bpw"], types=result["types"],
                                     eligible=True, seconds=round(time.monotonic()-begin, 3),
                                     report_metrics=quality["metrics"], parent=tag))
+                if balanced:
+                    records[-1]["selection_score"] = rank[0]
                 if rank < incumbent:
                     winner.close()
                     winner, tag = scratch, "block_joint"
@@ -377,7 +404,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
         if search and search.groups:
             info = result["rco_groups"]
             info["measured_bytes"] = verify_payload(result["quality"], info["budgets"], search.groups)
-            info["joint_kl_steps"] = result["kl_optimization"].get("steps", 0)
+            info["joint_kl_steps"] = 0 if balanced else result["kl_optimization"].get("steps", 0)
         if job:
             # The winning slot is sealed. Free the other slot before publication.
             spare = job.path(job.other()+".part")
@@ -386,6 +413,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                     f.truncate(0)
         result["plan_selection"] = dict(selected=tag,candidates=records,
                                          order=["kl_asc","top1_desc","mean_hidden_nmse_asc"])
+        if balanced:
+            result["plan_selection"]["order"].insert(0, "selection_score_asc")
+            result["plan_selection"]["score_weights"] = dict(kl_divergence=.95, kl_p95=.05)
         if search:
             result["plan_selection"]["search"] = search.summary()
             calibration["rco_steps"] = sum(x.get("steps",0) for x in search.runs)

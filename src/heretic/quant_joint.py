@@ -19,8 +19,8 @@ def _neighbours(bits):
 
 def expand_codes(pair, neighbours, count):
     """Keep both initializer choices (including sign flips), then distinct neighbours."""
-    if count not in (4, 8):
-        raise ValueError("IQ code search needs 4 or 8 choices")
+    if count not in (4, 5, 6, 8):
+        raise ValueError("IQ code search needs 4, 5, 6 or 8 choices")
     near = neighbours[pair[:, 0] & 1023] | (pair[:, :1] & ~1023)
     # One extra neighbour suffices, since the nearest table excludes the base.
     tail = near[:, :count-2]

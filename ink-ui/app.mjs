@@ -2,7 +2,7 @@
 import {createElement as h, useEffect, useReducer, useState} from 'react'
 import {render, useApp, useInput, usePaste, useWindowSize} from 'ink'
 import {Session} from './session.mjs'
-import {Screen, tabAt} from './view.mjs'
+import {Screen, tabAt, exportActionAt} from './view.mjs'
 import {watchMouse} from './mouse.mjs'
 import {readLanguage, translator} from './i18n.mjs'
 
@@ -26,13 +26,18 @@ function App() {
     process.stdin.on('data',functionKeys)
     const stopMouse=watchMouse((x,y)=>{
       if (ui.stopping) return
+      if(ui.tools.exportPrompt){
+        const action=exportActionAt(ui,process.stdout.columns,process.stdout.rows,x,y)
+        if(action){ui.tools.answerExport(action==='export'); refresh()}
+        return
+      }
       const tab=tabAt(ui,process.stdout.columns,process.stdout.rows,x,y)
       if (tab<0 || tab===ui.tab) return
       ui.notice=''
       ui.setTab(tab)
       refresh()
     },direction=>{
-      if (ui.tab!==1 || ui.stopping) return
+      if (ui.tools.exportPrompt || ui.tab!==1 || ui.stopping) return
       ui.scrollHistory(direction*3)
       refresh()
     })
@@ -49,6 +54,7 @@ function App() {
     refresh()
   })
   usePaste(text=>{
+    if(ui.tools.exportPrompt)return
     if (ui.tab===4 && ui.tools.editing) {ui.tools.input(text,{});refresh();return}
     if (ui.editing && !ui.tab) {ui.edit(text,{}); refresh()}
   })

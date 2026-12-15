@@ -4,7 +4,8 @@ import assert from 'node:assert/strict'
 import {EventEmitter} from 'node:events'
 import {PassThrough} from 'node:stream'
 import {Session} from './session.mjs'
-import {Screen,tabAt} from './view.mjs'
+import {Screen,tabAt,exportActionAt} from './view.mjs'
+import widthOf from 'string-width'
 import {languages,translator} from './i18n.mjs'
 
 function session(){
@@ -272,11 +273,35 @@ test('tab 5 quality preset is localized and reaches export only for mixed profil
   await tool.quant(true)
   assert.ok(!calls[1].includes('--quality'))
   tool.job.emit('close',0)
+  tool.input('',{escape:true})
   tool.format='NVFP4'
   assert.equal(tool.quality,'fast')
   assert.ok(!tool.quantRows.includes(tool.qualityRow))
   await tool.quant(false)
   assert.ok(!calls[2].includes('--quality'))
+  tool.job.emit('close',0)
+})
+
+test('balanced export resumes with its saved mode and name',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  const card={id:'c'.repeat(32),name:'example-Balance',profile:'Q4_K_M',source:'models',
+              quality:'balanced',status:'joint 5/60'}
+  ui.stats.quantResume=[card]
+  ui.setTab(4)
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  tool.qIndex=7
+  tool.input('',{return:true})
+  for(const lang of languages){
+    ui.t=translator(lang)
+    const text=Screen({ui,columns:120,rows:30}).props.children
+      .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+    assert.ok(text.includes(ui.t('qMode_balanced')))
+  }
+  tool.input('',{return:true})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(calls,[['--resume',card.id]])
+  assert.equal(tool.selectedQuality,'balanced')
+  assert.equal(tool.jobOutput,card.name)
   tool.job.emit('close',0)
 })
 
@@ -335,6 +360,12 @@ test('measurement menu defaults to reuse, cancels safely and resets only the cho
   await Promise.resolve()
   assert.deepEqual(calls,[['output','GSQ','Trial-096']])
   tool.job.emit('close',0)
+  assert.equal(tool.jobStatus,'qMeasured')
+  assert.equal(tool.exportPrompt.proceed,false)
+  press('return')
+  assert.equal(calls.length,1)
+  assert.equal(tool.qIndex,4)
+  tool.qIndex=3
   press('return')
   press('rightArrow')
   press('return')
@@ -349,6 +380,113 @@ test('measurement menu defaults to reuse, cancels safely and resets only the cho
   await Promise.resolve()
   assert.deepEqual(calls[2],['--quality','high','output','Q4_K_M','Trial-096-HQ'])
   tool.job.emit('close',0)
+})
+
+async function completedScan(quality='high',profile='Q4_K_M',code=0){
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.setTab(4)
+  tool.format=profile
+  tool.selectedQuality=quality
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  tool.qIndex=3
+  tool.input('',{return:true})
+  tool.input('',{downArrow:true})
+  tool.input('',{return:true})
+  await Promise.resolve()
+  assert.deepEqual(calls,[['--fresh-measurements','output','GSQ','Trial-096']])
+  ui.setTab(2)
+  tool.job.emit('close',code)
+  return {ui,tool,calls}
+}
+
+test('measurement popup lists only applicable steps and maps localized mouse targets',async()=>{
+  for(const [quality,profile,step] of [
+    ['fast','NVFP4','qNextFixed'],['fast','Q4_K_M','qNextFast'],
+    ['balanced','Q4_K_M','qNextRco'],['high','Q4_K_M','qNextRco'],['high_plus','Q4_K_M','qNextRco']
+  ]){
+    const {ui,tool,calls}=await completedScan(quality,profile)
+    for(const language of languages){
+      ui.t=translator(language)
+      for(const [columns,rows] of [[59,15],[96,22],[154,43]]){
+        const lines=Screen({ui,columns,rows}).props.children
+          .map(line=>line.props.data.spans.map(s=>s.text).join(''))
+        const text=lines.join('\n')
+        for(const key of ['qMeasured','qContinue',step,'qNextSave','qNextKeys','qMode_'+quality,
+                          quality==='high_plus'?'qUltraWarning':'qTimeWarning']){
+          assert.ok(text.includes(ui.t(key)),[language,quality,columns,key].join(' '))
+        }
+        assert.equal(text.includes(ui.t('qNextPlus')),quality==='high_plus')
+        for(const key of ['qNextKl','qNextJoint'])assert.equal(text.includes(ui.t(key)),quality.startsWith('high'))
+        assert.equal(text.includes(ui.t('qNextBalanced')),quality==='balanced')
+        assert.ok(text.includes(tool.outputName()+'.gguf'))
+        const y=lines.findIndex(s=>s.includes(ui.t('qLater')) && s.includes(ui.t('qExport')))
+        assert.ok(y>=0)
+        for(const [label,expected] of [['qExport','export'],['qLater','later']]){
+          const x=widthOf(lines[y].slice(0,lines[y].indexOf(ui.t(label))))+1
+          assert.equal(exportActionAt(ui,columns,rows,x,y+1),expected)
+          assert.equal(exportActionAt(ui,columns,rows,x,y),null)
+        }
+      }
+    }
+    tool.answerExport(false)
+    assert.equal(tool.exportPrompt,null)
+    assert.equal(calls.length,1)
+    assert.equal(ui.tab,2)
+    assert.equal(tool.qIndex,4)
+  }
+})
+
+test('continue from the log tab exports once using the measured source, without resetting it',async()=>{
+  const {ui,tool,calls}=await completedScan()
+  const key=k=>ui.input('',{[k]:true},()=>assert.fail('unexpected exit'))
+  assert.equal(ui.tab,2)
+  key('leftArrow')
+  assert.ok(tool.exportPrompt.proceed)
+  key('return')
+  key('return')
+  await Promise.resolve()
+  assert.equal(tool.exportPrompt,null)
+  assert.equal(ui.tab,4)
+  assert.deepEqual(calls[1],['--quality','high','output','Q4_K_M','Trial-096-HQ'])
+  assert.equal(calls.length,2)
+  tool.job.emit('close',0)
+  assert.equal(tool.jobStatus,'qDone')
+  assert.equal(tool.exportPrompt,null)
+})
+
+test('continuing High Quality+ first requests the percentage before starting',async()=>{
+  const {ui,tool,calls}=await completedScan('high_plus')
+  tool.answerExport(true)
+  assert.equal(tool.confirming,'plus')
+  assert.equal(ui.tab,4)
+  assert.equal(calls.length,1)
+  ui.input('8',{})
+  ui.input('',{return:true})
+  await Promise.resolve()
+  assert.deepEqual(calls[1],['--quality','high_plus','--gsq-percent','8','output','Q4_K_M','Trial-096-Ultra'])
+  tool.job.emit('close',0)
+  assert.equal(tool.exportPrompt,null)
+})
+
+test('failed and interrupted scans never offer export, Esc defers and stale settings cannot launch',async()=>{
+  for(const code of [1,130,null]){
+    const {tool}=await completedScan('high','Q4_K_M',code)
+    assert.equal(tool.exportPrompt,null)
+  }
+  for(const action of ['escape','source','quality','busy','refresh','asyncRefresh']){
+    const {ui,tool,calls}=await completedScan()
+    if(action==='source')tool.sourcePath='models'
+    if(action==='quality')tool.selectedQuality='fast'
+    if(action==='busy')tool.server.loaded=true
+    if(action==='refresh')tool.refresh=async()=>{tool.format='NVFP4'}
+    if(action==='asyncRefresh')tool.refresh=async()=>{await Promise.resolve();tool.format='NVFP4'}
+    if(action==='escape')ui.input('',{escape:true},()=>assert.fail('unexpected exit'))
+    else await tool.answerExport(true)
+    assert.equal(tool.exportPrompt,null)
+    assert.equal(calls.length,1,action)
+    assert.equal(tool.job,null)
+    assert.equal(ui.notice,ui.t(action==='escape'?'qDeferred':action==='busy'?'qBusy':'qSelectionChanged'))
+  }
 })
 
 test('a changed source invalidates the measurement choice, including during refresh',async()=>{
@@ -430,6 +568,7 @@ test('High Quality+ offers an explicit 1–100% choice before launching the work
   await tool.quant(true)
   assert.deepEqual(calls[1],['output','GSQ','Trial-096'])
   tool.job.emit('close',0)
+  tool.input('',{escape:true})
   ui.stats.quantResume=[{id:'a'.repeat(32),source:'models',name:'A',profile:'Q4_K_M',quality:'high_plus',gsq_percent:37}]
   await tool.resume(tool.checkpoint)
   assert.equal(tool.plusPercent,37)

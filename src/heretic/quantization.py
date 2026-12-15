@@ -458,7 +458,7 @@ def run(source, profile, name, *, fresh=False, prior=None, quality_mode="fast", 
         if profile in RCO or repair:
             from .quant_selection import choose
             result = choose(tmp,profile,name,plan_work,prior=prior,repair=repair,baseline=baseline,
-                            group_source=(folder, pair_info) if quality_mode == "high" and not legacy else None,
+                            group_source=(folder, pair_info) if quality_mode in ("balanced", "high") and not legacy else None,
                             quality_mode=quality_mode, started=started, reference=reference, plus=plus)
             if result is None:
                 return None

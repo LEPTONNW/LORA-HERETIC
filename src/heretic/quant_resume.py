@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Durable local checkpoints. Only two unpublished payload slots per high-quality job."""
+"""Durable local checkpoints. Only two unpublished payload slots per resumable job."""
 from __future__ import annotations
 
 import hashlib
@@ -35,7 +35,7 @@ def _json(path, obj):
 
 
 def _resumable(args):
-    return args[:2] in (["--quality", "high"], ["--quality", "high_plus"])
+    return args[:1] == ["--quality"] and args[1:2] in (["balanced"], ["high"], ["high_plus"])
 
 
 def pending():
@@ -84,7 +84,7 @@ class Job:
             args = self.state["args"]
             plus = args[:3] == ["--quality", "high_plus", "--gsq-percent"]
             _json(self.path("card.json"), dict(id=self.key, updated=time.time(),
-                  quality="high_plus" if plus else "high", gsq_percent=int(args[3]) if plus else None,
+                  quality=args[1], gsq_percent=int(args[3]) if plus else None,
                   name=title["name"], profile=title["profile"], source=title["source"],
                   replace="--replace-approved" in self.state["args"], status=self.state["stage"],
                   elapsed=int(self.state["elapsed"])))

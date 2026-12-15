@@ -32,7 +32,15 @@ class JointTests(TestCase):
         nv.torch, nv.gguf, nv.dev = torch, gguf, "cpu"
         stubs = dict(nv31=nv, native31=SimpleNamespace(EXTRA=(), candidate=None),
                      quality_data31=SimpleNamespace(SAMPLES=8, SAMPLES_PER_WINDOW=4, DEV_SAMPLES=4, GSQ_STEPS=32, SEED=1))
-        with patch.dict(sys.modules, stubs), torch.random.fork_rng(devices=[]):
+        # Restore just the stubs. Restoring all of sys.modules drops lazily
+        # imported torch registries without unloading their native operators.
+        for name in (*stubs, "iq31"):
+            if name in sys.modules:
+                self.addCleanup(sys.modules.__setitem__, name, sys.modules[name])
+            else:
+                self.addCleanup(sys.modules.pop, name, None)
+        sys.modules.update(stubs)
+        with torch.random.fork_rng(devices=[]):
             iq = SimpleNamespace(**runpy.run_path(str(q.TOOLS/"iq31.py")))
             sys.modules["iq31"] = iq
             torch.manual_seed(7)
@@ -58,7 +66,7 @@ class JointTests(TestCase):
                 w[:,::width] *= -1
                 nv.initial = lambda *args: (original, None, pair.clone(), scale, sub)
                 h, z = torch.ones(512), torch.randn(24,512)*.05
-                for count, limit in ((4,0), (4,32), (8,64)):
+                for count, limit in ((4,0), (4,32), (5,64), (6,96), (8,64)):
                     policy = dict(choices=count, steps=limit, expired=lambda: True)
                     y, raw, stats, it = joint.encode(w,h,z,bits,policy)
                     decoded = torch.tensor(gguf.dequantize(raw.numpy(), kind)).view_as(y)
@@ -102,6 +110,42 @@ class SearchTests(TestCase):
             schedule = search.tiers(rows, search.MODES["high"]["steps"])
             self.assertEqual(set(schedule.values()),{32,64,128,256})
 
+    def test_balanced_priorities_follow_layout_and_allow_safe_reuse(self):
+        rows = [dict(name=str(i), layer=i, influence=1., types={
+            fmt:dict(nmse=.1, validation=err) for fmt, err in (
+                ("IQ2_S", i), ("IQ3_S", 20-i), ("Q5_0", .1))}) for i in range(11)]
+        plan = {r["name"]: "IQ3_S" for r in rows}
+        plan["10"] = "Q5_0"
+        engine = search.Search("balanced", 0, rows, {}, None, clock=lambda:0)
+        engine.prepare_layout(plan)
+        self.assertNotIn("10", engine.schedule)
+        self.assertEqual([(engine.policy(str(i))["choices"], engine.schedule[str(i)])
+                          for i in (0, 1, 3, 7)], [(6,96), (5,64), (4,32), (4,16)])
+        engine.winning_schedule = engine.schedule
+        engine.prepare_layout({**plan, "0":"IQ2_S"})
+        self.assertIn("1", engine.reencode)
+        self.assertNotIn("8", engine.reencode)
+        cfg = engine.config
+        self.assertEqual((cfg["iterations"],cfg["feedback"],cfg["proposals"]), (96,24,7))
+        layers = [dict(selection_hidden_state_nmse=0. if i < 8 else .3) for i in range(10)]
+        self.assertEqual(search.sensitive_blocks(rows, plan, layers, 2), [0,8])
+
+    def test_balanced_score_only_uses_selection_and_checks_p95(self):
+        from heretic.quant_selection import selection_key
+        def quality(kl, p95):
+            return dict(layers=[dict(selection_hidden_state_nmse=.22)],metrics={"kl_p95":-1},
+                        selection=dict(metrics=dict(kl_divergence=kl,kl_p95=p95,vocabulary=262144,
+                            kl_direction="source || gguf",unit="nats",positions=10,top1_matches=8,
+                            top1_agreement_pct=80.)))
+        a, b = quality(.1,1.), quality(.11,.4)
+        self.assertLess(selection_key(a),selection_key(b))
+        self.assertGreater(selection_key(a,balanced=True),selection_key(b,balanced=True))
+        with self.assertRaises(ValueError):
+            selection_key(quality(.1,float("nan")), balanced=True)
+
+    def test_balanced_resume_after_encoding_and_joint_interrupts(self):
+        self._candidate_loop(["rco", "block_joint"], "balanced")
+
     def test_kl_feedback_and_deadline(self):
         rows = [dict(name="m",layer=0,influence=1.,types={
             "IQ2_S":dict(validation=.2,nmse=.3), "IQ3_S":dict(validation=.1,nmse=.1)})]
@@ -123,7 +167,7 @@ class SearchTests(TestCase):
     def test_resume_keeps_incumbent_and_does_not_repeat_completed_candidates(self):
         self._candidate_loop(["rco", "block_joint"])
 
-    def _candidate_loop(self, interruptions):
+    def _candidate_loop(self, interruptions, mode="high"):
         import time
         from heretic import quant_resume
         resume = bool(interruptions)
@@ -166,10 +210,12 @@ class SearchTests(TestCase):
                         layers=[{"selection_hidden_state_nmse":.5}],
                         selection=dict(token_ids_sha256="same",metrics=dict(
                             positions=100, top1_matches=80, top1_agreement_pct=80.,
-                            kl_divergence=scores[label], vocabulary=262144,
+                            kl_divergence=scores[label], kl_p95=scores[label]*2, vocabulary=262144,
                             kl_direction="source || gguf",unit="nats")))
 
         def refine(scratch, **kwargs):
+            if mode == "balanced":
+                self.assertEqual(kwargs["selected"], [0])
             scratch.seek(0)
             self.assertEqual(scratch.read(), b"Q5_0")
             scratch.seek(0)
@@ -196,16 +242,17 @@ class SearchTests(TestCase):
                   patch.object(quant_report,"quality_report",quality)):
                 def run():
                     return quant_selection.choose(root/"tmp","IQ2_S","test",root,
-                                                  quality_mode="high",started=time.monotonic())
+                                                  quality_mode=mode,started=time.monotonic())
                 if resume:
                     with patch.object(quant_resume, "HOME", root.resolve()/"jobs"):
-                        args = ["--quality","high","models","IQ2_S","test"]
+                        args = ["--quality",mode,"models","IQ2_S","test"]
                         while interruptions:
                             with self.assertRaises(KeyboardInterrupt), quant_resume.session(args):
                                 job = quant_resume.active
                                 job.bind("models","IQ2_S","test","sig","tok",root,"alloc",None)
                                 run()
                             args = ["--resume",job.key]
+                            self.assertEqual(quant_resume.pending()[0]["quality"], mode)
                         with quant_resume.session(args):
                             result = run()
                 else:
@@ -218,6 +265,11 @@ class SearchTests(TestCase):
             self.assertNotEqual(updates[0],updates[1])
             record = result["plan_selection"]
             self.assertEqual(record["selected"],"kl_01")
+            if mode == "balanced":
+                self.assertNotIn("kl_optimization", result)
+                self.assertEqual(record["search"]["kl_backward"], "off")
+                self.assertEqual(record["order"][0],"selection_score_asc")
+                self.assertEqual(record["score_weights"]["kl_p95"],.05)
             self.assertFalse(result["block_refinement"]["selected"])
             self.assertEqual([c["tag"] for c in record["candidates"]],list(scores))
             self.assertFalse(record["candidates"][0]["eligible"])

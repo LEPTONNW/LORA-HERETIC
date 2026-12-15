@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""High Quality final pass on the selected GGUF, supervised by the source BF16 block."""
+"""Final block refinement on a private GGUF, supervised by the source BF16 block."""
 from __future__ import annotations
 
 import math
@@ -26,6 +26,8 @@ TRAIN = 4
 VALID = 2
 STEPS = 32
 LEGACY_STEPS = 8
+BALANCED_STEPS = 8
+BALANCED_WINDOWS = 8
 
 
 @dataclass
@@ -407,18 +409,38 @@ def run_layer(config, index, state, packed, rows, device, *, force_split=False, 
     return proposed, info
 
 
-def windows(train, valid, positions, segments, *, legacy=False):
+@torch.no_grad()
+def propagate(config, index, state, packed, rows, device, parts):
+    """Carry both residual streams through an untouched layer, without a code bank."""
+    block, contexts = _context(config, index, state, rows.positions, rows.segments, device)
+    host = torch.device("cpu") if parts > 1 else device
+
+    def advance(inputs, weights):
+        outputs = [forward(block, inputs[i:i+1].to(device), weights, None, *ctx, parts)[1].cpu()
+                   for i, ctx in enumerate(contexts)]
+        out = torch.cat(outputs)
+        if not torch.isfinite(out).all():
+            raise ValueError("Invalid forward-only residual stream")
+        return out
+
+    ref = advance(rows.teacher, {k: state[NAMES[k]].to(host) for k in packed})
+    nxt = advance(rows.student, {k: value.decode().to(host) for k, value in packed.items()})
+    return ref, nxt
+
+
+def windows(train, valid, positions, segments, *, legacy=False, balanced=False):
     # A resumed pre-rotation stream has only four evenly spaced hidden states.
     if len(train) < TRAIN or len(valid) < VALID:
         raise ValueError("Missing GSQ training or development windows")
-    take = (torch.linspace(0, len(train)-1, TRAIN).round().long() if legacy
+    count = min(len(train), BALANCED_WINDOWS) if balanced else TRAIN
+    take = (torch.linspace(0, len(train)-1, count).round().long() if legacy or balanced
             else torch.arange(len(train)))
     check = torch.linspace(0, len(valid)-1, VALID).round().long()
     idx = torch.cat([take, check+len(train)])
     return torch.cat([train[take], valid[check]]), positions[idx], segments[idx], idx.tolist()
 
 
-def refine_blocks(handle, *, parent=None, job=None, plus=None):
+def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     """Only called on a private copy of the best pre-refinement candidate."""
     import dense31 as d
     from capture_dense31 import Gemma4TextConfig
@@ -431,12 +453,21 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None):
     records = list(job.state.get("blocks", [])) if job else []
     restored = len(records)
     schedule = job.state.get("block_schedule") if job else None
+    balanced = selected is not None
+    if balanced and (plus or not selected or sorted(set(selected)) != selected
+                     or selected[0] < 0 or selected[-1] >= config.num_hidden_layers):
+        raise ValueError("Invalid selective block schedule")
+    stop = selected[-1]+1 if balanced else config.num_hidden_layers
     legacy = bool(schedule["legacy"] if schedule else restored)
-    steps = LEGACY_STEPS if legacy else STEPS
+    steps = BALANCED_STEPS if balanced else (LEGACY_STEPS if legacy else STEPS)
     ids, pos, seg, indices = windows(data["train"], data["validation"], data["positions"],
-                                     data["segments"], legacy=legacy)
+                                     data["segments"], legacy=legacy, balanced=balanced)
     count = len(indices) - VALID
     policy = dict(legacy=legacy, steps=steps, accumulation=TRAIN, indices=indices)
+    if balanced:
+        if legacy or restored > stop:
+            raise ValueError("Incompatible selective block checkpoint")
+        policy["selected"] = selected
     public = None
     total = steps*TRAIN*ids.shape[1]
     if plus:
@@ -480,9 +511,9 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None):
             raise ValueError("Incompatible GSQ residual-stream dimensions")
         stream.teacher, stream.student = saved["teacher"], saved["student"]
         del saved, raw
-        print(f"GSQ · resume joint {restored}/{config.num_hidden_layers}", flush=True)
+        print(f"GSQ · resume joint {restored}/{stop}", flush=True)
     safe = any(a["oom"] for info in records for a in info["attempts"])
-    for i in range(restored, config.num_hidden_layers):
+    for i in range(restored, stop):
         state = d.layerweights(i, "cpu")
         keys = d.paths(i)
         packed = {name: Packed.from_tensor(reader.tensors[reader.names[keys[local]]],
@@ -495,7 +526,18 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None):
                 parent.seek(t.data_offset)
                 if parent.readinto(memoryview(value.data).cast("B")) != value.data.nbytes:
                     raise EOFError("Incomplete joint parent")
-        candidate, info = run_layer(config, i, state, packed, stream, torch.device(d.dev), safe=safe, steps=steps)
+        if balanced and i not in selected:
+            attempts = []
+            stream.teacher, stream.student = run_bounded(
+                partial(propagate, config, i, state, packed, stream),
+                sizing(config, i, packed, stream), torch.device(d.dev), attempts, safe=safe)
+            candidate = None
+            info = dict(layer=i, forward_only=True, steps=0, accepted=False, attempts=attempts,
+                        processed_train_tokens=0, backward_passes=0)
+            print(f"GSQ · Balance · forward {i+1}/{stop}", flush=True)
+        else:
+            candidate, info = run_layer(config, i, state, packed, stream, torch.device(d.dev),
+                                        safe=safe, steps=steps)
         safe |= any(attempt["oom"] for attempt in info["attempts"])
         if candidate:
             for name, value in candidate.items():
@@ -513,7 +555,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None):
                 f.flush()
                 os.fsync(f.fileno())
             pending = job.state.get("plus_progress")
-            job.save(f"joint {len(records)}/{config.num_hidden_layers}", blocks=records,
+            job.save(f"joint {len(records)}/{stop}", blocks=records,
                      stream_hash=hashlib.sha256(raw).hexdigest(), block_schedule=policy,
                      plus_progress=None)
             if pending:
@@ -530,12 +572,17 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None):
                 gumbel=dict(resample="per microbatch", backward="replay same draw",
                             temperature=[1.1, .22], code_lr=.1, incumbent_logit=.45,
                             prior="relative source error in local code spacing",
-                            legacy_scale_layers=[r["layer"] for r in records if "code_search" not in r and "layer" in r]),
+                            legacy_scale_layers=[r["layer"] for r in records if "code_search" not in r
+                                                 and "layer" in r and not r.get("forward_only")]),
                 windows=indices, validation_windows=VALID, tokens_per_window=ids.shape[1],
                 train_windows=count, steps=steps, window_schedule="cyclic",
                 unique_train_tokens=min(count, steps*TRAIN)*ids.shape[1],
                 processed_train_tokens=total,
                 layers=records, seconds=round(time.monotonic()-start, 3))
+    if balanced:
+        report.update(selected_layers=selected, selection="relative assigned risk + relative positive drift",
+                      forward_only_layers=[r["layer"] for r in records if r.get("forward_only")],
+                      processed_train_tokens_total=total*len(selected))
     if plus:
         report.update(gsq_plus=plus.metadata, window_schedule="FineWeb-Edu cohort replay",
                       validation_indices=indices, windows=None)

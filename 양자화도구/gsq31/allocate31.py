@@ -93,6 +93,15 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
                 allow[i, :T.index(floors[name])] = False
         print(f"RCO · {qt} · {target:g} bpw · 52–59층 최소 정밀도 보호 "
               f"({len(floors)}개 행렬)", flush=True)
+    if advanced and "projection_floors" in search:
+        floors = search["projection_floors"]
+        if floors is None:
+            from heretic.quant_guard import precision_floors
+            floors = precision_floors(rows, T, cost, allow, int(target*nt/8)-fixed)
+            search["projection_floors"] = floors
+        for i, name in enumerate(names):
+            if name in floors:
+                allow[i, :T.index(floors[name])] = False
     # Mandatory precision floors do not consume any DP states.
     required=inc[idxs,allow.argmax(axis=1)]
     cap-=int(required.sum())

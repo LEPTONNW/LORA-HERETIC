@@ -114,7 +114,51 @@ def optimize(w, h, z, values, scales, steps, *, expired=None, patience=3):
     return q, best_idx, best_scale, stats, k
 
 
-def encode(w, h, z, bits, policy):
+def choose_rows(w, fast, proposed, h, z, validation):
+    """Keep packed rows intact. A zero-output row cannot justify an update."""
+    def measure(q):
+        error = q - w
+        loss = _loss(error, h, z)
+        mse = (error.to(validation.dtype) @ validation.T).float().square().mean(1)
+        return loss, mse
+
+    power = (w.to(validation.dtype) @ validation.T).float().square().mean(1)
+    before, base_mse = measure(fast)
+    after, new_mse = measure(proposed)
+    if not all(torch.isfinite(v).all() for v in (before, base_mse, power)):
+        raise ValueError("Invalid Fast reference")
+    denominator = power.clamp_min(1e-20)
+    use = ((power > 0) & (after < before)
+           & (new_mse / denominator < base_mse / denominator)
+           & torch.isfinite(after) & torch.isfinite(new_mse))
+    return use, before, torch.where(use, after, before)
+
+
+def encode(w, h, z, bits, policy, *, validation=None):
+    """Compare the same two encoders during sensitivity, export and KL options."""
+    if not policy.get("guard"):
+        return _joint(w, h, z, bits, policy)
+    if validation is None or not len(validation):
+        raise ValueError("Missing validation activations for guarded IQ")
+    from iq31 import iq
+
+    fast, raw_fast, stats = iq(w, h, z, bits)
+    if policy.get("fast_reference"):
+        return fast, raw_fast, stats, 0
+    # Joint draws must not shift the Fast RNG stream for the next tile.
+    with torch.random.fork_rng(devices=[w.device] if w.is_cuda else []):
+        proposed, raw, _, steps = _joint(w, h, z, bits, policy)
+    use, before, after = choose_rows(w, fast, proposed, h, z, validation)
+    selected = torch.where(use[:, None], proposed, fast)
+    packed = torch.where(use[:, None], raw.reshape(len(w), -1),
+                         raw_fast.reshape(len(w), -1)).reshape_as(raw)
+    # Count changed packed 256-weight blocks separately from selected rows.
+    changed = (packed != raw_fast).any(1).sum()
+    stats = torch.stack([before.sum(), after.sum(), use.sum(), changed])
+    return selected, packed, stats, steps
+
+
+def _joint(w, h, z, bits, policy):
     from nv31 import initial
     from iq31 import iqbytes
 

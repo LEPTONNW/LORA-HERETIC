@@ -93,7 +93,8 @@ def write_lattice(file, reader, entry, kind, axes, policy=None):
     totals = torch.zeros(6,device=dev,dtype=torch.float64)
     joint = policy is not None and kind in (Q.IQ2_S, Q.IQ3_S)
     # Bound the expanded codebook by tile size even on wide MLP projections.
-    tile = max(1, min(1024, (4*2**20)//cols)) if joint else 1024
+    from heretic.quant_measure import tile_size
+    tile = tile_size(cols) if joint else 1024
     iterations = []
     for start in range(0,rows,tile):
         count = min(tile,rows-start)
@@ -102,7 +103,8 @@ def write_lattice(file, reader, entry, kind, axes, policy=None):
         w = chunk.float()
         if joint:
             from heretic.quant_joint import encode
-            y,raw,stats,steps = encode(w,h,z,2 if kind == Q.IQ2_S else 3,policy)
+            y,raw,stats,steps = encode(w,h,z,2 if kind == Q.IQ2_S else 3,policy,
+                                       validation=x[SAMPLES:])
             iterations.append(steps)
         else:
             y,raw,stats = cand(w,h,z,kind)
@@ -120,6 +122,11 @@ def write_lattice(file, reader, entry, kind, axes, policy=None):
     if joint:
         result.update(choices=policy["choices"], requested_steps=policy["steps"],
                       tile_steps=iterations)
+        if policy.get("fast_reference"):
+            result.update(fast_reference=True, choices=2, requested_steps=GSQ_STEPS)
+        elif policy.get("guard"):
+            result.update(fast_rows=rows-int(nrows), guarded_rows=int(nrows),
+                          changed_blocks=result.pop("codes"))
     return result
 
 
@@ -186,7 +193,7 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
                         if t.dtype in EXTRA:
                             write_native(file,pool,reader,*entry.shape,t.dtype,cache[tag][1])
                         else:
-                            policy = (tuning.policy(orig) if tuning is not None
+                            policy = (tuning.policy(orig, t.dtype.name) if tuning is not None
                                       and t.dtype in (Q.IQ2_S, Q.IQ3_S) else None)
                             audit[key] = write_lattice(file,reader,entry,t.dtype,cache[tag],policy)
             if file.tell()-pos != t.nbytes:

@@ -222,6 +222,7 @@ export class Workbench {
     if(fresh)args.unshift('--fresh-measurements')
     if(plus)args.unshift('--gsq-percent',String(percent))
     if(!measure && this.quality!=='fast')args.unshift('--quality',this.quality)
+    if(measure && this.quality!=='fast')args.unshift('--measure-quality',this.quality==='balanced'?'balanced':'high')
     return this.runQuant(args,profile,approved,targetBpw,separate)
   }
   async resume(saved){
@@ -265,7 +266,7 @@ export class Workbench {
         this.filename=''
         if(this.fileId===approved.id)this.fileId=''
       }
-      const kept=approved && !separate && code===3
+      const kept=!separate && code===3
       this.jobStatus=code===0?(separate?'qSavedSeparate':'qDone'):kept?'qKept':code===130?'qStop':'qFailed'
       if(scan && code===0 && !ui.closing){
         this.jobStatus='qMeasured'

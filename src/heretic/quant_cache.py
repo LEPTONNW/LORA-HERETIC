@@ -59,6 +59,7 @@ def delete_measurements(work: Path, signature: str, profiles) -> int:
 
     names = {"sensitivity.json", *(f"sensitivity-{i:02}.json" for i in range(61))}
     names.update(f"plan-{profile}.json" for profile in profiles)
+    names.update(f"guard-{mode}-{i:02}.json" for mode in ("balanced","high") for i in range(61))
     # Only direct children, never saved GGUF reports or per-job repair directories.
     selected = {p.name: _regular(p) for p in work.iterdir() if p.name in names}
     if not selected:

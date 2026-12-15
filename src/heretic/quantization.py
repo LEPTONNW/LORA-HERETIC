@@ -281,10 +281,17 @@ def allocator_signature():
 # These two exact code revisions share their cached single-budget plans.
 _OLD_SINGLE = "3418e4fc27bac46ddb4a3c9bdc65d920e88c4a4d4ee0be585fd2c9540d1ebae1"
 _FIRST_GROUPED = "d79a9684c0b039ab77b2501d48eb474263eeabb45e117a0324023b9475b35832"
+_GUARDED = "14460b343b4e024a0982eb550fee650877f95c7dbf349f587ef816a1f04c4080"
 
 
 def _legacy_allocator(saved, current):
-    return saved == _OLD_SINGLE and current == _FIRST_GROUPED
+    return saved == _OLD_SINGLE and current in (_FIRST_GROUPED, _GUARDED)
+
+
+def _compatible_allocator(saved, current):
+    # The guard only changes the allocator when a new job supplies floors.
+    return (saved == current or _legacy_allocator(saved, current)
+            or (saved == _FIRST_GROUPED and current == _GUARDED))
 
 
 def current_plan(path, profile, *, target_bpw=None):
@@ -296,7 +303,7 @@ def current_plan(path, profile, *, target_bpw=None):
         expected = TARGETS[profile] if target_bpw is None else target_bpw
         plan = json.loads(path.read_bytes())
         previous, current = plan.get("allocator_signature"), allocator_signature()
-        if previous != current and not _legacy_allocator(previous, current):
+        if not _compatible_allocator(previous, current):
             return False
         layouts = (plan, plan["alternative"]) if "alternative" in plan else (plan,)
         for layout in layouts:
@@ -389,8 +396,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         quality_mode = "high"
     elif gsq_percent is not None:
         raise ValueError("--gsq-percent requires --quality high_plus")
-    if quality_mode not in ("fast", "balanced", "high") or (quality_mode != "fast" and profile not in RCO):
-        raise ValueError("Choose Fast for fixed formats and sensitivity-only runs.")
+    if quality_mode not in ("fast", "balanced", "high") or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
+        raise ValueError("Choose Fast for fixed formats.")
     if fresh and not prior and profile != "GSQ":
         raise ValueError("새로 하기는 민감도 측정 또는 재측정에서만 선택할 수 있습니다.")
     if profile == "GSQ":
@@ -446,8 +453,11 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         allocator = allocator_signature()
         previous = job.state.get("identity", {}).get("allocator")
         legacy = _legacy_allocator(previous, allocator)
+        if previous is None:
+            from .quant_guard import VERSION
+            job.state["quality_policy"] = VERSION
         job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
-                 previous if legacy else allocator, prior["id"] if prior else None)
+                 previous if _compatible_allocator(previous, allocator) else allocator, prior["id"] if prior else None)
         if legacy:
             print("RCO · resume · previous single-budget search", flush=True)
         started = job.start
@@ -518,6 +528,9 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     elif profile in CALIBRATED or profile == "GSQ":
         plan_work = calibrate(work, fresh=fresh, profile=profile, target_bpw=target_bpw)
     if not target:
+        if quality_mode != "fast":
+            from .quant_measure import second_pass
+            second_pass(work, json.loads((work/"sensitivity.json").read_bytes()), quality_mode)
         return
     import export31
     if plan_work != work:
@@ -628,6 +641,11 @@ def main():
 
 def _dispatch(args):
     quality_mode = "fast"
+    if args[:1] == ["--measure-quality"]:
+        if (len(args) not in (5,6) or args[1] not in ("balanced","high")
+                or args[-2] != "GSQ" or (len(args)==6 and args[2] != "--fresh-measurements")):
+            raise ValueError("Invalid measurement arguments")
+        quality_mode, args = args[1], args[2:]
     if args[:1] == ["--quality"]:
         if len(args) < 2 or args[1] not in ("fast", "balanced", "high", "high_plus"):
             raise ValueError("--quality fast | balanced | high | high_plus")
@@ -660,7 +678,9 @@ def _dispatch(args):
     if len(args) != 3:
         raise ValueError("양자화 입력, 형식 및 파일 이름을 확인하세요.")
     print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
-    run(*args, fresh=fresh, quality_mode=quality_mode, target_bpw=target_bpw, **options)
+    result = run(*args, fresh=fresh, quality_mode=quality_mode, target_bpw=target_bpw, **options)
+    if args[1] != "GSQ" and result is None:
+        raise SystemExit(3)
 
 
 if __name__ == "__main__":

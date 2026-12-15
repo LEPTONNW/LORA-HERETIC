@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import codecs
 import json
 import os
@@ -135,6 +136,7 @@ class Dashboard:
         self.checked = set()
         self.index = 0
         self.external = self.expanded = self.stopping = False
+        self.quitting = False
         self.log = Log(self.report)
         self.stage, self.speed = "준비", ""
         self.started = self.next_update = 0
@@ -349,6 +351,8 @@ class Dashboard:
             self.next_update = time.monotonic() + 1
 
     def choose(self):
+        if self.quitting:
+            return
         if self.expanded:
             self.expanded = False
         elif self.stopping:
@@ -377,6 +381,8 @@ class Dashboard:
             self.prompt(None)
 
     def cancel(self, interrupt):
+        if self.quitting:
+            return
         if self.expanded:
             self.expanded = False
         elif self.stopping:
@@ -407,9 +413,32 @@ class Dashboard:
         def interrupt(event):
             self.cancel(True)
 
-        @kb.add("q", filter=Condition(lambda: not self.process))
-        def quit_view(event):
-            self.app.exit()
+        can_quit = Condition(lambda: not self.process and not self.quitting)
+
+        @kb.add("q", filter=can_quit)
+        @kb.add("Q", filter=can_quit)
+        async def quit_view(event):
+            if self.quitting or self.process:
+                return
+            self.quitting = True
+            self.app.invalidate()
+            try:
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                     str(ROOT / "trial-chat" / "start.ps1"), "-StopServer", "-OnTuiExit"],
+                    cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW, timeout=50,
+                )
+                if result.returncode == 0:
+                    self.app.exit()
+                    return
+                detail = result.stderr.decode("utf8", errors="replace").strip()[:300]
+            except (OSError, subprocess.TimeoutExpired) as error:
+                detail = str(error)
+            self.quitting = False
+            self.log.add(f"서버 종료 확인 실패 · Q 재시도   {detail}", ("ERROR", "red", 2))
+            self.app.invalidate()
 
         @kb.add("up", filter=normal)
         @kb.add("down", filter=normal)
@@ -595,9 +624,9 @@ class Dashboard:
         else:
             keys = ("↑↓ 선택   Enter 확인   " if self.options() else "")
             keys += "Space 체크   " if self.kind == "checkbox" else ""
-            keys += "Esc 취소   " if self.question or self.stopping else "Ctrl+C 중단   " if self.process else "Q 종료   "
+            keys += "Esc 취소   " if self.question or self.stopping else "Ctrl+C 중단   " if self.process else "Q 서버와 TUI 종료   "
             keys += "F2 필터   F3 로그 확대   PgUp/PgDn 이동   End 실시간"
-        footer = clip("  " + keys, width)
+        footer = clip("  " + ("웹 서버 종료 확인 중…" if self.quitting else keys), width)
         rows = rows[:height-1] + [[("strip", footer + " " * (width - get_cwidth(footer)))]]
         fragments = []
         for i, line in enumerate(rows):

@@ -35,6 +35,10 @@ class Snapshot:
     preferred: int = 0
     kl_limit: float = 0.1
     details: dict = field(default_factory=dict)
+    # Diagnostic summaries are separate from the original [id, count, KL] rows.
+    audits: dict = field(default_factory=dict)
+    baseline_audit: dict = field(default_factory=dict)
+    last_review: dict = field(default_factory=dict)
     run_id: str = ""
     layer_model: str = ""
     first_started: float = 0
@@ -55,6 +59,13 @@ class Snapshot:
                 if op == 2:
                     if "layer_model" in attrs:
                         out.layer_model = attrs["layer_model"]
+                    for baseline in attrs.get("layer_baselines", {}).values():
+                        if baseline.get("audit"):
+                            out.baseline_audit = baseline["audit"]
+                    for name, audit in attrs.items():
+                        if name.startswith(("audit_review_", "audit_saved_")):
+                            out.audits.setdefault(audit["trial"], {})[audit["role"]] = audit
+                            out.last_review = {k: audit[k] for k in ("trial", "role", "file")}
                     if "settings" in attrs:
                         cfg = json.loads(attrs["settings"])
                         fmt = cfg.get("trial_format") or (
@@ -112,6 +123,10 @@ class Snapshot:
             items = scores.get(idx, {})
             if "Refusals" in items and "KL divergence" in items:
                 refusal = items["Refusals"]
+                if refusal["score"].get("audit"):
+                    out.audits.setdefault(indices.get(idx, idx + 1), {})["trial"] = refusal["score"]["audit"]
+                if not out.baseline_audit and refusal["baseline"].get("audit"):
+                    out.baseline_audit = refusal["baseline"]["audit"]
                 out.baseline = refusal["baseline"]["md_display"].split(" ")[0]
                 out.scores.append((indices.get(idx, idx + 1), refusal["score"]["md_display"].split(" ")[0],
                                    items["KL divergence"]["score"]["value"]))

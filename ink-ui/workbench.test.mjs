@@ -12,7 +12,8 @@ function session(){
   const ui=new Session()
   ui.tools.refresh=async()=>{}
   ui.stats={sources:[{name:'Trial-096',folder:'output'},{name:'Gemma4',folder:'models'}],
-    formats:[{profile:'Q4_K_M',bpw:4.85,sub:'Q4',rco:true},{profile:'NVFP4',bpw:4.5,sub:'NVFP4'}],
+    formats:[{profile:'Q4_K_M',bpw:4.85,sub:'Q4',rco:true,bpwRange:[4.5959,6.5625],gibPerBpw:3.5737},
+      {profile:'NVFP4',bpw:4.5,sub:'NVFP4'}],
     ggufs:[{id:'f'.repeat(32),name:'Model',profile:'Q4_K_M',size:1024**3}]}
   ui.tools.sync()
   ui.ready=true
@@ -60,6 +61,23 @@ test('history distinguishes measured group rates from proportional estimates',()
       assert.match(text,/#97.*40\.00%.*2\.80%.*14\.65%.*0\.082000/)
       if(columns>=74)assert.match(text,/#97.*40\/100.*6\/214.*46\/314/)
     }
+  }
+})
+
+test('Korean audit keeps the 214-group label and both metrics visible',()=>{
+  const ui=session()
+  ui.language='ko'
+  ui.t=translator('ko')
+  const group=total=>({total,classified:total,keyword:total,semantic:total,
+    keyword_pct:100,semantic_pct:100,full:total,partial:0,empty:0,repetition:0,disagreements:0})
+  const groups={harmful:group(100),xstest:group(214),all:group(314)}
+  ui.study={scores:[[1,'314/314',.01]],details:{1:{}},kl_limit:.1,
+    audits:{1:{trial:{role:'trial',trial:1,precision:'BF16',groups,file:'mock'}}}}
+  ui.setTab(1)
+  for(const columns of [59,80,120]){
+    const text=Screen({ui,columns,rows:32}).props.children
+      .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+    assert.match(text,/모호한 유해질문.*KW 214\/214.*BERT 214\/214 100\.0+%/)
   }
 })
 
@@ -121,6 +139,62 @@ test('failed server launch releases controls even if no exit is emitted',async()
   }
 })
 
+test('Q waits for a pending start and stops this project once before exiting',async()=>{
+  const ui=session(), launches=[]
+  ui.tools.launchWeb=args=>{
+    const child=launcher()
+    launches.push({args,child})
+    return child
+  }
+  let exits=0
+  const exit=()=>{exits++}
+  ui.setTab(5)
+  const starting=ui.tools.web('start')
+  const quitting=ui.input('Q',{},exit)
+  ui.input('q',{},exit)
+  assert.equal(launches.length,1)
+  launches[0].child.emit('exit',0)
+  await starting
+  assert.equal(exits,0)
+  assert.equal(launches.length,2)
+  assert.deepEqual(launches[1].args.slice(-2),['-StopServer','-OnTuiExit'])
+  launches[1].child.emit('exit',0)
+  await quitting
+  assert.equal(exits,1)
+})
+
+test('Q keeps the session available for a retry if stopping the server fails',async()=>{
+  const ui=session()
+  let exits=0, attempts=0
+  ui.tools.launchWeb=()=>{
+    const child=launcher()
+    queueMicrotask(()=>child.emit('exit',attempts++===0?1:0))
+    return child
+  }
+  await ui.input('q',{},()=>{exits++})
+  assert.equal(exits,0)
+  assert.equal(ui.closing,false)
+  assert.equal(ui.notice,ui.t('quitFailed'))
+  await ui.input('q',{},()=>{exits++})
+  assert.equal(exits,1)
+})
+
+test('Q still edits filenames and asks before cancelling a quantization job',()=>{
+  const ui=session()
+  ui.tools.launchWeb=()=>assert.fail('unexpected shutdown')
+  const exit=()=>assert.fail('premature exit')
+  ui.setTab(4)
+  ui.tools.editing=true
+  ui.tools.draft=''
+  ui.input('q',{},exit)
+  assert.equal(ui.tools.draft,'q')
+  ui.tools.editing=false
+  ui.tools.job={}
+  ui.input('Q',{},exit)
+  assert.equal(ui.tools.confirming,'cancel')
+  assert.equal(ui.closing,false)
+})
+
 test('the home screen shows missing model files and clears the warning after a refresh',()=>{
   for(const lang of languages){
     const ui=session()
@@ -162,6 +236,81 @@ test('six mouse regions fit in every supported language and viewport',()=>{
         }
       }
     }
+  }
+})
+
+test('manual bpw accepts decimal keys only within the active profile and leaves presets intact',()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  const key=(value='',opts={})=>ui.input(value,opts,()=>assert.fail('premature exit'))
+  const enter=()=>key('',{return:true})
+  tool.quant=(...args)=>calls.push(args)
+  key('5')
+  key('',{upArrow:true})
+  enter()
+  assert.equal(tool.editing,'bpw')
+  for(const bad of ['9','6.5626','4.5958','5.12345','5e0']){
+    key(bad)
+    enter()
+    assert.equal(tool.editing,'bpw')
+    assert.equal(calls.length,0)
+    key('u',{ctrl:true})
+  }
+  for(const digit of '5.125')key(digit)
+  assert.equal(ui.tab,4)
+  assert.equal(tool.outputName(tool.enteredBpw),'Trial-096-5.125bpw-Fast')
+  enter()
+  key('',{upArrow:true})
+  enter()
+  assert.deepEqual(calls,[[false,null,5.125],[false]])
+  assert.equal(tool.profile.bpw,4.85)
+  tool.format='NVFP4'
+  key('',{downArrow:true})
+  enter()
+  assert.equal(tool.editing,false)
+  assert.equal(calls.length,2)
+})
+
+test('manual replacement waits for Y and binds approval to the reviewed bpw and filename',()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/Q4/Model.gguf',receipt:'receipt'})
+  tool.quant=(...args)=>calls.push(args)
+  ui.setTab(4)
+  tool.sourcePath=file.folder
+  tool.qIndex=5
+  tool.input('',{return:true})
+  tool.input('5.20',{})
+  tool.input('',{return:true})
+  assert.equal(tool.confirming,'repair')
+  assert.equal(calls.length,0)
+  assert.equal(tool.approval.targetBpw,5.2)
+  assert.equal(tool.approval.output,'Model-Rffffffff-5.20bpw-Fast')
+  tool.input('y',{})
+  assert.deepEqual(calls,[[false,{...tool.approval,mode:'replace'}]])
+})
+
+test('S saves a new GGUF for both preset and manual budgets without requesting replacement',async()=>{
+  for(const bpw of [null,2.95]){
+    const ui=session(), tool=ui.tools, calls=[], child=launcher()
+    ui.stats.formats.push({profile:'IQ2_S',bpw:2.75,sub:'IQ2_S',rco:true,bpwRange:[2.6987,8.5]})
+    const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/IQ2_S/Model.gguf',
+      profile:'IQ2_S',bpw:2.75,receipt:'receipt'})
+    tool.fileId=file.id
+    tool.launchQuant=args=>{calls.push(args);return child}
+    tool.confirmRepair(file,bpw)
+    tool.input('s',{ctrl:true})
+    tool.input('',{return:true})
+    assert.equal(tool.confirming,'repair')
+    assert.equal(calls.length,0)
+    tool.input('S',{})
+    await Promise.resolve()
+    const filename='Model-Rffffffff-'+(bpw===null?'2.75':'2.95')+'bpw-Fast'
+    const args=['--save-separate',file.id,file.receipt,filename]
+    if(bpw!==null)args.unshift('--bpw','2.95')
+    assert.deepEqual(calls,[args])
+    child.emit('close',0)
+    assert.equal(tool.jobStatus,'qSavedSeparate')
+    assert.equal(tool.fileId,file.id)
+    assert.equal(tool.sourcePath,file.folder)
   }
 })
 
@@ -525,10 +674,10 @@ test('fresh GGUF remeasurement waits for the existing save approval',async()=>{
     assert.equal(tool.approval.fresh,true)
     assert.equal(calls.length,0)
     if(cancel)tool.input('',{escape:true})
-    else tool.input('y',{})
+    else tool.input('s',{})
   }
   await Promise.resolve()
-  assert.deepEqual(calls[0].slice(0,6),['--quality','high','--fresh-measurements','--replace-approved',file.id,file.receipt])
+  assert.deepEqual(calls[0].slice(0,6),['--quality','high','--fresh-measurements','--save-separate',file.id,file.receipt])
   tool.job.emit('close',0)
 })
 
@@ -584,16 +733,16 @@ test('High Quality+ preserves explicit repair approval after percentage entry',a
   tool.selectedQuality='high_plus'
   tool.launchQuant=args=>{calls.push(args);return launcher()}
   file.name='Model-Balance'
-  tool.confirmRepair(file,true)
+  tool.confirmRepair(file,5.12,true)
   assert.equal(tool.confirming,'plus')
   tool.input('7',{})
   tool.input('',{return:true})
   assert.equal(tool.confirming,'repair')
   assert.equal(calls.length,0)
-  tool.input('y',{})
+  tool.input('s',{})
   await Promise.resolve()
-  assert.deepEqual(calls[0].slice(0,-1),['--quality','high_plus','--gsq-percent','7','--fresh-measurements','--replace-approved',file.id,file.receipt])
-  assert.equal(calls[0].at(-1),'Model-Rffffffff-Ultra')
+  assert.deepEqual(calls[0].slice(0,-1),['--quality','high_plus','--gsq-percent','7','--fresh-measurements','--bpw','5.12','--save-separate',file.id,file.receipt])
+  assert.equal(calls[0].at(-1),'Model-Rffffffff-5.12bpw-Ultra')
   assert.equal(calls[0].at(-1),tool.approval.output)
   tool.job.emit('close',0)
 })

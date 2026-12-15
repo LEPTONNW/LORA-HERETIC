@@ -145,14 +145,14 @@ class Evaluator:
             is_builtin_plugin(entry.config.plugin) for entry in self._scorer_entries
         )
 
-    def get_scores(self) -> list[tuple[str, Score]]:
+    def get_scores(self, *, trial_number: int | None = None) -> list[tuple[str, Score]]:
         """
         Run all scorers and return their scores and names
 
         Returns:
             List of `Score` from each scorer and its name.
         """
-        ctx = Context(settings=self.settings, model=self.model)
+        ctx = Context(settings=self.settings, model=self.model, trial_number=trial_number)
         return [
             (entry.name, entry.scorer.get_score(ctx)) for entry in self._scorer_entries
         ]
@@ -169,6 +169,12 @@ class Evaluator:
             (entry.name, entry.scorer.get_baseline_score(ctx))
             for entry in self._scorer_entries
         ]
+
+    def refusal_scorer(self):
+        from .scorers.keyword_rate import KeywordRate
+
+        return next((e.scorer for e in self._scorer_entries
+                     if isinstance(e.scorer, KeywordRate) and e.scorer.audit_enabled), None)
 
     def layerwise_kl(self):
         """Use the same prompt order and original distribution as the study."""

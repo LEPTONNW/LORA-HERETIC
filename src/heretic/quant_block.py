@@ -200,6 +200,7 @@ class Streams:
     segments: torch.Tensor
     train: int  # Number of in-memory training windows, excluding held-out rows.
     public: object = None  # HQ+ keeps only validation rows here.
+    single_pass: bool = False
 
     @property
     def accumulation(self):
@@ -207,6 +208,8 @@ class Streams:
 
     def batch(self, step):
         width = self.accumulation
+        if self.single_pass:
+            return tuple(range(step * width, min((step + 1) * width, self.train)))
         return tuple((step * width + j) % self.train for j in range(width))
 
 
@@ -280,9 +283,13 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     seed = SEED + index * (1_000_000 if public else 10000)
     window_count = budget.windows if public else rows.train
     accum = rows.accumulation
+    if rows.single_pass and (public or steps != math.ceil(rows.train/accum)):
+        raise ValueError("Invalid single-pass joint schedule.")
     path = "RAM → GPU" if gpu_bytes is not None else str(device)
+    sampling = (f"{steps} steps · {rows.train} draws" if rows.single_pass
+                else f"{steps} × {accum} draws")
     print(f"GSQ · block {index+1}/{config.num_hidden_layers} · {path} × {parts} · "
-          f"Gumbel · {steps} × {accum} draws · {window_count} windows · building code tables", flush=True)
+          f"Gumbel · {sampling} · {window_count} windows · building code tables", flush=True)
     transfers = Transfers(device, gpu_bytes is not None)
     try:
         search = CodeSearch(packed, device, transfers, gpu_bytes=gpu_bytes)
@@ -321,7 +328,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         batch = range(offset, offset+len(lengths))
                     else:
                         batch = rows.batch(k-1)
-                        lengths = (inputs.shape[1],)*accum
+                        lengths = (inputs.shape[1],)*len(batch)
                     for j, i in enumerate(batch):
                         pause.check_pause()
                         draw_seed = seed + (k - 1) * accum + j
@@ -373,11 +380,17 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         for name, p in (proposed or packed).items():
             base[name].copy_(p.decode())
         # Carry only the hard accepted block into the next layer.
-        nxt = torch.cat([run(inputs, i, base)[1].cpu() for i in range(len(inputs))])
-        ref = torch.cat([out.cpu() for _, out in targets])
-        if not (torch.isfinite(nxt).all() and torch.isfinite(ref).all()):
-            raise ValueError("Invalid calibration stream")
+        nxt = torch.empty_like(inputs, device="cpu")
+        ref = torch.empty_like(nxt)
+        for i in range(len(inputs)):
+            nxt[i:i+1].copy_(run(inputs, i, base)[1])
+            ref[i:i+1].copy_(targets[i][1])
+            targets[i] = None
+            if not (torch.isfinite(nxt[i]).all() and torch.isfinite(ref[i]).all()):
+                raise ValueError("Invalid calibration stream")
     total = budget.tokens if public else steps*accum*inputs.shape[1]
+    if rows.single_pass:
+        total = rows.train * inputs.shape[1]
     draws = math.ceil(total/inputs.shape[1])
     meta = dict(layer=index, projections=list(packed), shared_kv="v" not in packed,
                 before_nmse=before, proposed_nmse=minimum, best_step=best_step,
@@ -416,11 +429,11 @@ def propagate(config, index, state, packed, rows, device, parts):
     host = torch.device("cpu") if parts > 1 else device
 
     def advance(inputs, weights):
-        outputs = [forward(block, inputs[i:i+1].to(device), weights, None, *ctx, parts)[1].cpu()
-                   for i, ctx in enumerate(contexts)]
-        out = torch.cat(outputs)
-        if not torch.isfinite(out).all():
-            raise ValueError("Invalid forward-only residual stream")
+        out = torch.empty_like(inputs, device="cpu")
+        for i, ctx in enumerate(contexts):
+            out[i:i+1].copy_(forward(block, inputs[i:i+1].to(device), weights, None, *ctx, parts)[1])
+            if not torch.isfinite(out[i]).all():
+                raise ValueError("Invalid forward-only residual stream")
         return out
 
     ref = advance(rows.teacher, {k: state[NAMES[k]].to(host) for k in packed})
@@ -438,6 +451,23 @@ def windows(train, valid, positions, segments, *, legacy=False, balanced=False):
     check = torch.linspace(0, len(valid)-1, VALID).round().long()
     idx = torch.cat([take, check+len(train)])
     return torch.cat([train[take], valid[check]]), positions[idx], segments[idx], idx.tolist()
+
+
+def mixed_windows(job, balanced, ids, pos, seg):
+    """Only replace training windows. Keep original validation positions/masks."""
+    info = job.state["joint_calibration"]
+    count = sum(info["windows"].values())
+    if (info["mode"] != ("balanced" if balanced else "high")
+            or info["recipe"] != job.state["joint_recipe"]
+            or info["tokens"] != count * ids.shape[1]):
+        raise ValueError("Inconsistent joint calibration mode or token count.")
+    result = []
+    for mixed, previous in zip(job.joint_data, (ids, pos, seg), strict=True):
+        training = torch.as_tensor(mixed, dtype=previous.dtype)
+        if training.shape != (count, previous.shape[1]):
+            raise ValueError("Incomplete joint calibration windows.")
+        result.append(torch.cat((training, previous[-VALID:])))
+    return (*result, count)
 
 
 def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
@@ -470,6 +500,14 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         policy["selected"] = selected
     public = None
     total = steps*TRAIN*ids.shape[1]
+    mixed = bool(job and job.state.get("joint_recipe"))
+    if mixed:
+        if legacy or plus or (restored and not schedule):
+            raise ValueError("Incompatible joint calibration checkpoint.")
+        ids, pos, seg, count = mixed_windows(job, balanced, ids, pos, seg)
+        indices = indices[-VALID:]
+        steps, total = math.ceil(count / TRAIN), count * ids.shape[1]
+        policy.update(steps=steps, indices=indices, calibration=job.state["joint_calibration"])
     if plus:
         from .quant_plus import LENGTH, WIDTH
         if legacy or ids.shape[1] != LENGTH or TRAIN != WIDTH or plus.job is not job:
@@ -482,36 +520,43 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         policy.update(steps=steps, indices=indices, gsq_plus=plus.metadata)
     if schedule is not None and schedule != policy:
         raise ValueError("GSQ calibration schedule differs from the saved stream")
-    print(f"GSQ · {steps} steps × {TRAIN} windows · {count*ids.shape[1]:,} unique · "
+    batching = f"{steps} steps × {TRAIN} windows"
+    if mixed:
+        batching = f"{steps} steps · {count} windows · FineWeb-Edu mix"
+    print(f"GSQ · {batching} · {count*ids.shape[1]:,} unique · "
           f"{total:,} processed tokens/block", flush=True)
     reader = _Weights(handle, torch.device("cpu"), writable=True)
-    head = d.pre + "embed_tokens.weight"
-    embeds = [torch.empty((*ids.shape, config.hidden_size), dtype=d.bf) for _ in range(2)]
-    for group in (ids // 1024).unique().tolist():
-        offset = group*1024
-        chosen = (ids >= offset) & (ids < offset+1024)
-        pair = reader.pair(head, 60, rows=(offset, min(1024, config.vocab_size-offset)), measure=False)
-        for dest, matrix in zip(embeds, pair, strict=True):
-            dest[chosen] = matrix[ids[chosen]-offset]
-    for dest in embeds:
-        dest.mul_(torch.tensor(config.hidden_size**.5, dtype=d.bf))
     if plus:
         from .quant_plus import Cohorts
         public = Cohorts(plus, reader)
-    stream = Streams(*embeds, pos, seg, 0 if public else count, public)
-    del embeds
     if restored:
         import hashlib
-        from safetensors.torch import load
-        raw = job.path(f"stream{restored%2}.bin").read_bytes()
-        if hashlib.sha256(raw).hexdigest() != job.state["stream_hash"]:
+        from safetensors.torch import load_file
+        path = job.path(f"stream{restored%2}.bin")
+        with path.open("rb") as f:
+            checksum = hashlib.file_digest(f, "sha256").hexdigest()
+        if checksum != job.state["stream_hash"]:
             raise ValueError("Invalid residual-stream checkpoint")
-        saved = load(raw)
-        if any(saved[k].shape != stream.teacher.shape for k in ("teacher", "student")):
+        saved = load_file(str(path), device="cpu")
+        embeds = [saved[k] for k in ("teacher", "student")]
+        if any(x.shape != (*ids.shape, config.hidden_size) or x.dtype != d.bf for x in embeds):
             raise ValueError("Incompatible GSQ residual-stream dimensions")
-        stream.teacher, stream.student = saved["teacher"], saved["student"]
-        del saved, raw
+        del saved
         print(f"GSQ · resume joint {restored}/{stop}", flush=True)
+    else:
+        head = d.pre + "embed_tokens.weight"
+        embeds = [torch.empty((*ids.shape, config.hidden_size), dtype=d.bf) for _ in range(2)]
+        for group in (ids // 1024).unique().tolist():
+            offset = group*1024
+            chosen = (ids >= offset) & (ids < offset+1024)
+            pair = reader.pair(head, 60, rows=(offset, min(1024, config.vocab_size-offset)), measure=False)
+            for dest, matrix in zip(embeds, pair, strict=True):
+                dest[chosen] = matrix[ids[chosen]-offset]
+        for dest in embeds:
+            dest.mul_(torch.tensor(config.hidden_size**.5, dtype=d.bf))
+        del dest, matrix, pair
+    stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed)
+    del embeds
     safe = any(a["oom"] for info in records for a in info["attempts"])
     for i in range(restored, stop):
         state = d.layerweights(i, "cpu")
@@ -546,22 +591,23 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         if job:
             import hashlib
             import os
-            from safetensors.torch import save
+            from safetensors.torch import save_file
             reader.reader.data.flush()
             os.fsync(handle.fileno())
-            raw = save({"teacher":stream.teacher.contiguous(), "student":stream.student.contiguous()})
-            with job.path(f"stream{len(records)%2}.bin").open("wb") as f:
-                f.write(raw)
-                f.flush()
+            # Write the inactive slot directly. A full HQ pair exceeds 5 GiB.
+            path = job.path(f"stream{len(records)%2}.bin")
+            save_file({"teacher":stream.teacher.contiguous(),
+                       "student":stream.student.contiguous()}, str(path))
+            with path.open("r+b") as f:
                 os.fsync(f.fileno())
+                checksum = hashlib.file_digest(f, "sha256").hexdigest()
             pending = job.state.get("plus_progress")
             job.save(f"joint {len(records)}/{stop}", blocks=records,
-                     stream_hash=hashlib.sha256(raw).hexdigest(), block_schedule=policy,
+                     stream_hash=checksum, block_schedule=policy,
                      plus_progress=None)
             if pending:
                 from .quant_plus_state import release
                 release(job, pending)
-            del raw
         del candidate, state, packed
     reader.reader.data.flush()
     peaks = {name: max(a.get(name, 0) for row in records for a in row["attempts"])
@@ -583,6 +629,10 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         report.update(selected_layers=selected, selection="relative assigned risk + relative positive drift",
                       forward_only_layers=[r["layer"] for r in records if r.get("forward_only")],
                       processed_train_tokens_total=total*len(selected))
+    if mixed:
+        report.update(joint_calibration=job.state["joint_calibration"], window_schedule="single pass",
+                      validation_indices=indices, windows=None, last_accumulation=count % TRAIN or TRAIN,
+                      processed_train_tokens_total=total * (len(selected) if balanced else stop))
     if plus:
         report.update(gsq_plus=plus.metadata, window_schedule="FineWeb-Edu cohort replay",
                       validation_indices=indices, windows=None)

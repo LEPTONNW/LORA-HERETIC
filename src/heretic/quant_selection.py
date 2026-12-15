@@ -28,14 +28,19 @@ def summary(quality):
                                         "input_set","token_ids_sha256","device","metrics")}
 
 
-def improved(old, new):
-    """Scores are comparable only when both passes used the exact same answer mask."""
+def comparable(old, new):
+    """Both passes must contain valid scores on the exact same answer mask."""
     if (old["schema"] != 2 or not old["token_ids_sha256"]
             or any(old[key] != new[key] for key in summary(old) if key != "metrics")):
         return False
     a, b = old["metrics"], new["metrics"]
-    if not (_valid(a) and _valid(b) and a["positions"]==b["positions"]):
+    return _valid(a) and _valid(b) and a["positions"] == b["positions"]
+
+
+def improved(old, new):
+    if not comparable(old, new):
         return False
+    a, b = old["metrics"], new["metrics"]
     gain = a["kl_divergence"]-b["kl_divergence"]
     hits = b["top1_matches"]-a["top1_matches"]
     return gain >= 0 and hits >= 0 and (gain >= 1e-6 or hits > 0)
@@ -44,7 +49,8 @@ def improved(old, new):
 def replacement_allowed(result, key):
     repair = result["repair"]
     gate = repair["comparison"]
-    return (repair["previous_id"]==key and gate["accepted"] is True
+    return (repair.get("save_mode", "replace") == "replace"
+            and repair["previous_id"]==key and gate["accepted"] is True
             and gate["candidate"]==summary(result["quality"])
             and improved(gate["previous"],gate["candidate"]))
 
@@ -81,7 +87,8 @@ def _publish_bytes(candidate, path, profile, result):
             output.write(chunk)
         output.flush()
         os.fsync(output.fileno())
-    if path.stat().st_size != size or export31.inspect(path,profile)["plan"] != result["plan"]:
+    if (path.stat().st_size != size or
+            export31.inspect(path, profile, target_bpw=result["target_bpw"])["plan"] != result["plan"]):
         raise ValueError("GGUF publication mismatch")
     print("GGUF · 저장한 파일 SHA-256 대조 중",flush=True)
     check = hashlib.sha256()
@@ -93,7 +100,7 @@ def _publish_bytes(candidate, path, profile, result):
     result["sha256"] = digest.hexdigest()
 
 
-def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
+def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, target_bpw=None,
            quality_mode="fast", started=None, reference=None, group_source=None, plus=None):
     import dense31 as d
     import export31
@@ -107,9 +114,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
 
     mixed = profile in RCO
     balanced = quality_mode == "balanced"
-    if mixed and not current_plan(work/f"plan-{profile}.json", profile):
+    plan_file = work/f"plan-{profile}.json"
+    if mixed and not current_plan(plan_file, profile, target_bpw=target_bpw):
         raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
-    plan = json.loads((work/f"plan-{profile}.json").read_bytes()) if mixed else None
+    plan = json.loads(plan_file.read_bytes()) if mixed else None
     plans = [("balanced" if mixed else "fixed",plan)]
     if mixed and "alternative" in plan:
         plans.append(("development",plan["alternative"]))
@@ -210,7 +218,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
             else:
                 handle = stack.enter_context(tempfile.NamedTemporaryFile(
                     mode="w+b",dir=work,prefix="candidate-",suffix=".gguf",delete=True))
-            result = export31.write_candidate(handle,profile,name,plan=layout,
+            result = export31.write_candidate(handle,profile,name,plan=layout,target_bpw=target_bpw,
                                                reuse=options[0][1] if options else None, tuning=search)
             if job and repair and not control:
                 # Replaying a partially repaired payload would apply the repair twice.
@@ -223,7 +231,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                        reencoded=search.reencode if balanced else ())
                 handle.flush()
                 os.fsync(handle.fileno())
-                result = export31.inspect(handle,profile)
+                result = export31.inspect(handle,profile,target_bpw=target_bpw)
                 details["changed_formats"] = {
                     k:[prior["plan"][k],v] for k,v in result["plan"].items() if prior["plan"][k]!=v}
                 result["repair"] = details
@@ -307,7 +315,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                     search.resume_encoder = False
                     search.overrides = overrides
                     candidate = export31.write_candidate(handle, profile, name, plan=layout,
-                                                          reuse=winner, tuning=search)
+                                                          target_bpw=target_bpw, reuse=winner, tuning=search)
                     quality = quality_report(handle, label="actual_kl", reference=reference)
                     if search.groups:
                         verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
@@ -411,7 +419,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
             if spare.is_file():
                 with spare.open("r+b") as f:
                     f.truncate(0)
-        result["plan_selection"] = dict(selected=tag,candidates=records,
+        result["plan_selection"] = dict(selected=tag,candidates=records,target_bpw=result["target_bpw"],
                                          order=["kl_asc","top1_desc","mean_hidden_nmse_asc"])
         if balanced:
             result["plan_selection"]["order"].insert(0, "selection_score_asc")
@@ -426,14 +434,26 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
             print(f"RCO · selected {tag} · {result['actual_bpw']:.6f} bpw",flush=True)
         if repair:
             before, after = summary(baseline), summary(result["quality"])
-            gate = dict(previous=before,candidate=after,accepted=improved(before,after))
+            mode = repair["save_mode"]
+            if mode not in ("replace", "separate") or not comparable(before, after):
+                raise ValueError("기존 파일과 새 후보의 평가 기준 또는 측정값이 유효하지 않습니다.")
+            meets_gate = improved(before, after)
+            gate = dict(previous=before, candidate=after, meets_quality_gate=meets_gate,
+                        accepted=mode == "replace" and meets_gate)
             result["repair"]["comparison"] = gate
-            d.savejson(work/"comparison.json",dict(previous_id=prior["id"],comparison=gate,
+            d.savejson(work/"comparison.json",dict(previous_id=prior["id"],save_mode=mode,
+                                                   previous_bpw=prior.get("actual_bpw"),
+                                                   target_bpw=result["target_bpw"],
+                                                   actual_bpw=result["actual_bpw"],comparison=gate,
                                                    plan_selection=result["plan_selection"]))
             a,b = before["metrics"],after["metrics"]
             print(f"GGUF · KL {a['kl_divergence']:.6f} → {b['kl_divergence']:.6f} · "
-                  f"top-1 {a['top1_agreement_pct']:.2f}% → {b['top1_agreement_pct']:.2f}%",flush=True)
-            if not replacement_allowed(result,prior["id"]):
+                  f"top-1 {a['top1_matches']} → {b['top1_matches']} / {a['positions']} "
+                  f"({a['top1_agreement_pct']:.2f}% → {b['top1_agreement_pct']:.2f}%)",flush=True)
+            if mode == "separate":
+                verdict = "충족" if meets_gate else "미충족"
+                print(f"GGUF · 교체 기준 {verdict} · 기존 파일 유지 · 새 파일로 저장",flush=True)
+            elif not replacement_allowed(result,prior["id"]):
                 print(f"기존 GGUF와 JSON 유지 · 개선 기준 미충족 · {work/'comparison.json'}",flush=True)
                 return None
         _publish_bytes(winner,tmp,profile,result)

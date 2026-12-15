@@ -338,7 +338,7 @@ async function run(prompt,thinking=$('level').value) {
   controller=new AbortController()
   let messages=prompt?[...history,{role:'user',content:prompt}]:[]
   const context=Number($('ctxSelect').value),kv=$('kvSelect').value,activation=$('activation').value
-  let answer='',item,finished=false,counts=[0,0]
+  let answer='',item,finished=false,counts=[0,0],answerNote,recurrences=0
   if(prompt){
     append('user',prompt)
     item=append('assistant')
@@ -374,10 +374,23 @@ async function run(prompt,thinking=$('level').value) {
         state('prefillRate',false,e.rate)
       }
       if(e.type==='loop' && item){
-        const note=document.createElement('div')
-        note.className='compact-note'
-        put(note,e.recurrences>=2 && selected?.profile?'loopRepair':'loopStop')
-        item.querySelector('.body').before(note)
+        recurrences=e.recurrences || 0
+        if(e.channel==='answer'){
+          // Replace the entire rendered prefix, including a possibly open code fence.
+          answer=e.prefix
+          renderAnswer(item,answer)
+          if(!answerNote){
+            answerNote=document.createElement('div')
+            answerNote.className='compact-note'
+            item.querySelector('.body').before(answerNote)
+          }
+          put(answerNote,e.retry?'answerRetry':'answerStopped')
+        }else{
+          const note=document.createElement('div')
+          note.className='compact-note'
+          put(note,recurrences>=2 && selected?.profile?'loopRepair':'loopStop')
+          item.querySelector('.body').before(note)
+        }
       }
       if(e.type==='delta'){
         const follow=view.scrollHeight-view.clientHeight-view.scrollTop<90
@@ -396,11 +409,21 @@ async function run(prompt,thinking=$('level').value) {
         if(modelId(e)!==selected.id)throw uiError('wrongTrial')
         finished=true
         markConnected(e)
+        const repeated=e.reason==='repetition'
         if(prompt){
-          history=[...messages,{role:'assistant',content:answer}]
+          if(!repeated)history=[...messages,{role:'assistant',content:answer}]
+          if(answerNote){
+            put(answerNote,repeated?'answerStopped':'answerRetried')
+            if(recurrences>=2 && selected?.profile){
+              const hint=document.createElement('div')
+              hint.className='compact-note'
+              put(hint,'answerRepair')
+              answerNote.after(hint)
+            }
+          }
           finish(item,answer,e.reason,counts)
         }else updateUsage(0,context)
-        state(prompt?'done':'connectedStatus',false,placement)
+        state(repeated?'answerStopped':prompt?'done':'connectedStatus',repeated,placement)
       }
     }
     if(!finished) throw uiError('lost')

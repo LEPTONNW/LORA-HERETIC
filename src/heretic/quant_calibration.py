@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Deterministic joint-only calibration. Never change the sensitivity/KL capture."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import random
+import re
+from collections import Counter
+from urllib.parse import urlsplit
+
+import numpy as np
+
+from .project_paths import ROOT
+from .quant_plus import DATASET, LENGTH, REVISION, SHARD, _RemoteShard
+from .quant_resume import _path
+
+RECIPE = "fineweb-mix-v1"
+CACHE = ROOT / "cache" / "calibration"
+WEB = dict(general=80, science=48, math=32, engineering=32)
+COUNTS = dict(**WEB, multilingual=32, code=32, esc_can=4)
+LIMIT = 200_000_000
+SEED = 314159
+# The shard has education scores but no subject labels. Require distinct terms
+# in the actual excerpt and keep unrelated pages out of the specialist pools.
+_TOPICS = {
+    "math": r"algebra|geometr\w*|trigonometr\w*|calculus|polynomial\w*|equations?|integers?|fractions?|probabilit\w*|theorems?|mathematic\w*|quadratic|triangle\w*|logarithm\w*|graphs?|derivatives?|integrals?|matrices|vectors?|axioms?|deduction|premises?|deductive|propositions?|logical|syllogism\w*|reasoning|statistic\w*|standard deviation|variance",
+    "engineering": r"computers?|computing|software|algorithms?|programming|databases?|encryption|compilers?|networks?|processors?|engineer\w*|circuits?|semiconductors?|transistors?|electric\w*|electronics?|mechanical|robotics|sensors?|voltage|motors?|microcontrollers?|binary|protocols?|servers?|hardware|operating system|data structure\w*|bandwidth|microprocessors?",
+    "science": r"biolog\w*|chemic\w*|chemistry|physic\w*|astronom\w*|genetic\w*|ecosystems?|molecules?|atoms?|species|planets?|organisms?|cells?|gravity|electrons?|scientific|bacteria|proteins?|dna|geolog\w*|climate|enzymes?|atmosphere|evolution|photosynthesis|galax\w*|quantum|experiments?",
+    "general": r"histor\w*|civilization\w*|cultur\w*|soci\w*|econom\w*|government\w*|educat\w*|literature|language\w*|philosoph\w*|artist\w*|museum\w*|geograph\w*|tradition\w*|centur\w*|communities|community|agricultur\w*|learning|politic\w*|archaeolog\w*|music\w*|poetry|novels?|writ\w*|revolution\w*",
+}
+_TERMS = {k: re.compile(r"\b(?:" + v + r")\b") for k, v in _TOPICS.items()}
+
+
+def topic(text):
+    text = text.lower()
+    scores = {k: len(set(pattern.findall(text))) for k, pattern in _TERMS.items()}
+    best = max(scores, key=scores.get)
+    return best if scores[best] >= 3 else None
+
+
+class _LimitedShard(_RemoteShard):
+    transferred = 0
+
+    def read(self, size=-1):
+        if size < 0 or self.transferred + size > LIMIT:
+            raise OSError("FineWeb-Edu selection reached the 200 MB read limit.")
+        data = super().read(size)
+        self.transferred += len(data)
+        return data
+
+
+def _source_groups(source):
+    import pyarrow.parquet as pq
+    with pq.ParquetFile(source, pre_buffer=False) as table:
+        # Deterministic, spread across the shard. Never fetch other columns.
+        groups = list(range(table.num_row_groups))
+        random.Random(SEED).shuffle(groups)
+        for i in groups[:64]:
+            chunk = table.read_row_group(i, columns=["text", "url", "score"], use_threads=False)
+            yield i, chunk.to_pylist()
+
+
+def _select(tokenizer, source):
+    pools = {label: [] for label in WEB}
+    seen, hosts, fragments = set(), Counter(), set()
+    used = []
+    groups = _source_groups(source)
+    try:
+        for group, rows in groups:
+            used.append(group)
+            ranked = sorted(enumerate(rows), key=lambda pair: pair[1]["score"] or 0, reverse=True)
+            for index, row in ranked:
+                score = row["score"]
+                if not score or score < 3.0:
+                    break
+                text = (row["text"] or "")[:12000].strip()
+                if len(text) < 2600 or "<|turn>" in text or "<|channel>" in text:
+                    continue
+                try:
+                    host = (urlsplit(row["url"] or "").hostname or "").removeprefix("www.")
+                except ValueError:
+                    continue
+                if not host or hosts[host] >= 2:
+                    continue
+                hint = topic(text[:4400])
+                if not hint or len(pools[hint]) >= WEB[hint]:
+                    continue
+                tokens = tokenizer.encode(text, add_special_tokens=False).ids[:LENGTH]
+                if len(tokens) != LENGTH or len(set(tokens)) < 165:
+                    continue
+                excerpt = tokenizer.decode(tokens, skip_special_tokens=False)
+                label = topic(excerpt)
+                if not label or len(pools[label]) >= WEB[label]:
+                    continue
+                normalized = " ".join(excerpt.lower().split())
+                digest = hashlib.sha256(normalized.encode()).hexdigest()
+                pieces = {tuple(tokens[x:x+64]) for x in range(0, LENGTH, 64)}
+                if digest in seen or len(pieces) < 14 or len(pieces & fragments) >= 3:
+                    continue
+                pools[label].append((tokens, [group, index, round(score, 4), digest]))
+                seen.add(digest)
+                hosts[host] += 1
+                fragments.update(pieces)
+            print(f"GSQ · FineWeb-Edu · {source.transferred/1e6:.1f} MB · " +
+                  " · ".join(f"{k} {len(pools[k])}/{v}" for k, v in WEB.items()), flush=True)
+            if all(len(pools[k]) == n for k, n in WEB.items()):
+                return pools, used
+    finally:
+        groups.close()
+    raise ValueError("Insufficient distinct FineWeb-Edu excerpts for the requested topics.")
+
+
+def download(tokenizer):
+    import httpx
+    with httpx.Client(timeout=60, follow_redirects=True) as client, _LimitedShard(client) as source:
+        pools, groups = _select(tokenizer, source)
+        return pools, dict(row_groups=groups, bytes_read=source.transferred)
+
+
+def _digest(ids):
+    return hashlib.sha256(ids.tobytes(order="C")).hexdigest()
+
+
+def web_cache(folder, cache=CACHE):
+    """Cache IDs and provenance, never executable code or the original web pages."""
+    from safetensors import safe_open
+    from safetensors.numpy import save_file
+    from tokenizers import Tokenizer
+
+    if cache.resolve() != cache:
+        raise ValueError("Invalid calibration directory.")
+    cache.mkdir(parents=True, exist_ok=True)
+    path = folder / "tokenizer.json"
+    with path.open("rb") as f:
+        tokenizer_id = hashlib.file_digest(f, "sha256").hexdigest()
+    base = dict(recipe=RECIPE, tokenizer=tokenizer_id, dataset=DATASET, revision=REVISION,
+                shard=SHARD, license="ODC-By", topics="keyword heuristic", counts=WEB)
+    key = hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest()
+    target = _path(cache, f"fineweb-{key}.safetensors")
+    tokenizer = Tokenizer.from_file(str(path))
+    tokenizer.no_padding()
+    tokenizer.no_truncation()
+    if not target.exists():
+        print(f"GSQ · {DATASET} · {REVISION[:12]} · ODC-By · sampling", flush=True)
+        pools, stats = download(tokenizer)
+        blocks = {k: np.array([r[0] for r in pools[k]], dtype="<i4") for k in WEB}
+        meta = dict(base, **stats, documents={k: [v[1] for v in pools[k]] for k in WEB},
+                    digests={k: _digest(v) for k, v in blocks.items()})
+        tmp = _path(cache, target.name + ".new")
+        save_file(blocks, str(tmp), metadata={"info": json.dumps(meta, separators=(",", ":"))})
+        with tmp.open("r+b") as f:
+            os.fsync(f.fileno())
+        tmp.replace(target)
+    with safe_open(str(target), framework="numpy") as f:
+        info = json.loads(f.metadata()["info"])
+        if any(info[k] != v for k, v in base.items()) or set(f.keys()) != set(WEB):
+            raise ValueError("Wrong FineWeb-Edu token cache.")
+        blocks = {k: f.get_tensor(k).copy() for k in WEB}
+    vocab = tokenizer.get_vocab_size()
+    for k, rows in blocks.items():
+        if (rows.shape != (WEB[k], LENGTH) or rows.dtype != np.dtype("<i4")
+                or rows.min() < 0 or rows.max() >= vocab or _digest(rows) != info["digests"][k]):
+            raise ValueError("Invalid FineWeb-Edu token cache: " + k)
+    if len({r.tobytes() for group in blocks.values() for r in group}) != sum(WEB.values()):
+        raise ValueError("Duplicate FineWeb-Edu calibration windows.")
+    print(f"GSQ · FineWeb-Edu · {sum(WEB.values()) * LENGTH:,} cached tokens · {target.name}", flush=True)
+    return tokenizer, blocks, info
+
+
+def _telemetry(rng, index):
+    """Independent log-reading examples to fill the four ESC/CAN windows."""
+    if index % 2:
+        values = rng.sample(range(23, 56), 8)
+        return ("ESC 온도 기록에서 최소, 최대, 평균을 표기하는 Python 코드를 보여 줘.\n" + str(values),
+                f"~~~python\nsamples = {values}\nprint(min(samples), max(samples), sum(samples) / len(samples))\n~~~\n"
+                f"최저 {min(values)}°C, 최고 {max(values)}°C, 평균 {sum(values)/len(values)}°C입니다.")
+    ms = sorted(rng.sample(range(0, 300), 8))
+    return (f"기록된 CAN 수신 시각은 {ms}ms야. 인접한 시각 사이의 간격을 Python으로 계산해 줘.",
+            f"~~~python\ntimes = {ms}\nprint([b - a for a, b in zip(times, times[1:])])\n~~~\n"
+            f"간격은 {[b-a for a,b in zip(ms, ms[1:])]}ms입니다.")
+
+
+def _local(tokenizer, label, count):
+    from quality_data31 import _READING, _esc_can_segment, _training, conversation
+
+    rng = random.Random(f"{RECIPE}/{label}/{SEED}")
+    readings = list(_READING)
+    rng.shuffle(readings)
+    for i in range(count):
+        ids, pos, seg = [], [], []
+        part = 0
+        while len(ids) < LENGTH:
+            if label == "esc_can" and i == 0 and part == 0:
+                tokens, _ = _esc_can_segment(tokenizer)
+            else:
+                if label == "esc_can":
+                    pair = _telemetry(rng, part+i)
+                elif label == "multilingual" and part == 0 and readings:
+                    pair = readings.pop()
+                else:
+                    kinds = (1, 6, 7, 10, 11) if label == "code" else (0, 2, 3, 4, 5, 8, 9)
+                    pair = _training(rng, rng.choice(kinds))
+                tokens, _ = conversation(tokenizer, *pair)
+            n = min(len(tokens), LENGTH - len(ids))
+            ids.extend(tokens[:n])
+            pos.extend(range(n))
+            seg.extend([part] * n)
+            part += 1
+        yield ids, pos, seg
+
+
+def build(folder, mode, cache=CACHE):
+    """Balance takes the first half of EACH stratum, including the ordered conversation."""
+    if mode not in ("balanced", "high"):
+        raise ValueError("Invalid calibration mix mode.")
+    tokenizer, web, info = web_cache(folder, cache)
+    counts = {k: v // (2 if mode == "balanced" else 1) for k, v in COUNTS.items()}
+    examples = []
+    for label, count in counts.items():
+        if label in web:
+            examples.extend((row, range(LENGTH), [0]*LENGTH) for row in web[label][:count])
+        else:
+            examples.extend(_local(tokenizer, label, count))
+    random.Random(SEED).shuffle(examples)
+    ids, pos, seg = [np.asarray(field, dtype="<i4") for field in zip(*examples)]
+    if len({row.tobytes() for row in ids}) != len(ids):
+        raise ValueError("Duplicate calibration windows.")
+    digest = hashlib.sha256()
+    for a in (ids, pos, seg):
+        digest.update(memoryview(a).cast("B"))
+    metadata = dict(recipe=RECIPE, mode=mode, tokenizer=info["tokenizer"], seed=SEED,
+                    sha256=digest.hexdigest(), dataset=DATASET, revision=REVISION, shard=SHARD,
+                    license=info["license"], topics=info["topics"], tokens_per_window=LENGTH,
+                    windows=counts, tokens=ids.size, web_tokens=sum(counts[k] for k in WEB)*LENGTH,
+                    web_sha256={k: _digest(a[:counts[k]]) for k, a in web.items()})
+    return (ids, pos, seg), metadata
+
+
+def enable_for_new_job(job, mode, percent):
+    # Called before the first bind. An old, interrupted search can have no
+    # block schedule yet. It must retain the pre-mix calibration on resume.
+    if ("identity" not in job.state and mode in ("balanced", "high") and percent is None):
+        job.state["joint_recipe"] = RECIPE
+
+
+def prepare(job, folder, mode):
+    if job.state.get("joint_recipe") != RECIPE:
+        raise ValueError("Unsupported joint calibration recipe.")
+    data, info = build(folder, mode)
+    if job.state.get("joint_calibration", info) != info:
+        raise ValueError("Joint calibration data differs from the checkpoint.")
+    if "joint_calibration" not in job.state:
+        job.save(joint_calibration=info)
+    job.joint_data = data
+    print(f"GSQ · {mode} · {info['web_tokens']:,} FineWeb-Edu + "
+          f"{info['tokens']-info['web_tokens']:,} local · {info['sha256'][:12]}", flush=True)

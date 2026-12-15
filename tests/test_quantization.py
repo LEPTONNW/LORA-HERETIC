@@ -146,11 +146,11 @@ class QuantizationTests(TestCase):
         with (patch.object(quant_repair, "_approved_pair", return_value=(model,side,meta)),
               patch.object(quant_repair, "_idle"), patch.object(q, "run", return_value=None) as export):
             with self.assertRaises(ValueError):
-                quant_repair.rebuild("key","receipt","demo", quality_mode="fast")
+                quant_repair.rebuild("key","receipt","demo", save_mode="replace", quality_mode="fast")
             export.assert_not_called()
-            quant_repair.rebuild("key","receipt","demo-Fast", quality_mode="high")
+            quant_repair.rebuild("key","receipt","demo-Fast", save_mode="replace", quality_mode="high")
             self.assertEqual(export.call_args.args[2], "demo-HQ")
-            quant_repair.rebuild("key","receipt","", quality_mode="balanced")
+            quant_repair.rebuild("key","receipt","", save_mode="replace", quality_mode="balanced")
             self.assertRegex(export.call_args.args[2], r"^demo-R[0-9a-f]{8}-Balance$")
         self.assertEqual(model.read_bytes(), b"original")
 
@@ -165,6 +165,64 @@ class QuantizationTests(TestCase):
         for name in ("../bad", "CON", "test.gguf", "", "file:stream", "A\\B", "a."):
             with self.assertRaises(ValueError):
                 q.destination(name, "Q4_K_M")
+
+    def test_manual_bpw_accepts_only_supported_ranges_and_decimal_inputs(self):
+        from heretic.quant_budget import MANUAL_LIMITS, parse_bpw
+
+        self.assertEqual(set(MANUAL_LIMITS), set(q.RCO))
+        for profile, (low, high) in MANUAL_LIMITS.items():
+            for value in (low, q.TARGETS[profile], high):
+                self.assertEqual(parse_bpw(profile, f"{value:.4f}"), value)
+            for bad in (f"{low-.0001:.4f}", f"{high+.0001:.4f}", "9", "8.9999", "NaN",
+                        "-1", "0", "5.12345", "5e0", "", "5.", "5,3", "inf"):
+                with self.subTest(profile=profile, bad=bad), self.assertRaises(ValueError):
+                    parse_bpw(profile, bad)
+        for profile in (set(q.PROFILES) - set(q.RCO)) | {"GSQ"}:
+            with self.assertRaises(ValueError):
+                parse_bpw(profile, "5.00")
+
+    def test_manual_plan_is_specific_to_requested_budget(self):
+        path = self.root / "plan-IQ3_S.json"
+        plan = dict(profile="IQ3_S", target=3.12, payload_bpw=3.11998,
+                    plan={str(i): "IQ3_S" for i in range(411)},
+                    allocator_signature=q.allocator_signature())
+        path.write_text(json.dumps(plan))
+        self.assertTrue(q.current_plan(path, "IQ3_S", target_bpw=3.12))
+        self.assertFalse(q.current_plan(path, "IQ3_S"))
+        self.assertFalse(q.current_plan(path, "IQ3_S", target_bpw=3.1201))
+        for payload in (3.12001, 3.118):
+            path.write_text(json.dumps(dict(plan, alternative=dict(plan, payload_bpw=payload))))
+            self.assertFalse(q.current_plan(path, "IQ3_S", target_bpw=3.12))
+
+    def test_iq2_minimum_precision_in_both_tensor_naming_schemes(self):
+        from heretic.quant_budget import iq2_floors, check_iq2_plan
+
+        for gguf in (False, True):
+            floors = iq2_floors(gguf=gguf)
+            self.assertEqual(list(floors.values()).count("Q5_0"), 12)
+            self.assertEqual(list(floors.values()).count("IQ3_S"), 41)
+            self.assertEqual(check_iq2_plan(floors, gguf=gguf), floors)
+        self.assertNotIn("blk.52.attn_output.weight", iq2_floors(gguf=True))
+        self.assertEqual(iq2_floors()["model.language_model.layers.56.self_attn.o_proj.weight"], "Q5_0")
+        for key, fmt in (("blk.52.ffn_up.weight", "Q4_0"), ("blk.57.attn_k.weight", "IQ2_S")):
+            with self.assertRaises(ValueError):
+                check_iq2_plan({**iq2_floors(gguf=True), key: fmt}, gguf=True)
+
+    def test_prior_plan_and_downgraded_alternate_are_not_reused(self):
+        from heretic.quant_budget import iq2_floors
+
+        path = self.root / "plan-IQ2_S_M.json"
+        matrices = {**iq2_floors(), **{str(i): "IQ2_S" for i in range(358)}}
+        plan = dict(profile="IQ2_S_M", target=2.90, payload_bpw=2.89999, plan=matrices,
+                    allocator_signature=q.allocator_signature())
+        path.write_text(json.dumps(plan))
+        self.assertTrue(q.current_plan(path, "IQ2_S_M"))
+        self.assertFalse(q.current_plan(path, "IQ2_S", target_bpw=2.90))
+        path.write_text(json.dumps(dict(plan, target=2.75)))
+        self.assertFalse(q.current_plan(path, "IQ2_S_M"))
+        weaker = {**matrices, "model.language_model.layers.57.mlp.down_proj.weight": "IQ2_S"}
+        path.write_text(json.dumps(dict(plan, alternative=dict(plan, plan=weaker))))
+        self.assertFalse(q.current_plan(path, "IQ2_S_M"))
 
     def put_file(self):
         path = q.destination("model", "NVFP4")

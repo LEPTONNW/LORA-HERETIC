@@ -162,7 +162,8 @@ class Context:
     Acts as a quasi-API for plugins to access Heretic functionality.
     """
 
-    def __init__(self, settings: HereticSettings, model: Model) -> None:
+    def __init__(self, settings: HereticSettings, model: Model, *, trial_number: int | None = None) -> None:
+        self.trial_number = trial_number
         self._model = model
         self._settings = settings
         self._responses_cache: dict[tuple[tuple[str, str], ...], list[str]] = {}

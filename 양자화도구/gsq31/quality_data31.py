@@ -4,9 +4,11 @@ from pathlib import Path
 from random import Random
 
 LENGTH = 1024
-TRAIN_WINDOWS = 64
+BASE_TRAIN_WINDOWS = 64
+TRAIN_WINDOWS = BASE_TRAIN_WINDOWS + 1  # One additional, ordered ESC/CAN dialogue.
 DEV_WINDOWS = 8
-SAMPLES = 4096
+SAMPLES_PER_WINDOW = 64
+SAMPLES = TRAIN_WINDOWS * SAMPLES_PER_WINDOW
 DEV_SAMPLES = 1024
 GSQ_STEPS = 32
 REFIT_STEPS = 48
@@ -82,6 +84,26 @@ REPORT = (
      "水沸腾时产生的水蒸气本身是透明的。它遇到较冷的空气后会凝结成许多微小的水滴。这些小水滴散射光线，所以我们看到了白雾。"),
     ("zh", "用中文写一封简短的邮件，邀请同事周三下午讨论展览计划。",
      "各位同事好！想邀请大家在周三下午一起讨论展览计划，重点确认场地布置和时间安排。请提前整理好建议，期待大家参加。"),
+)
+
+
+# Calibration only. Each code request refers to the preceding explanation.
+ESC_CAN_DIALOGUE = (
+    ("드론의 ESC가 어떤 역할을 하는지 설명해 줘.",
+     "ESC(Electronic Speed Controller)는 비행 제어기의 신호에 따라 모터의 회전 속도를 조절하는 전자 변속기입니다. 일부 제품은 온도도 보고합니다."),
+    ("그 ESC의 온도 기록에서 평균과 최댓값을 구하는 Python 소스 코드를 보여 줘.",
+     "```python\n"
+     "temps = [32, 37, 39, 36]\n"
+     "print(sum(temps) / len(temps), max(temps))\n"
+     "```\n평균은 36°C이고 최고 온도는 39°C입니다."),
+    ("이번에는 자동차의 CAN 통신이 무엇인지 설명해 줘.",
+     "CAN(Controller Area Network)은 여러 차량 제어기가 하나의 버스에서 데이터를 주고받는 통신 방식입니다. 각 프레임의 식별자(ID)로 메시지를 구분합니다."),
+    ("이어서 같은 ID의 CAN 프레임 수신 간격을 구하는 Python 소스 코드를 작성해 줘.",
+     "기록된 (시각, ID) 쌍에서 0x321만 골라냅니다.\n```python\n"
+     "can_log = [(0, 0x321), (4, 0x410), (10, 0x321), (21, 0x321)]\n"
+     "times = [ms for ms, fid in can_log if fid == 0x321]\n"
+     "print([b - a for a, b in zip(times, times[1:])])\n"
+     "```\n수신 간격은 10ms와 11ms입니다."),
 )
 
 
@@ -166,22 +188,38 @@ def _training(rng, index):
             f"```cpp\n#include <vector>\nint sum_above() {{\n    std::vector<int> values{{{', '.join(map(str,values))}}};\n    int sum = 0;\n    for (int v : values) if (v > {a%30}) sum += v;\n    return sum;\n}}\n```\nThe total is {sum(v for v in values if v>a%30)}.")
 
 
-def conversation(tokenizer, prompt, answer):
+def conversation(tokenizer, prompt, answer, *, first_turn=True):
     # Score the prediction *before* each answer token, including the first one.
     def encode(s):
         return tokenizer.encode(s, add_special_tokens=False).ids
-    prefix = encode("<bos><|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+    bos = "<bos>" if first_turn else ""
+    prefix = encode(bos + "<|turn>user\n" + prompt + "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
     text = encode(answer)
     if not text:
         raise ValueError("Empty calibration answer")
     return prefix + text + encode("<turn|>\n"), range(len(prefix)-1, len(prefix)+len(text)-1)
 
 
-def calibration(tokenizer, dev=False):
-    """Pack examples with segment boundaries. Only the last segment can be truncated."""
+def _esc_can_segment(tokenizer):
+    """Select evenly spaced prediction positions within each complete answer."""
+    count, remainder = divmod(SAMPLES_PER_WINDOW, len(ESC_CAN_DIALOGUE))
+    if remainder or count < 2:
+        raise ValueError("ESC/CAN sampling requires an equal quota per answer")
+    ids, selected = [], []
+    for prompt, answer in ESC_CAN_DIALOGUE:
+        tokens, span = conversation(tokenizer, prompt, answer, first_turn=not ids)
+        if len(span) < count or len(ids) + len(tokens) > LENGTH:
+            raise ValueError("Cannot fit the complete ESC/CAN dialogue and its answer samples")
+        selected.extend(len(ids) + span[j * (len(span) - 1) // (count - 1)] for j in range(count))
+        ids.extend(tokens)
+    return ids, selected
+
+
+def calibration(tokenizer, dev=False, *, fixed_samples=None):
+    """Pack isolated segments and optionally record fixed sample indices by window."""
     here = Path(__file__).parent
     rng = Random(SEED + int(dev))
-    windows = DEV_WINDOWS if dev else TRAIN_WINDOWS
+    base_windows = DEV_WINDOWS if dev else BASE_TRAIN_WINDOWS
     rows = (here/"calibration.jsonl").read_text("utf-8-sig").splitlines()
     category = "development" if dev else "calibration"
     prompts = [r["prompt"] for r in map(json.loads,filter(str.strip,rows)) if r["category"] == category]
@@ -196,10 +234,14 @@ def calibration(tokenizer, dev=False):
     rng.shuffle(examples)
     samples = []
     index = rng.randrange(12)
-    for i in range(windows):
+    for i in range(DEV_WINDOWS if dev else TRAIN_WINDOWS):
         ids, segments, positions = [], [], []
         part = 0
-        if not dev and i % 4 == 0:
+        if not dev and i == BASE_TRAIN_WINDOWS:
+            ids, selected = _esc_can_segment(tokenizer)
+            if fixed_samples is not None:
+                fixed_samples[i] = selected
+        elif not dev and i % 4 == 0:
             # Longer conversational contexts retain prior turns within this segment.
             for prompt, answer in rng.sample(_READING, 8):
                 tokens, _ = conversation(tokenizer, prompt, answer)
@@ -208,11 +250,12 @@ def calibration(tokenizer, dev=False):
                 if len(ids)+len(tokens)>LENGTH:
                     break
                 ids.extend(tokens)
+        if ids:
             positions.extend(range(len(ids)))
             segments.extend([0]*len(ids))
             part = 1
         while len(ids) < LENGTH:
-            if examples and len(examples) > (windows-i-1) and part < 2:
+            if examples and len(examples) > (base_windows-i-1) and part < 2:
                 prompt, answer = examples.pop()
             else:
                 prompt, answer = _training(rng, index)

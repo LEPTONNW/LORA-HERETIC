@@ -127,6 +127,15 @@ class BlockTests(TestCase):
                 matrices = {k: decode(p) for k, p in (candidate or packed).items()}
                 expected = qb.forward(block, previous[:1], matrices, None, *context[0], 1)[1]
                 torch.testing.assert_close(rows.student[:1], expected, rtol=0, atol=0)
+                if index == 0:
+                    # Same partial accumulation as the final balanced update.
+                    partial = qb.Streams(x.repeat(3,1,1)[:8], (x*.99).repeat(3,1,1)[:8],
+                                         self.pos.repeat(3,1)[:8], self.seg.repeat(3,1)[:8],
+                                         6, single_pass=True)
+                    _, stats = qb.run_layer(self.cfg, index, state, packed, partial, self.cpu, steps=2)
+                    self.assertEqual(stats["backward_passes"], 6)
+                    self.assertEqual(stats["processed_train_tokens"], 6*8)
+                    self.assertEqual(stats["code_search"]["draws"], 6)
             self.assertLessEqual(meta["after_nmse"], meta["before_nmse"])
             self.assertEqual(meta["backward_passes"], 8)
             accepted += int(meta["accepted"])
@@ -172,7 +181,11 @@ class BlockTests(TestCase):
     def test_selective_resume_restores_forward_only_stream(self):
         self._test_resume([1])
 
-    def _test_resume(self, selected):
+    def test_new_hq_and_balance_stream_resume(self):
+        self._test_resume(None, mixed=True)
+        self._test_resume([1], mixed=True)
+
+    def _test_resume(self, selected, mixed=False):
         import json
         import tempfile
         from pathlib import Path
@@ -205,7 +218,11 @@ class BlockTests(TestCase):
             def simulate(config,i,state,packed,rows,device,**kwargs):
                 if selected:
                     self.assertEqual(i, 1)
-                    self.assertEqual(kwargs["steps"],qb.BALANCED_STEPS)
+                    self.assertEqual(kwargs["steps"],33 if mixed else qb.BALANCED_STEPS)
+                if mixed:
+                    self.assertEqual(kwargs["steps"],33 if selected else 65)
+                    self.assertTrue(rows.single_pass)
+                    self.assertEqual(rows.train,130 if selected else 260)
                 calls.append(i)
                 self.assertEqual(float(rows.student.mean()), i+0.)
                 if len(calls) == 2:
@@ -222,10 +239,22 @@ class BlockTests(TestCase):
                   patch.object(qb,"propagate",propagate),
                   patch.object(qb,"run_layer",simulate)):
                 job = qr.Job("d"*32, ["--quality","balanced" if selected else "high"])
+                if mixed:
+                    n = 130 if selected else 260
+                    job.joint_data = [np.zeros((n,8), dtype=np.int32) for _ in range(3)]
+                    job.state.update(joint_recipe="test", joint_calibration=dict(
+                        mode=job.state["args"][1], recipe="test", tokens=n*8, windows={"test":n}))
                 job.bind("models","IQ2_S","test","sig","tok",root,"alloc",None)
                 with self.assertRaises(KeyboardInterrupt):
                     qb.refine_blocks(out, parent=parent, job=job, selected=selected)
-                result = qb.refine_blocks(out, parent=parent, job=qr.Job(job.key), selected=selected)
+                resumed = qr.Job(job.key)
+                if mixed:
+                    resumed.joint_data = job.joint_data
+                result = qb.refine_blocks(out, parent=parent, job=resumed, selected=selected)
+                if mixed:
+                    self.assertEqual(result["processed_train_tokens"], n*8)
+                    self.assertEqual(result["last_accumulation"], 2 if selected else 4)
+                    self.assertEqual(result["validation_indices"], [4,5])
                 if selected:
                     self.assertEqual(result["selected_layers"], [1])
                     self.assertEqual(result["forward_only_layers"], [0])

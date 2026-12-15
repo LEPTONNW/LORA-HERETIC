@@ -9,6 +9,7 @@ from dataclasses import asdict
 
 from .project_paths import MODEL, ROOT, STAGED, PROJECT_ID, active_journal, missing_model_file
 from .quantization import PROFILES, TARGETS, RCO, sources, models
+from .quant_budget import MANUAL_LIMITS, MODELSIZE
 from .tui_status import Hardware, Snapshot, in_use
 
 
@@ -19,7 +20,8 @@ def monitor():
     limits = settings["layer_weight_cache"]
     hardware = Hardware()
     previous = None
-    formats = [dict(profile=name, sub=folder, bpw=TARGETS.get(name), rco=name in RCO)
+    formats = [dict(profile=name, sub=folder, bpw=TARGETS.get(name), rco=name in RCO,
+                    bpwRange=MANUAL_LIMITS.get(name), gibPerBpw=MODELSIZE / 8 / 2**30)
                for name, folder in PROFILES.items()]
     try:
         while True:

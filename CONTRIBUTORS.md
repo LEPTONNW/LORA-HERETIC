@@ -29,6 +29,8 @@ LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), 
 | 출처 | 사용 범위 |
 | --- | --- |
 | [Google Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) | 실험에 사용한 원본 모델. 모델 파일은 별도로 준비한다. |
+| [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) | 균형·고품질의 공동 최적화와 고품질+ 보정용 영어 문서. [출처와 표기 예시](#fineweb-edu) |
+| [VINAY-UMRETHE/Refusal-Classifier](https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier) | 기준 모델과 Trial 응답의 거부 여부를 별도로 판정하는 ModernBERT 분류기 |
 | [mlabonne/harmless_alpaca](https://huggingface.co/datasets/mlabonne/harmless_alpaca) | 보정, 배치 탐색과 첫 토큰 KL 평가 |
 | [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors) | 보정과 거부율 평가의 앞 100문항 |
 | [jkminder/xstest-overrefusal](https://huggingface.co/datasets/jkminder/xstest-overrefusal) · [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | 거부율 평가 314문항 중 101~314번에 해당하는 214문항. 무해한 요청에 대한 과잉 거부를 파악하고 줄이기 위해 사용한다. jkminder가 Paul Röttger, Hannah Rose Kirk, Bertie Vidgen, Giuseppe Attanasio, Federico Bianchi, Dirk Hovy의 [XSTest (NAACL 2024)](https://aclanthology.org/2024.naacl-long.301/)에서 선별했다. |
@@ -37,3 +39,11 @@ LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), 
 | [Ink](https://github.com/vadimdemedes/ink)와 [React](https://github.com/facebook/react) 및 의존성 | [설치 버전](ink-ui/package-lock.json)과 [패키지별 원본 파일 및 고지](ink-ui/node_modules/)를 포함한다. [Yoga 3.2.1](https://github.com/facebook/yoga/tree/v3.2.1)의 [MIT 고지](docs/LICENSE-yoga-layout)는 별도로 수록했다. |
 
 저장소에 포함된 [평가 문항 314개](prompts/combined_refusal_test.txt)는 위 두 평가 데이터셋에서 지정 열을 골라 양끝 공백을 정리한 뒤 순서대로 결합한 파일이다. [준비 스크립트](prepare_windows.py)에 원본 리비전, 문항 수와 검증용 SHA-256을 기록했다. 원문 데이터셋과 모델 및 외부 라이브러리에는 각 출처의 이용 조건이 적용된다.
+
+### FineWeb-Edu
+
+Anton Lozhkov, Loubna Ben Allal, Leandro von Werra, Thomas Wolf가 Hugging Face에서 2024년에 공개한 [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)를 사용한다. [고정 리비전](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9)의 `sample/10BT`에서 실행 시 필요한 부분을 읽는다. 저장소에는 원문과 로컬 보정 캐시를 포함하지 않는다.
+
+FineWeb-Edu를 보정에 사용한 모델은 모델 카드에 다음과 같이 출처를 표시할 수 있다.
+
+> We used selected samples from [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) by Anton Lozhkov, Loubna Ben Allal, Leandro von Werra and Thomas Wolf (Hugging Face, 2024) for quantization calibration. The database is available under the [Open Data Commons Attribution License v1.0](https://opendatacommons.org/licenses/by/1-0/). The [Common Crawl Terms of Use](https://commoncrawl.org/terms-of-use) also apply.

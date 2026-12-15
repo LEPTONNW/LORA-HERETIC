@@ -1,10 +1,21 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-param([ValidateRange(0,2147483647)][int]$Trial=0, [switch]$NoBrowser, [switch]$StopServer,
+param([ValidateRange(0,2147483647)][int]$Trial=0, [switch]$NoBrowser, [switch]$StopServer, [switch]$OnTuiExit,
       [ValidatePattern('^[a-f0-9]{32}$')][string]$Gguf, [ValidateRange(1024,65535)][int]$Port=18761)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $base="http://127.0.0.1:$Port"
 $jar=Join-Path $PSScriptRoot 'build\libs\trial-chat-gguf.jar'
+function Test-TrialChatListener {
+    $network = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
+    foreach ($endpoint in $network.GetActiveTcpListeners()) {
+        if ($endpoint.Port -eq $Port -and $endpoint.Address.ToString() -in @('127.0.0.1','0.0.0.0','::')) {
+            return $true
+        }
+    }
+    return $false
+}
+if ($OnTuiExit -and !$StopServer) {throw 'OnTuiExit requires StopServer.'}
+if ($StopServer -and !(Test-TrialChatListener)) {Write-Output 'Trial Chat already stopped';return}
 function Get-TrialChatHealth {
     try {
         $result=Invoke-RestMethod -Uri "$base/api/health" -TimeoutSec 2 -Method Get
@@ -16,25 +27,40 @@ $env:PYTHONUTF8='1'
 $expected=& (Join-Path $root '.venv\Scripts\python.exe') -c "from heretic.project_paths import PROJECT_ID; print(PROJECT_ID)"
 if ($LASTEXITCODE -ne 0 -or !$expected) {throw "Cannot identify the local Heretic project."}
 $env:HERETIC_CHAT_PROJECT=$expected
-if (Get-TrialChatHealth) {
+if ($StopServer -or (Get-TrialChatHealth)) {
     # The same port may already belong to another copy of this project.
-    $health=Invoke-RestMethod -Uri "$base/api/health" -TimeoutSec 3
+    try {
+        $health=Invoke-RestMethod -Uri "$base/api/health" -TimeoutSec 3 -MaximumRedirection 0
+    } catch {
+        if ($StopServer -and !(Test-TrialChatListener)) {return}
+        if ($OnTuiExit -and $_.Exception.Response.StatusCode -eq 404) {return}
+        throw
+    }
+    if ($health.app -ne 'heretic-trial-chat') {
+        if ($OnTuiExit) {Write-Output 'Unrelated service left running.';return}
+        throw 'Unexpected service on the Trial Chat port.'
+    }
     $identity=$health.project
-    if (!$identity) {$identity=(Invoke-RestMethod -Uri "$base/api/trials" -TimeoutSec 12).project}
+    if (!$identity) {$identity=(Invoke-RestMethod -Uri "$base/api/trials" -TimeoutSec 12 -MaximumRedirection 0).project}
     if ($identity -ne $expected) {
+        if ($OnTuiExit -and $identity) {Write-Output 'Another project left running.';return}
         throw "Trial Chat on port $Port belongs to another project. Close it before starting this copy."
     }
     if ($StopServer) {
-        Invoke-RestMethod -Method Post -Uri "$base/api/close" -Headers @{'X-Trial-Chat'='1'} -TimeoutSec 10 | Out-Null
+        try {
+            Invoke-RestMethod -Method Post -Uri "$base/api/close" -Headers @{'X-Trial-Chat'='1'} -TimeoutSec 10 -MaximumRedirection 0 | Out-Null
+        } catch {
+            if (!(Test-TrialChatListener)) {return}
+            throw
+        }
         for ($i=0; $i -lt 50; $i++) {
             Start-Sleep -Milliseconds 250
-            if (!(Get-TrialChatHealth)) {Write-Output 'Trial Chat stopped';return}
+            if (!(Test-TrialChatListener)) {Write-Output 'Trial Chat stopped';return}
         }
         throw "Trial Chat shutdown timed out"
     }
     if ($Gguf -and !$health.project) {throw 'Restart Trial Chat from tab 6 to enable GGUF.'}
 } else {
-    if ($StopServer) {Write-Output 'Trial Chat already stopped';return}
     $java=(Get-Command java.exe).Source
     if (!(Test-Path -LiteralPath $jar)) {throw 'Missing trial-chat-gguf.jar. Run gradle.bat -p trial-chat bootJar from the project root.'}
     $gpuInfo=& (Join-Path $root '.venv\Scripts\python.exe') -m heretic.trial_runtime

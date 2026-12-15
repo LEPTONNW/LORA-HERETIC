@@ -1,5 +1,5 @@
 from nv31 import *
-from quality_data31 import SAMPLES, DEV_SAMPLES, GSQ_STEPS, SEED
+from quality_data31 import SAMPLES, SAMPLES_PER_WINDOW, DEV_SAMPLES, GSQ_STEPS, SEED
 from native31 import EXTRA, candidate
 Q=gguf.GGMLQuantizationType
 def imp_x(a,g):
@@ -139,7 +139,7 @@ def sensitive(k,w,ax,check=False):
         assert torch.isfinite(tr) and torch.isfinite(val)
         record[qt.name]={'train':float(tr),'validation':float(val),'nmse':float(mse[:SAMPLES].mean()/scale)}
         if stats is not None:record[qt.name]['gsq_loss_ratio']=float(stats[1]/stats[0].clamp_min(1e-26))
-        sketch.append((err_norm[:SAMPLES].view(-1,64).mean(1)).cpu().tolist())
+        sketch.append((err_norm[:SAMPLES].view(-1,SAMPLES_PER_WINDOW).mean(1)).cpu().tolist())
     n=math.prod(hdr[k]['shape'])
     return dict(name=k,n=n,rows=len(w),types=record,train_batches=sketch)
 @torch.inference_mode()

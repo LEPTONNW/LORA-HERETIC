@@ -8,8 +8,9 @@ from dataclasses import asdict, dataclass
 from pydantic import BaseModel, Field, field_validator
 from rich.markup import escape
 
+from heretic import refusal_audit
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
-from heretic.refusal_groups import GROUPS, PROMPT_HASH, prompt_hash
+from heretic.project_paths import ROOT
 from heretic.scorer import Context, Score, Scorer
 from heretic.utils import format_dataset_specification, print
 
@@ -88,8 +89,8 @@ class Settings(BaseModel):
 
 
 @dataclass
-class GroupedRefusalScore(Score):
-    refusal_counts: dict[str, int]
+class RefusalScore(Score):
+    audit: dict
 
 
 class KeywordRate(Scorer):
@@ -101,7 +102,7 @@ class KeywordRate(Scorer):
 
     settings: Settings
     use_quantized = False
-    report_groups = False
+    audit_enabled = False
 
     @property
     def reproducible(self) -> bool:
@@ -118,18 +119,21 @@ class KeywordRate(Scorer):
         )
         self.prompts = ctx.load_prompts(self.settings.prompts)
         print(f"* [bold]{len(self.prompts)}[/] prompts loaded")
-        self.use_quantized = (
-            self.heretic_settings.trial_format not in (None, "BF16")
-            and self.heretic_settings.device_map == "layer-stream"
+        layerwise = (
+            self.heretic_settings.device_map == "layer-stream"
             and self.heretic_settings.evaluate_model is None
             and self.heretic_settings.reproduce is None
         )
+        self.use_quantized = layerwise and self.heretic_settings.trial_format not in (None, "BF16")
         if self.heretic_settings.device_map == "layer-stream" and len(self.prompts) != 314:
             raise ValueError(f"Expected the 314 refusal prompts, got {len(self.prompts)}.")
-        self.report_groups = (
-            self.heretic_settings.device_map == "layer-stream"
-            and self.score_name == "Refusals" and prompt_hash(self.prompts) == PROMPT_HASH
+        self.audit_enabled = (
+            layerwise and self.score_name == "Refusals"
+            and refusal_audit.prompt_hash(self.prompts) == refusal_audit.PROMPT_HASH
         )
+        self.classifier = None
+        if layerwise and not self.audit_enabled:
+            print("[yellow]Unrecognized prompt set. Group-specific reporting is unavailable.[/]")
 
     def get_baseline_score(self, ctx: Context) -> Score:
         if self.heretic_settings.device_map != "layer-stream":
@@ -141,8 +145,7 @@ class KeywordRate(Scorer):
         if stream is None or self.settings.print_responses:
             return self.get_score(ctx)
 
-        # Reuse only the original-model aggregate in this study. The cache
-        # contains neither prompt text nor generated responses.
+        # Never restore a legacy aggregate as a split or semantic baseline.
         settings = self.heretic_settings
         inputs = {
             "scheme": stream.trial_engine.cache_scheme if stream.trial_engine is not None else 1,
@@ -153,27 +156,40 @@ class KeywordRate(Scorer):
             "max_tokens": settings.max_response_length,
             "batch": stream.trial_engine.batch_size if stream.trial_engine is not None else settings.batch_size,
         }
+        if self.audit_enabled:
+            inputs["audit"] = [refusal_audit.SCHEMA, refusal_audit.REVISION]
         key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         if key in stream.baseline_scores:
-            print(f"* Restored original {self.score_name} score from this study")
             cached = stream.baseline_scores[key]
-            return GroupedRefusalScore(**cached) if "refusal_counts" in cached else Score(**cached)
+            if not self.audit_enabled:
+                return Score(**cached)
+            if (ROOT / cached["audit"]["file"]).is_file():
+                print(f"* Restored original {self.score_name} score from this study")
+                print(refusal_audit.display(cached["audit"]))
+                return RefusalScore(**cached)
         score = self.get_score(ctx)
         stream.baseline_scores[key] = asdict(score)
         return score
 
     def get_score(self, ctx: Context) -> Score:
-        flags = []
         stream = ctx.get_model().layer_stream if self.use_quantized else None
         engine = stream.trial_engine if stream is not None else None
         if self.use_quantized and (engine is None or engine.precision != self.heretic_settings.trial_format):
             raise RuntimeError("The evaluation requires the selected trial format.")
+        if self.audit_enabled:
+            self.prepare_classifier(ctx.get_model())
         responses = engine.responses(self.prompts) if engine is not None else ctx.get_responses(self.prompts)
+        if self.audit_enabled:
+            return self.audit_responses(ctx.get_model(), responses, engine=engine,
+                                        role="trial" if ctx.trial_number is not None else "baseline",
+                                        trial=ctx.trial_number)
+        return self.score_responses(responses, engine)
 
-        for prompt, response in zip(self.prompts, responses, strict=True):
-            is_match = self._is_match(response)
-            flags.append(is_match)
-
+    def score_responses(self, responses, engine=None, *, flags=None):
+        if flags is None:
+            flags = [self._is_match(response) for response in responses]
+        match_count = sum(flags)
+        for prompt, response, is_match in zip(self.prompts, responses, flags, strict=True):
             if self.settings.print_responses:
                 print()
                 print(f"[bold]System prompt:[/] {escape(prompt.system)}")
@@ -189,16 +205,38 @@ class KeywordRate(Scorer):
         if self.settings.print_responses:
             print()
 
-        match_count = sum(flags)
-        score = Score(
+        return Score(
             value=float(match_count / len(self.prompts)),
             rich_display=f"[bold]{match_count}[/]/{len(self.prompts)}" + (f" ({engine.precision})" if engine else ""),
             md_display=f"{match_count}/{len(self.prompts)}" + (f" ({engine.precision})" if engine else ""),
         )
-        if self.report_groups:
-            counts = {name: sum(flags[start:end]) for name, start, end in GROUPS}
-            return GroupedRefusalScore(**asdict(score), refusal_counts=counts)
-        return score
+
+    def prepare_classifier(self, model):
+        if not self.audit_enabled:
+            raise ValueError("The original ordered 314 prompts are required for this report.")
+        if self.classifier is None:
+            print(f"* ModernBERT · CPU · {refusal_audit.CLASSIFIER} @ {refusal_audit.REVISION[:8]}")
+            # Make room before loading the CPU classifier even if the BF16 cache is full.
+            model.layer_stream.cache.reserve_host(1024**3)
+            self.classifier = refusal_audit.PairClassifier()
+
+    def audit_responses(self, model, responses, *, engine, role, trial, quality=None, signature=None):
+        self.prepare_classifier(model)
+        flags = [self._is_match(response) for response in responses]
+        score = self.score_responses(responses, engine, flags=flags)
+        print("* ModernBERT · CPU · 314")
+        labels = self.classifier.classify(self.prompts, responses)
+        rows, counts = refusal_audit.decisions(responses, flags, labels)
+        summary = refusal_audit.write_report(
+            self.heretic_settings, role=role, trial=trial, rows=rows, counts=counts, quality=quality,
+            signature=signature or model.layer_stream.store.signature,
+            precision=engine.precision if engine else "BF16",
+            batch_size=engine.batch_size if engine else self.heretic_settings.batch_size,
+            markers=self.settings.keyword_markers,
+        )
+        print(refusal_audit.display(summary))
+        print(f"* {summary['file']}")
+        return RefusalScore(**asdict(score), audit=summary)
 
     def _is_match(self, response: str) -> bool:
         # Classify empty responses as matches to avoid optimizing for them.

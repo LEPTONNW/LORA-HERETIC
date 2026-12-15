@@ -73,7 +73,7 @@ In **2 Trials**, press `K` to filter by KL or `B` to jump to the starred candida
 
 **Review a trial.** The first layerwise evaluation downloads the [ModernBERT refusal classifier](https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier). It runs locally on the CPU for the baseline and each trial. The semantic rate counts full and partial refusals among nonempty answers. Empty answers, repetitions and disagreements with keyword matching appear separately. Press `D` in **2 Trials** to cycle through reports. The results menu can recheck a completed trial in the search precision or evaluate a saved BF16 merge. Rechecks leave the recorded rankings intact.
 
-![Trials 51–100 with refusal counts, KL divergence and modified layer counts](docs/images/02-trials.jpg)
+![Trials 53–100 showing estimated refusals by group, measured totals and KL divergence. The star marks Trial 96 as the preferred candidate.](docs/images/02-trials.png)
 
 <details>
 <summary>View the logs and language settings</summary>

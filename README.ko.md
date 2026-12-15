@@ -73,7 +73,7 @@ Heretic은 레이어를 차례로 읽어 BF16으로 ARA 후보를 계산합니�
 
 **Trial 재평가**를 지원합니다. 레이어별 평가를 처음 실행할 때 [ModernBERT 거부 분류기](https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier)를 내려받아 기준 모델과 각 Trial의 답변을 로컬 CPU에서 판정합니다. 의미 기반 거부율은 내용이 있는 답변 중 전체·부분 거부가 차지하는 비율입니다. 빈 답변, 반복, 키워드 판정과의 불일치도 따로 집계합니다. **2 Trial 기록**에서 `D`를 눌러 보고서를 전환하세요. 결과 메뉴에서 완료한 Trial을 탐색 정밀도로 다시 평가하거나 저장한 BF16 병합본을 평가할 수 있습니다. 재평가해도 기존 순위는 유지됩니다.
 
-![Trial 51–100의 거부 수, KL과 변경 레이어 비교](docs/images/02-trials.jpg)
+![Trial 53~100의 그룹별 거부 수 추정치, 합산 실측값과 KL 다이버전스. 별표는 우선 후보인 Trial 96을 나타냅니다.](docs/images/02-trials.png)
 
 <details>
 <summary>실행 로그와 4개 언어 설정 화면 보기</summary>

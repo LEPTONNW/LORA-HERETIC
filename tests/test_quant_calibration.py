@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Offline tests for the joint-only FineWeb mix, no model files required."""
+"""Offline tests for the FineWeb training mix, no model files required."""
 import math
 import sys
 from pathlib import Path
@@ -24,6 +24,29 @@ class CalibrationTests(TestCase):
             job = SimpleNamespace(state={"identity": {}, "stage": "KL 30/32"} if old else {})
             cal.enable_for_new_job(job, mode, percent)
             self.assertEqual("joint_recipe" in job.state, enabled)
+            self.assertEqual("kl_recipe" in job.state, mode == "high" and not old)
+            if old or mode == "fast":
+                self.assertNotIn("search_seconds", job.state)
+            else:
+                self.assertEqual(job.state["search_seconds"], 18000 if mode == "balanced" else 36000)
+                self.assertEqual(job.state.get("joint_recipe",job.state.get("kl_recipe")), cal.PUBLIC)
+
+    def test_preserve_old_joint_only_checkpoint_and_separate_plus(self):
+        for percent, resumed in ((None, True), (None, False), (10, False)):
+            state = dict(identity={}, joint_recipe=cal.RECIPE) if resumed else {}
+            job = SimpleNamespace(state=state, save=state.update)
+            cal.enable_for_new_job(job, "high", percent)
+            info = dict(sha256="abc", web_tokens=196608, tokens=266240)
+            with patch.object(cal, "build", return_value=(("data",), info)) as build:
+                cal.prepare(job, Path("."), "high")
+                build.assert_called_once()
+                self.assertEqual(build.call_args.kwargs["recipe"],cal.RECIPE if resumed else cal.PUBLIC)
+                self.assertEqual(hasattr(job, "kl_data"), not resumed)
+                self.assertEqual(hasattr(job, "joint_data"), percent is None)
+                if not resumed:
+                    state["kl_calibration"] = {"sha256": "mismatch"}
+                    with self.assertRaisesRegex(ValueError, "differs from the checkpoint"):
+                        cal.prepare(job, Path("."), "high")
 
     def test_topic_needs_multiple_terms(self):
         self.assertIsNone(cal.topic("software "*50))
@@ -62,7 +85,7 @@ class CalibrationTests(TestCase):
         selected = {}
         with patch.object(cal, "web_cache", return_value=stub), patch.object(sys, "path", [str(TOOLS), *sys.path]):
             for mode, n in (("high", 260), ("balanced", 130)):
-                arrays, info = cal.build(Path("."), mode)
+                arrays, info = cal.build(Path("."), mode, recipe=cal.RECIPE)
                 self.assertEqual(info["tokens"], n*1024)
                 self.assertEqual(info["web_tokens"], 196608 if n == 260 else 98304)
                 selected[mode] = {row.tobytes() for row in arrays[0]}
@@ -78,6 +101,17 @@ class CalibrationTests(TestCase):
                 batches = [s.batch(i) for i in range(math.ceil(n/4))]
                 self.assertEqual([j for batch in batches for j in batch], list(range(n)))
                 self.assertEqual(len(batches[-1]), 4 if n == 260 else 2)
+                if mode == "high":
+                    plan = cal.kl_schedule(info, 32)
+                    batches = plan["batches"]
+                    self.assertEqual(sorted(i for b in batches for i in b), list(range(260)))
+                    self.assertEqual(sorted(map(len, batches)), [8]*28+[9]*4)
+                    self.assertEqual(len(set(plan["comparison"])), 7)
+                    self.assertEqual(sum(len(b)*1024 for b in batches), 266240)
+                    # The artificial web rows are a single repeated token.
+                    for b in batches:
+                        self.assertEqual(sum(len(set(arrays[0][i])) == 1 for i in b), 6)
+                    self.assertEqual(sum(len(set(arrays[0][i])) == 1 for i in plan["comparison"]), 4)
                 info["sha256"] = "invalid"
                 with self.assertRaisesRegex(ValueError, "differs from the checkpoint"):
                     cal.prepare(job, Path("."), mode)

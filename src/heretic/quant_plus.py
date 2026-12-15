@@ -65,6 +65,8 @@ class Budget:
 
 class _RemoteShard(io.RawIOBase):
     """Seekable read-only HTTPS ranges. Never fall back to a whole-shard download."""
+    url, size = URL, SIZE
+    label = "FineWeb-Edu"
     def __init__(self, client):
         self.client = client
         self.pos = 0
@@ -79,36 +81,36 @@ class _RemoteShard(io.RawIOBase):
         return self.pos
 
     def seek(self, offset, whence=0):
-        pos = (0, self.pos, SIZE)[whence] + offset
-        if not 0 <= pos <= SIZE:
-            raise ValueError("Invalid FineWeb-Edu offset")
+        pos = (0, self.pos, self.size)[whence] + offset
+        if not 0 <= pos <= self.size:
+            raise ValueError(f"Invalid {self.label} offset")
         self.pos = pos
         return pos
 
     def read(self, size=-1):
         import httpx
 
-        end = SIZE if size < 0 else min(self.pos + size, SIZE)
+        end = self.size if size < 0 else min(self.pos + size, self.size)
         if self.pos == end:
             return b""
         if end - self.pos > 64 * 2**20:
-            raise OSError("Unexpected FineWeb-Edu range size")
+            raise OSError(f"Unexpected {self.label} range size")
         bounds = f"{self.pos}-{end-1}"
         for attempt in range(3):
             try:
-                with self.client.stream("GET", URL, headers={"Range": "bytes="+bounds,
+                with self.client.stream("GET", self.url, headers={"Range": "bytes="+bounds,
                                         "Accept-Encoding": "identity"}) as response:
                     if (response.status_code != 206 or
-                            response.headers.get("content-range") != f"bytes {bounds}/{SIZE}"):
-                        raise OSError(f"FineWeb-Edu requires HTTP range support ({response.status_code})")
+                            response.headers.get("content-range") != f"bytes {bounds}/{self.size}"):
+                        raise OSError(f"{self.label} requires HTTP range support ({response.status_code})")
                     data = response.read()
                     if len(data) != end - self.pos:
-                        raise OSError("Truncated FineWeb-Edu range")
+                        raise OSError(f"Truncated {self.label} range")
                     self.pos = end
                     return data
             except (httpx.HTTPError, OSError) as exc:
                 if attempt == 2:
-                    raise OSError("FineWeb-Edu download failed. Check access to huggingface.co, then resume.") from exc
+                    raise OSError(f"{self.label} download failed. Check access to huggingface.co, then resume.") from exc
                 time.sleep(1 + attempt)
 
 

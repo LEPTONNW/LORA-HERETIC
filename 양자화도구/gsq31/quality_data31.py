@@ -1,11 +1,14 @@
 """Local text only. Training, allocation, plan selection and reporting use separate examples."""
 import json
+import os
 from pathlib import Path
 from random import Random
 
 LENGTH = 1024
 BASE_TRAIN_WINDOWS = 64
-TRAIN_WINDOWS = BASE_TRAIN_WINDOWS + 1  # One additional, ordered ESC/CAN dialogue.
+# Only a worker resuming a pre-v3 checkpoint can request the old extra window.
+LEGACY_WINDOW = os.environ.get("HERETIC_GSQ_LEGACY_65") == "1"
+TRAIN_WINDOWS = BASE_TRAIN_WINDOWS + int(LEGACY_WINDOW)
 DEV_WINDOWS = 8
 SAMPLES_PER_WINDOW = 64
 SAMPLES = TRAIN_WINDOWS * SAMPLES_PER_WINDOW
@@ -237,7 +240,7 @@ def calibration(tokenizer, dev=False, *, fixed_samples=None):
     for i in range(DEV_WINDOWS if dev else TRAIN_WINDOWS):
         ids, segments, positions = [], [], []
         part = 0
-        if not dev and i == BASE_TRAIN_WINDOWS:
+        if LEGACY_WINDOW and not dev and i == BASE_TRAIN_WINDOWS:
             ids, selected = _esc_can_segment(tokenizer)
             if fixed_samples is not None:
                 fixed_samples[i] = selected

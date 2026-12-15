@@ -34,6 +34,29 @@ class CaptureRetentionTests(TestCase):
         (folder / "capture.json").write_text(json.dumps(
             dict(schema=2, signature=self.signature, layers=60)))
 
+    def test_new_capture_ignores_legacy_sensitivity_but_resume_preserves_it(self):
+        manifest = self.old / "capture.json"
+        report = self.old / "sensitivity.json"
+        report.write_bytes(b"previous results")
+        saved = dict(signature=self.signature, work=self.old.name)
+        previous = SimpleNamespace(state={"identity": saved, "stage": "KL"})
+        with patch.object(q, "CACHE", self.old.parent):
+            with self.assertRaisesRegex(ValueError, "differs"):
+                q._capture_work(self.signature, previous)
+            original = json.loads(manifest.read_bytes())
+            original.update(train_tokens=66560, sampled_train=4160, esc_can={"turns": 4})
+            manifest.write_text(json.dumps(original))
+            fresh = SimpleNamespace(state={})
+            current, legacy = q._capture_work(self.signature, fresh)
+            self.assertFalse(legacy)
+            self.assertNotEqual(current, self.old)
+            self.assertEqual(fresh.state["capture_windows"], 64)
+            self.assertEqual(q._capture_work(self.signature, None), (current, False))
+            self.assertEqual(q._capture_work(self.signature, previous), (self.old, True))
+            self.assertEqual(previous.state["capture_windows"], 65)
+            self.assertEqual(json.loads(manifest.read_bytes()), original)
+            self.assertEqual(report.read_bytes(), b"previous results")
+
     def test_cache_hit_preserves_reports_and_unrelated_files(self):
         self.capture(self.work)
         for name in ("sensitivity.json", "plan-IQ2_S.json", "extra.safetensors",

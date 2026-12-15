@@ -156,7 +156,10 @@ class SearchTests(TestCase):
         layout = dict(profile="IQ2_S",target=2.75,objective=1.,plan={"m":"IQ2_S"})
         def solve(*args,**kwargs):
             return dict(initial=layout,best=layout,checkpoint=None,steps=1,objectives=[1.])
-        plan = search.Search("high",0,rows,layout,solve,clock=lambda:18001)
+        plan = search.Search("high",0,rows,layout,solve,clock=lambda:21001)
+        self.assertEqual(plan.cutoff, 21000)
+        self.assertEqual(search.Search("balanced",0,rows,layout,solve).cutoff, 15600)
+        self.assertEqual(search.Search("high",0,rows,layout,solve,seconds=28800).cutoff, 13800)
         self.assertEqual(list(plan.propose()),[("joint_gsq",layout)])
         self.assertEqual(plan.done,"time_budget")
         self.assertTrue(plan.policy("m")["expired"]())

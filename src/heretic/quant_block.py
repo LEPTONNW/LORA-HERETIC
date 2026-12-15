@@ -182,13 +182,21 @@ def _context(config, index, state, positions, segments, device):
     rows = []
     length = segments.shape[1]
     causal = torch.ones((length, length), device=device, dtype=torch.bool).triu(1)
+    # Single-document windows share both the mask and rotary embeddings.
+    # Reuse only exact position/segment matches. Packed chats keep their resets.
+    contexts = {}
     for pos, seg in zip(positions, segments, strict=True):
+        key = (pos.cpu().numpy().tobytes(), seg.cpu().numpy().tobytes())
+        if key in contexts:
+            rows.append(contexts[key])
+            continue
         seg = seg.to(device)
         blocked = causal | (seg[:, None] != seg[None, :])
         mask = torch.zeros_like(blocked, dtype=torch.bfloat16)
         mask.masked_fill_(blocked, torch.finfo(mask.dtype).min)
         angles = rope(mask, pos[None].to(device), config.layer_types[index])
-        rows.append((angles, mask[None, None]))
+        contexts[key] = angles, mask[None, None]
+        rows.append(contexts[key])
     return block, rows
 
 
@@ -522,7 +530,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         raise ValueError("GSQ calibration schedule differs from the saved stream")
     batching = f"{steps} steps × {TRAIN} windows"
     if mixed:
-        batching = f"{steps} steps · {count} windows · FineWeb-Edu mix"
+        batching = f"{steps} steps · {count} windows · {job.state['joint_recipe']}"
     print(f"GSQ · {batching} · {count*ids.shape[1]:,} unique · "
           f"{total:,} processed tokens/block", flush=True)
     reader = _Weights(handle, torch.device("cpu"), writable=True)
@@ -594,7 +602,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
             from safetensors.torch import save_file
             reader.reader.data.flush()
             os.fsync(handle.fileno())
-            # Write the inactive slot directly. A full HQ pair exceeds 5 GiB.
+            # Write the inactive slot directly. A full HQ pair exceeds 10 GiB.
             path = job.path(f"stream{len(records)%2}.bin")
             save_file({"teacher":stream.teacher.contiguous(),
                        "student":stream.student.contiguous()}, str(path))

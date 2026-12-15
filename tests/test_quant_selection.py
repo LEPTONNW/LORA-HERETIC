@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """No model, GPU, external dataset or network required."""
 import importlib.util
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
 
 from heretic.quant_selection import comparable, improved, replacement_allowed, selection_key, summary
 
@@ -65,10 +67,22 @@ class SelectionTests(TestCase):
             prompts.add(prompt)
             ids,span = data.conversation(tokenizer,prompt,answer)
             self.assertEqual("".join(chr(ids[i+1]) for i in span),answer)
+        self.assertEqual((data.TRAIN_WINDOWS,data.SAMPLES),(64,4096))
+        with patch.object(data,"_esc_can_segment",side_effect=AssertionError("Unexpected dialogue")):
+            fixed = {}
+            base = data.calibration(tokenizer,False,fixed_samples=fixed)
+            self.assertEqual(len(base),64)
+            self.assertFalse(fixed)
+            validation = data.calibration(tokenizer,True)
+        with patch.dict(os.environ,HERETIC_GSQ_LEGACY_65="1"):
+            data = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(data)
+        self.assertEqual((data.TRAIN_WINDOWS,data.SAMPLES),(65,4160))
         for dev,count in ((True,data.DEV_WINDOWS),(False,data.TRAIN_WINDOWS)):
             fixed = {}
             windows = data.calibration(tokenizer,dev,fixed_samples=fixed)
             self.assertEqual(len(windows),count)
+            self.assertEqual(validation if dev else base,windows if dev else windows[:-1])
             self.assertEqual(set(fixed),set() if dev else {data.BASE_TRAIN_WINDOWS})
             for ids,segments,pos in windows:
                 self.assertEqual((len(ids),len(segments),len(pos)),(data.LENGTH,)*3)

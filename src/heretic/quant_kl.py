@@ -17,6 +17,7 @@ from .quant_rco import retract, sample, update
 
 STEPS = 32
 DRAWS = 2
+WINDOWS_PER_PASS = 2
 
 
 def exchanges(rows, current, excluded, *, pairs=12):
@@ -88,7 +89,7 @@ class ByteDP:
 
 
 def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS,
-             stop_at=None, offset=0):
+             stop_at=None, offset=0, schedule=None):
     """objective returns actual forward KL and its derivative w.r.t. each alternative gate."""
     costs = dp.costs
     allowed = torch.ones_like(costs, dtype=torch.bool)
@@ -109,6 +110,14 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
         if history and time.monotonic()+max(row["seconds"] for row in history) >= deadline:
             break
         start = time.monotonic()
+        inputs = {}
+        if schedule:
+            # A global step, not a neighborhood-local Adam index. Both
+            # Gumbel draws use the same reference and the same input.
+            indices = schedule["batches"][number-1]
+            inputs = objective.prepare_batch(indices)
+            print(f"RCO · KL {number}/{total} · {inputs['tokens']:,} input tokens · "
+                  f"{inputs['positions']:,} KL positions", flush=True)
         leaf = logits.detach().requires_grad_(True)
         values = []
         for j in range(draws):
@@ -124,7 +133,7 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
             logits, moments = dp.update(logits, leaf.grad, moments, i+1, .15)
         else:
             logits, moments = update(logits, leaf.grad, moments, costs, dp.budget, allowed, i+1, .15)
-        history.append(dict(step=number, kl=values, grad_norm=float(leaf.grad.norm()),
+        history.append(dict(step=number, kl=values, grad_norm=float(leaf.grad.norm()), **inputs,
                             seconds=round(time.monotonic()-start, 3)))
         commit(dict(logits=logits.tolist(), m=moments[0].tolist(), v=moments[1].tolist(),
                     history=history))
@@ -138,13 +147,36 @@ def _logits(hidden, head, cap):
 
 
 @torch.no_grad()
+def _distribution(hidden, head, cap, chunk=8192):
+    """One FP32 buffer per distribution. Normalize complete rows with bounded scratch."""
+    logits = hidden.new_empty((len(hidden), len(head)), dtype=torch.float32)
+    for dst, w in zip(logits.split(chunk, 1), head.split(chunk), strict=True):
+        dst.copy_(_logits(hidden, w, cap))
+    for rows in logits.split(64):
+        rows.copy_(rows.log_softmax(-1))
+    return logits
+
+
+@torch.no_grad()
+def _divergence(reference, logq, *, gradient=False):
+    # With 17 windows a single distribution exceeds 1 GiB. Reuse the
+    # candidate buffer for dKL/dlogits, normalized over the entire step.
+    if reference.shape != logq.shape:
+        raise ValueError("Mismatched KL distributions")
+    losses = []
+    for ref, q in zip(reference.split(64), logq.split(64), strict=True):
+        p = ref.exp()
+        losses.append((p*(ref-q)).sum(-1))
+        if gradient:
+            q.exp_().sub_(p).div_(len(logq))
+    return torch.cat(losses).mean()
+
+
+@torch.no_grad()
 def kl_adjoint(hidden, head, cap, reference, chunk=8192):
     """Full vocabulary KL and dKL/dhidden. Keep one tied-head shard live at a time."""
-    logits = torch.cat([_logits(hidden, w, cap) for w in head.split(chunk)], -1)
-    logq = logits.log_softmax(-1)
-    p = reference.exp()
-    loss = (p*(reference-logq)).sum(-1).mean()
-    gradient = (logq.exp()-p)/len(hidden)
+    gradient = _distribution(hidden, head, cap, chunk)
+    loss = _divergence(reference, gradient, gradient=True)
     adjoint = torch.zeros_like(hidden, dtype=torch.float32)
     with torch.enable_grad():
         x = hidden.detach().requires_grad_(True)
@@ -159,6 +191,8 @@ class ModelKL:
     """Replay the selected layers in reverse, differentiating all intervening blocks."""
     reader: object
     alternatives: dict
+    training: tuple | None = None
+    stride: int = 16
 
     @torch.no_grad()
     def __post_init__(self):
@@ -170,28 +204,46 @@ class ModelKL:
         self.cfg, self.device, self.dtype = cfg, torch.device(d.dev), d.bf
         self.keys = {key: i for i, key in enumerate(self.alternatives)}
         self.first = min(int(k.split(".layers.")[1].split(".")[0]) for k in self.keys)
-        data = d.load_file(d.work/"calibration_ids.safetensors", device="cpu")
-        idx = [0, len(data["train"])//2, len(data["train"])-1]
-        ids, pos, seg = [data[k][idx, :128].to(self.device) for k in ("train", "positions", "segments")]
-        if ids.shape[1] > cfg.sliding_window or cfg.num_kv_shared_layers:
-            raise ValueError("Unsupported KL context")
-        length = ids.shape[1]
-        self.pos = pos
-        causal = torch.ones(length, length, dtype=torch.bool, device=d.dev).triu(1)
-        blocked = causal | (seg[:, :, None] != seg[:, None, :])
-        self.mask = torch.zeros_like(blocked, dtype=d.bf).masked_fill_(blocked, torch.finfo(d.bf).min)[:,None]
-        rope = Gemma4TextRotaryEmbedding(cfg, device=d.dev)
-        self.angles = {kind:rope(self.mask, pos, kind) for kind in set(cfg.layer_types)}
-        self.used = torch.zeros_like(ids, dtype=torch.bool)
-        self.used[:, 15::16] = True
+        self.rope = Gemma4TextRotaryEmbedding(cfg, device=d.dev)
         self.norm = Gemma4RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps).to(d.dev,d.bf)
         self.norm.weight.copy_(d.read(d.pre+"norm.weight"))
         self.norm.requires_grad_(False)
         self.cap = cfg.final_logit_softcapping
-        ref, self.head = self.reader.pair(d.pre+"embed_tokens.weight",60,measure=False)
-        scale = torch.tensor(cfg.hidden_size**.5, dtype=d.bf)
-        self.x = (self.head[ids.cpu()]*scale).to(d.dev)
-        x = (ref[ids.cpu()]*scale).to(d.dev)
+        self.source_head, self.head = self.reader.pair(d.pre+"embed_tokens.weight",60,measure=False)
+        self.info = dict(vocabulary=self.head.shape[0], kl_direction="source || gguf", unit="nats")
+        if self.training is None:
+            data = d.load_file(d.work/"calibration_ids.safetensors", device="cpu")
+            idx = [0, len(data["train"])//2, len(data["train"])-1]
+            inputs = [data[k][idx, :128].to(self.device) for k in ("train", "positions", "segments")]
+            self._reference(*inputs)
+            del self.source_head
+            self.info.update(input_set="GSQ train", windows=idx, tokens_per_window=inputs[0].shape[1],
+                             positions=int(self.used.sum()))
+
+    @torch.no_grad()
+    def prepare_batch(self, indices):
+        self.ref = None  # Release the previous full-vocabulary distribution before rebuilding it.
+        inputs = [torch.as_tensor(a[indices], dtype=torch.long, device=self.device) for a in self.training]
+        self._reference(*inputs)
+        return dict(windows=indices, tokens=inputs[0].numel(), positions=int(self.used.sum()))
+
+    @torch.no_grad()
+    def _reference(self, ids, pos, seg):
+        cfg = self.cfg
+        if ids.shape[1] > cfg.sliding_window or cfg.num_kv_shared_layers:
+            raise ValueError("Unsupported KL context")
+        length = ids.shape[1]
+        self.pos = pos
+        causal = torch.ones(length, length, dtype=torch.bool, device=self.device).triu(1)
+        blocked = causal | (seg[:, :, None] != seg[:, None, :])
+        self.mask = torch.zeros_like(blocked, dtype=self.dtype).masked_fill_(blocked, torch.finfo(self.dtype).min)[:,None]
+        self.angles = {kind:self.rope(self.mask, pos, kind) for kind in set(cfg.layer_types)}
+        self.used = torch.zeros_like(ids, dtype=torch.bool)
+        self.used[:, self.stride-1::self.stride] = True
+        scale = torch.tensor(cfg.hidden_size**.5, dtype=self.dtype)
+        cpu_ids = ids.cpu()
+        self.x = (self.head[cpu_ids]*scale).to(self.device)
+        x = (self.source_head[cpu_ids]*scale).to(self.device)
         for i in range(cfg.num_hidden_layers):
             if i % 10 == 0:
                 print(f"RCO · KL reference · layer {i+1}/{cfg.num_hidden_layers}", flush=True)
@@ -199,12 +251,9 @@ class ModelKL:
             if i < self.first:
                 self.x = self.layer(i, self.x)
         x = self.norm(x[self.used])
-        self.ref = torch.cat([_logits(x, w, self.cap) for w in ref.split(8192)], -1).log_softmax(-1)
-        self.info = dict(input_set="GSQ train", windows=idx, tokens_per_window=length,
-                         positions=int(self.used.sum()), vocabulary=self.head.shape[0],
-                         kl_direction="source || gguf", unit="nats")
+        self.ref = _distribution(x, self.source_head, self.cap)
 
-    def layer(self, i, x, gates=None, *, teacher=False):
+    def _load_layer(self, i, gates=None, *, teacher=False):
         import dense31 as d
         from capture_dense31 import Gemma4TextDecoderLayer, KVSharingDict
         from .quant_repair import _unpack
@@ -242,11 +291,53 @@ class ModelKL:
             overrides[local] = torch.lerp(base.float(), other.float(), gates[j]).to(d.bf)
         block.load_state_dict(state, strict=True, assign=True)
         block.eval().requires_grad_(False)
-        kwargs = dict(position_embeddings=self.angles[self.cfg.layer_types[i]],
-                      attention_mask=self.mask, position_ids=self.pos, shared_kv_states=KVSharingDict(None))
-        if overrides:
-            return torch.func.functional_call(block, overrides, (x,), kwargs)
-        return block(x, **kwargs)
+        angles = self.angles[self.cfg.layer_types[i]]
+
+        def apply(x, span):
+            kwargs = dict(position_embeddings=tuple(a[span] for a in angles),
+                          attention_mask=self.mask[span], position_ids=self.pos[span],
+                          shared_kv_states=KVSharingDict(None))
+            if overrides:
+                return torch.func.functional_call(block, overrides, (x,), kwargs)
+            return block(x, **kwargs)
+
+        return apply
+
+    def _spans(self):
+        count = len(self.pos)
+        width = WINDOWS_PER_PASS
+        for start in range(0, count, width):
+            yield slice(start, min(start+width, count))
+
+    def layer(self, i, x, gates=None, *, teacher=False):
+        apply = self._load_layer(i, gates, teacher=teacher)
+        if self.training is None:
+            return apply(x, slice(None))
+        return torch.cat([apply(x[span], span) for span in self._spans()])
+
+    def _backward_layer(self, i, x, gates, adjoint, grad):
+        if self.training is None:
+            v = x.to(self.device).detach().requires_grad_(True)
+            out = self.layer(i, v, gates)
+            dx, local = torch.autograd.grad(out, (v, gates), adjoint, allow_unused=True)
+            if local is not None:
+                grad.add_(local)
+            return dx
+        # Unpack the two endpoints once per layer. Only their shared lerp
+        # graph survives between passes. The seed already averages all
+        # positions, including a final pass with a single window.
+        apply = self._load_layer(i, gates)
+        previous = torch.empty_like(adjoint)
+        for span in self._spans():
+            v = x[span].to(self.device).detach().requires_grad_(True)
+            out = apply(v, span)
+            dx, local = torch.autograd.grad(out, (v, gates), adjoint[span],
+                                            retain_graph=span.stop < len(x), allow_unused=True)
+            previous[span] = dx
+            if local is not None:
+                grad.add_(local)
+            del out, v
+        return previous
 
     def _forward(self, choice, incoming=None):
         self._choice = choice
@@ -262,8 +353,7 @@ class ModelKL:
     def score(self, choice):
         x, _ = self._forward(choice)
         hidden = self.norm(x[self.used])
-        logits = torch.cat([_logits(hidden, w, self.cap) for w in self.head.split(8192)], -1)
-        return float((self.ref.exp()*(self.ref-logits.log_softmax(-1))).sum(-1).mean())
+        return float(_divergence(self.ref, _distribution(hidden, self.head, self.cap)))
 
     @torch.no_grad()
     def __call__(self, choice):
@@ -275,15 +365,10 @@ class ModelKL:
             adjoint, = torch.autograd.grad(self.norm(hidden[self.used]), hidden, seed)
             gates.requires_grad_(True)
             grad = torch.zeros_like(gates)
-            for i in reversed(incoming):
+            for i in reversed(list(incoming)):
                 if i % 10 == 0:
                     print(f"RCO · KL backward · layer {i+1}/{self.cfg.num_hidden_layers}", flush=True)
-                v = incoming[i].to(self.device).detach().requires_grad_(True)
-                out = self.layer(i, v, gates)
-                adjoint, local = torch.autograd.grad(out, (v, gates), adjoint, allow_unused=True)
-                if local is not None:
-                    grad.add_(local)
-                del out, v
+                adjoint = self._backward_layer(i, incoming.pop(i), gates, adjoint, grad)
         return value, grad.cpu()
 
 
@@ -350,8 +435,8 @@ def _options(keys, job):
 def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=None):
     from .quant_adjacent import ROTATE, OptionCache, fingerprint, movable, neighborhoods, spec
 
-    # Keep a common set of keys for the two neighborhoods, so the model
-    # reference and the prefix activations only have to be computed once.
+    # Keep a common set of keys so both neighborhoods can share the
+    # same model and the same reference for the final DP comparison.
     candidates, active_groups = [], set()
     for plan in neighborhoods(rows, current, exclude, profile, labels=groups):
         sizes = {k: (int(reader.tensors[reader.names[k]].n_bytes), spec(k, fmt)[-1])
@@ -376,13 +461,27 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
         return None, {}, dict(skipped="no nontrivial adjacent assignment with the same bytes",
                               selected=False, mode="all_adjacent")
     signature = fingerprint(plans, current, labels=groups)
+    schedule = None
+    if job and job.state.get("kl_recipe"):
+        from .quant_calibration import kl_schedule
+        info = job.state["kl_calibration"]
+        schedule = kl_schedule(info, STEPS)
+        # The old soft cutoff could publish a result after a partial pass.
+        # Expanded jobs must complete every batch, including after resume.
+        deadline = math.inf
+        print(f"RCO · KL · {info['recipe']} · {info['tokens']:,} tokens in {STEPS} steps · "
+              f"{WINDOWS_PER_PASS} windows/pass · {info['sha256'][:12]}", flush=True)
     data = job.state.get("kl_adjacent") if job else None
     if data is None:
         data = dict(signature=signature, optimizers=[None]*len(plans), complete=False)
+        if schedule:
+            data["schedule"] = schedule
         if job:
             job.save("KL adjacent", kl_adjacent=data)
     if data["signature"] != signature:
         raise ValueError("KL candidates differ from the saved optimizer coordinates")
+    if data.get("schedule") != schedule:
+        raise ValueError("KL calibration schedule differs from the checkpoint.")
     states = data["optimizers"]
     layer_cache = {}
     cache = OptionCache(job, lambda key, fmt: _option(key, fmt, layer_cache))
@@ -400,7 +499,8 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
         finally:
             layer_cache.clear()
         if model is None:
-            model = ModelKL(reader, options)
+            model = (ModelKL(reader, options, job.kl_data, schedule["position_stride"])
+                     if schedule else ModelKL(reader, options))
         else:
             if list(options) != list(model.keys):
                 raise ValueError("KL gate order changed")
@@ -411,7 +511,11 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
     def commit(state):
         states[which] = state
         if job:
-            job.save(f"KL {state['history'][-1]['step']}/{STEPS}", kl_adjacent=data)
+            number = state["history"][-1]["step"]
+            job.save(f"KL {number}/{STEPS}", kl_adjacent=data)
+            if schedule:
+                tokens = sum(row["tokens"] for row in history())
+                print(f"RCO · KL saved {number}/{STEPS} · {tokens:,}/{info['tokens']:,} tokens", flush=True)
 
     def history():
         return sorted((dict(row, neighborhood=i+1) for i, st in enumerate(states)
@@ -436,7 +540,8 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
                   f"{start+1}–{start+stop-begin}/{STEPS}", flush=True)
             objective = activate(which)
             _, local = optimize(dps[which], objective, prev, commit, deadline,
-                                steps=STEPS//len(plans), stop_at=stop, offset=start-begin)
+                                steps=STEPS//len(plans), stop_at=stop, offset=start-begin,
+                                schedule=schedule)
             if len(local) < stop:
                 break
         data["complete"] = True
@@ -453,6 +558,18 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
             choices[i] = dps[i](-logits.log_softmax(1))
     if not choices:
         raise ValueError("No saved KL optimizer steps")
+    comparison = None
+    log = history()
+    if schedule:
+        if ([row["step"] for row in log] != list(range(1, STEPS+1))
+                or [row["windows"] for row in log] != schedule["batches"]
+                or sum(row["tokens"] for row in log) != info["tokens"]
+                or sum(row["positions"] for row in log) != info["tokens"] // schedule["position_stride"]):
+            raise ValueError("Incomplete KL training coverage.")
+        if len(choices) > 1:
+            # On a resumed selection there is no last batch in memory.
+            # Always rebuild the exact same reference, one window per topic.
+            comparison = activate(next(iter(choices))).prepare_batch(schedule["comparison"])
     for i in choices:
         score = activate(i).score(choices[i]) if len(choices)>1 else None
         if score is not None and not math.isfinite(score):
@@ -461,7 +578,6 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
     best = min(finalists, key=lambda r: (r["kl"], r["changed"]))["neighborhood"]-1
     model = activate(best)
     selected = {k: model.alternatives[k] for k, use in zip(plans[best], choices[best], strict=True) if use}
-    log = history()
     summary = dict(model.info, mode="all_adjacent", variable_matrices=len(plans[best]),
                    protected_matrices=len(current)-len(plans[best]), choices_per_matrix=2,
                    neighborhood_count=len(plans), rotate_every=ROTATE, finalists=finalists,
@@ -471,6 +587,13 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
                    packed_cache_bytes=sum(v[1] for v in cache.entries.values()),
                    stop="step_limit" if len(log)==STEPS else "time_budget",
                    final="noise-free log-probability DP")
+    if schedule:
+        summary.update(input_set=info["recipe"], calibration=info, window_schedule="stratified single pass",
+                       schedule_version=schedule["version"], tokens_per_window=info["tokens_per_window"],
+                       windows=[i for row in log for i in row["windows"]],
+                       unique_train_tokens=info["tokens"], sampled_train_tokens=info["tokens"]*DRAWS,
+                       positions=sum(row["positions"] for row in log), position_stride=schedule["position_stride"],
+                       windows_per_pass=WINDOWS_PER_PASS, comparison=comparison)
     if groups:
         summary.update(joint_kl=True, variable_group_bytes=dps[best].targets,
                        moving_groups=sorted(active_groups))

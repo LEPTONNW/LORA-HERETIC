@@ -216,6 +216,7 @@ def retain_tokenizer(source):
 
 def work_dir(signature):
     h = hashlib.sha256(signature.encode())
+    h.update(b"gsq31/base-64/v1")
     for path in sorted(TOOLS.iterdir()):
         # Allocation and serialization do not change GSQ measurements.
         if path.name not in {"allocate31.py", "export31.py"} and path.suffix in {".py", ".cu", ".jsonl", ".txt"}:
@@ -229,10 +230,44 @@ def work_dir(signature):
         if re.fullmatch("[0-9a-f]{64}", previous):
             folder = CACHE / previous
             capture = folder / "capture.json"
-            if (capture.is_file() and capture.resolve() == capture and plain(capture)
-                    and json.loads(capture.read_bytes()).get("signature") == signature):
-                return folder
+            if capture.is_file() and capture.resolve() == capture and plain(capture):
+                info = json.loads(capture.read_bytes())
+                if (info.get("signature") == signature and info.get("sampled_train") == 4096
+                        and info.get("train_tokens") == 65536 and "esc_can" not in info):
+                    return folder
     return CACHE / key
+
+
+def _capture_work(signature, job):
+    """Only an existing, model-bound checkpoint can address a 65-window cache."""
+    current = work_dir(signature)
+    state = job.state if job else {}
+    saved = state.get("identity")
+    if not saved:
+        if job:
+            state["capture_windows"] = 64
+        return current, False
+    if state.get("capture_windows") == 64:
+        return current, False
+    key = saved["work"]
+    if (saved.get("signature") != signature or not re.fullmatch("[0-9a-f]{64}", key)
+            or key == current.name or state.get("capture_windows",65) != 65):
+        raise ValueError("Invalid legacy sensitivity checkpoint.")
+    prior = CACHE / key
+    manifest = prior / "capture.json"
+    if prior.resolve() != prior or not prior.is_dir() or not plain(prior):
+        raise ValueError("Missing legacy sensitivity directory.")
+    if os.path.lexists(manifest):
+        if manifest.resolve() != manifest or not manifest.is_file() or not plain(manifest):
+            raise ValueError("Invalid legacy capture path.")
+        info = json.loads(manifest.read_bytes())
+        if (info.get("signature") != signature or info.get("train_tokens") != 66560
+                or info.get("sampled_train") != 4160 or not info.get("esc_can")):
+            raise ValueError("Legacy sensitivity data differs from the checkpoint.")
+    elif state.get("stage") != "setup":
+        raise ValueError("Missing legacy sensitivity manifest.")
+    state["capture_windows"] = 65
+    return prior, True
 
 
 def allocator_signature():
@@ -401,7 +436,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     if (len(text) != 832 or any(e.dtype != "BF16" for e in text)
             or cfg.get("model_type") != "gemma4" or cfg["text_config"]["num_hidden_layers"] != 60):
         raise ValueError("Gemma 4 31B Dense의 병합된 BF16 safetensors가 필요합니다.")
-    work = work_dir(store.signature)
+    work, legacy_window = _capture_work(store.signature, job)
     if work.resolve() != work:
         raise ValueError("Invalid calibration cache directory")
     legacy = False
@@ -434,11 +469,13 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         from .quant_plus import prepare
         plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
+                      HERETIC_GSQ_LEGACY_65="1" if legacy_window else "0",
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))
-    if job and job.state.get("joint_recipe") and not job.state.get("joint_finished"):
-        from .quant_calibration import prepare as prepare_joint
-        prepare_joint(job, folder, quality_mode)
+    if job and any(job.state.get(stage + "_recipe") and not job.state.get(stage + "_finished")
+                   for stage in ("joint", "kl")):
+        from .quant_calibration import prepare as prepare_calibration
+        prepare_calibration(job, folder, quality_mode)
     print(f"{source} · {profile} · {store.signature[:12]}")
     pair_info = None
     if (profile == "GSQ" or profile in RCO) and (folder/"ara-weights.json").is_file():

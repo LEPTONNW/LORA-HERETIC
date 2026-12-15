@@ -538,7 +538,8 @@ function exportDialog(ui,w,height){
   line(title(t('qContinue')))
   for(const [i,key] of steps.entries())line(title('0'+(i+1)+'  ',violet),piece(t(key),soft))
   if(roomy)line()
-  line(chip('!',gold),title(' '+t(quality==='high_plus'?'qUltraWarning':'qTimeWarning'),gold))
+  const warning={balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]||'qTimeWarning'
+  line(chip('!',gold),title(' '+t(warning),gold))
   if(roomy)line()
 
   const button=(label,active)=>piece(' '+(active?'› ':'  ')+label+'  ',active?black:ink,true,active?mint:raised)
@@ -664,7 +665,7 @@ function toolRows(ui,w,space){
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
       const mode=tool.quality
-      const goal={fast:'20–40 min',balanced:'2–3 h',high:'8 h+'}[mode]
+      const goal={fast:'20–40 min',balanced:'4–5 h',high:'10 h+'}[mode]
       line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
     if(space>=15 && !tool.repair){
@@ -687,7 +688,7 @@ function toolRows(ui,w,space){
     rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
     if(tool.job || tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
     if(rows.length<space-1){
-      const tokens={balanced:'133,120',high:'266,240'}[tool.quality]
+      const tokens={balanced:'262,144',high:'524,288'}[tool.quality]
       const hint=tool.repair?t('qRepairHint'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
         tokens?t('qMix')+' '+tokens+' tokens':tool.quality==='high_plus'?t('qPlusSource'):t('qCal')
       rows.push(inset(w,bg,sub(hint)))

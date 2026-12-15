@@ -1282,9 +1282,19 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                                 if model.layer_stream is not None:
                                     from .trial_export import save_trial
 
-                                    entries = selected_text()
+                                    # A merged export streams the exact evaluated codes into
+                                    # both files. Drop any previous interactive BF16 scratch.
+                                    restored_files.close()
+                                    restored_entries = None
+                                    if use_quantized and trial_base is None:
+                                        from .trial_engine import temporary_base
+                                        trial_base = trial_files.enter_context(temporary_base(model, study))
                                     digest = study.user_attrs.get("trial_base_sha256") if use_quantized else None
-                                    kl_log = save_trial(evaluator, trial, destination, entries, digest)
+                                    try:
+                                        kl_log = save_trial(evaluator, trial, destination, trial_base, digest)
+                                    finally:
+                                        trial_files.close()
+                                        trial_base = None
                                 else:
                                     merged_model = model.get_merged_model()
                                     merged_model.save_pretrained(

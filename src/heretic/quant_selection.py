@@ -89,7 +89,7 @@ def _publish_bytes(candidate, path, profile, result):
 
 
 def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
-           quality_mode="fast", started=None, reference=None):
+           quality_mode="fast", started=None, reference=None, group_source=None, plus=None):
     import dense31 as d
     import export31
     from quality_data31 import GSQ_STEPS, REFIT_STEPS
@@ -128,6 +128,16 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
         rows = json.loads((source / "sensitivity.json").read_bytes())
         search = Search(quality_mode, started if started is not None else time.monotonic(),
                         rows, plan, allocate31.solve)
+        if group_source is not None:
+            from .quant_groups import partition, verify_payload
+
+            search.groups, context = partition(rows, *group_source)
+            if job:
+                if job.state.get("group_context", context) != context:
+                    raise ValueError("ARA group membership differs from the saved search")
+                if "group_context" not in job.state:
+                    job.save(group_context=context)
+            print(f"RCO · {context['source']} · {context['counts']}", flush=True)
         plans = search.propose()
         calibration["sensitivity_gsq_steps"] = calibration.pop("gsq_steps")
         calibration["cached_plan_steps"] = calibration.pop("rco_steps")
@@ -216,6 +226,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
             eval_started = time.monotonic()
             quality = quality_report(handle,label=tag,reference=reference)
             result["quality"] = quality
+            if search and search.groups:
+                budgets = layout["group_budgets"]
+                measured = verify_payload(quality, budgets, search.groups)
+                result["rco_groups"] = dict(context, budgets=budgets, measured_bytes=measured,
+                                            assigned_by="sensitivity DP with selection feedback",
+                                            joint_loss="full-vocabulary KL")
             rank = selection_key(quality)
             selection = quality["selection"]
             if records and selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
@@ -229,6 +245,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 records[-1].update(plan_sha256=fingerprint(layout), proxy=layout["objective"],
                                    allocation_origin=layout.get("origin", "development_dp"),
                                    report_metrics=quality["metrics"])
+                if search.groups:
+                    records[-1]["group_budgets"] = layout["group_budgets"]
                 if control:
                     records[-1]["purpose"] = "unrefined IQ control"
                 search.observe(layout, rank, quality, elapsed, time.monotonic()-eval_started)
@@ -272,6 +290,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                     candidate = export31.write_candidate(handle, profile, name, plan=layout,
                                                           reuse=winner, tuning=search)
                     quality = quality_report(handle, label="actual_kl", reference=reference)
+                    if search.groups:
+                        verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
                     rank = selection_key(quality)
                     selection = quality["selection"]
                     if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
@@ -303,9 +323,17 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                     job.save("joint", kl_finished=True, records=copy.deepcopy(records),
                              winner=copy.deepcopy(result))
 
+            # The KL winner is sealed and self-contained. The next phase
+            # needs room for two residual checkpoints, not the option bank.
+            if job and state.get("kl_finished") and state.get("adjacent_cache"):
+                path = job.path("options.bin")
+                if path.is_file() and path.stat().st_size:
+                    with path.open("r+b") as bank:
+                        bank.truncate(0)
+
             # Only the scratch copy is writable. It occupies the same second
             # candidate slot as during the allocation search.
-            print(f"GSQ · {tag} · joint Attention + MLP · Lion", flush=True)
+            print(f"GSQ · {tag} · joint Attention + MLP · Gumbel codes + scales · Lion", flush=True)
             begin = time.monotonic()
             continuing = bool(job and state.get("blocks"))
             scratch = (job.open(stack, job.other(), keep=continuing) if job else
@@ -316,13 +344,15 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                 shutil.copyfileobj(winner, scratch, length=16*2**20)
                 scratch.flush()
                 os.fsync(scratch.fileno())
-            report = refine_blocks(scratch, parent=winner, job=job)
+            report = refine_blocks(scratch, parent=winner, job=job, plus=plus)
             scratch.flush()
             os.fsync(scratch.fileno())
             report.update(parent=tag, selected=False)
             result["block_refinement"] = report
             if any(layer["accepted"] for layer in report["layers"]):
                 quality = quality_report(scratch, label="block_joint", reference=reference)
+                if search.groups:
+                    verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
                 rank = selection_key(quality)
                 selection = quality["selection"]
                 if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
@@ -344,6 +374,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None,
                     state.update(slot=job.other(), tag=tag, digest=job.seal(winner))
                 job.save("publish", joint_finished=True, records=copy.deepcopy(records),
                          winner=copy.deepcopy(result))
+        if search and search.groups:
+            info = result["rco_groups"]
+            info["measured_bytes"] = verify_payload(result["quality"], info["budgets"], search.groups)
+            info["joint_kl_steps"] = result["kl_optimization"].get("steps", 0)
         if job:
             # The winning slot is sealed. Free the other slot before publication.
             spare = job.path(job.other()+".part")

@@ -101,6 +101,59 @@ class QuantizationTests(TestCase):
         (self.output / "model.safetensors.index.json").write_text("{}")
         (self.output / "layerwise-ara.json").write_text('{"trial": 96}')
 
+    def test_quality_labels_apply_once_and_leave_checkpoints_alone(self):
+        from heretic import quant_resume
+        for mode, suffix in (("fast", "Fast"), ("balanced", "Balance"),
+                             ("high", "HQ"), ("high_plus", "Ultra")):
+            expected = "Trial-096-" + suffix
+            for raw in ("Trial-096", expected, "Trial-096-hq", "Trial-096-Fast-Ultra"):
+                self.assertEqual(q.output_name(raw, mode), expected)
+            self.assertEqual(q.output_name("수동-2.95bpw", mode), "수동-2.95bpw-" + suffix)
+            self.assertEqual(len(q.output_name("모"*128, mode)), 128)
+            for profile in ("IQ2_S", "IQ2_S_M", "IQ3_S"):
+                target = q.destination(expected, profile)
+                self.assertEqual(target, self.quant / profile / (expected+".gguf"))
+                self.assertEqual(target.with_suffix(".gguf.json").name, expected+".gguf.json")
+        with patch.object(quant_resume, "active", SimpleNamespace(state={"identity":{"name":"Old"}})):
+            self.assertEqual(q.output_name("Old", "high"), "Old")
+            self.assertEqual(q.output_name("", "high", repair_stem="base-Fast"), "Old")
+        self.assertEqual(q.base_name("HQ-Model-HQ-v2"), "HQ-Model-HQ-v2")
+
+    def test_export_checks_labeled_gguf_and_sidecar_before_loading(self):
+        with (patch("heretic.tui_status.in_use", return_value=False),
+              patch("heretic.trial_runtime.ensure_torch", side_effect=AssertionError("unexpected model setup")),
+              patch.dict(os.environ)):
+            for mode, label in q.QUALITY_SUFFIX.items():
+                target = q.destination("Trial-096-" + label, "IQ2_S")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                existing = target if mode in ("fast", "high") else target.with_suffix(".gguf.json")
+                existing.write_bytes(b"existing")
+                for name in ("Trial-096", target.stem):
+                    options = {"gsq_percent": 1} if mode == "high_plus" else {}
+                    with self.assertRaises(FileExistsError) as err:
+                        q.run("output", "IQ2_S", name, quality_mode=mode, **options)
+                    self.assertIn(target.name, str(err.exception))
+                self.assertEqual(existing.read_bytes(), b"existing")
+
+    def test_repair_validates_same_labeled_path_as_export(self):
+        from heretic import quant_repair
+        model = q.destination("demo-Fast", "IQ2_S")
+        model.parent.mkdir(parents=True)
+        side = model.with_suffix(".gguf.json")
+        for path in (model, side):
+            path.write_bytes(b"original")
+        meta = {"source": "output", "profile": "IQ2_S"}
+        with (patch.object(quant_repair, "_approved_pair", return_value=(model,side,meta)),
+              patch.object(quant_repair, "_idle"), patch.object(q, "run", return_value=None) as export):
+            with self.assertRaises(ValueError):
+                quant_repair.rebuild("key","receipt","demo", quality_mode="fast")
+            export.assert_not_called()
+            quant_repair.rebuild("key","receipt","demo-Fast", quality_mode="high")
+            self.assertEqual(export.call_args.args[2], "demo-HQ")
+            quant_repair.rebuild("key","receipt","", quality_mode="balanced")
+            self.assertRegex(export.call_args.args[2], r"^demo-R[0-9a-f]{8}-Balance$")
+        self.assertEqual(model.read_bytes(), b"original")
+
     def test_profiles_and_name_bounds(self):
         self.assertEqual(len(q.PROFILES), 10)
         self.assertEqual(q.TARGETS["IQ2_S"], 2.75)

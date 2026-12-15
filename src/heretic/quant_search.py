@@ -85,6 +85,7 @@ class Search:
         self.solutions = []
         self.estimate = 0.
         self.winning_layout = None
+        self.groups = None
 
     def expired(self):
         return not self.replay and self.clock() >= self.cutoff
@@ -97,6 +98,8 @@ class Search:
         config = dict(records=self.rows, weights=weights, expired=self.expired,
                       steps=self.config["feedback" if round_no else "iterations"],
                       round_no=round_no)
+        if self.groups:
+            config["groups"] = self.groups
         if round_no < len(self.solutions):
             out = self.solutions[round_no]
         else:
@@ -108,6 +111,8 @@ class Search:
                               best_proxy=out["best"]["objective"],
                               min_checkpoint=min(out["objectives"], default=None),
                               feedback_kl=min((h["rank"][0] for h in self.history),default=None)))
+        if self.groups:
+            self.runs[-1]["group_budgets"] = out["initial"]["group_budgets"]
         return out
 
     def propose(self):
@@ -122,8 +127,9 @@ class Search:
         yield ("joint_gsq" if has_iq else "initial_dp"), initial
         # A distinct checkpoint is worth measuring even if the surrogate DP
         # wins. A KL comparison can reverse that ordering.
+        development = base.get("development") if self.groups else self.plan.get("alternative")
         for tag, candidates in (("rco", (base["best"], base["checkpoint"])),
-                                ("development", (self.plan.get("alternative"),))):
+                                ("development", (development,))):
             for candidate in candidates:
                 if candidate and fingerprint(candidate) not in self.seen:
                     if not self.affordable(candidate):

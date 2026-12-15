@@ -7,6 +7,8 @@ import {clean} from './logs.mjs'
 
 const next=(items,index,delta)=>items.length ? (index+delta+items.length)%items.length : 0
 const local='http://127.0.0.1:18761'
+const qualitySuffix={fast:'Fast',balanced:'Balance',high:'HQ',high_plus:'Ultra'}
+const baseName=name=>name.replace(/(?:-(?:Fast|Balance|HQ|Ultra))+$/i,'')
 
 export class Workbench {
   constructor(ui,python,options) {
@@ -16,6 +18,43 @@ export class Workbench {
   }
   qIndex=0
   selectedQuality='fast'
+  plusPercent=1
+  get plusPlan(){
+    const percent=Number(this.plus?.draft)
+    if(!Number.isInteger(percent) || percent<1 || percent>100)return null
+    const tokens=Math.round(16777216*20*percent/100)
+    return {percent,tokens,steps:Math.ceil(tokens/4096),windows:Math.ceil(tokens/(20*4096))*4}
+  }
+  configurePlus(start){
+    const signature=()=>JSON.stringify([this.sourcePath,this.source?.name,this.repair?.receipt,this.format,this.name,this.quality])
+    this.plus={draft:String(this.plusPercent),replace:true,start,signature,expected:signature()}
+    this.confirming='plus'
+  }
+  plusInput(value,key){
+    const p=this.plus
+    if(key.escape || key.ctrl && value==='c'){
+      this.confirming=''
+      this.plus=null
+    }else if(key.return){
+      if(!this.plusPlan){this.ui.notice=this.ui.t('qPlusRange');return}
+      this.confirming=''
+      if(p.signature()!==p.expected){this.ui.notice=this.ui.t('qMissing');this.plus=null;return}
+      this.plusPercent=this.plusPlan.percent
+      this.plus=null
+      p.start(this.plusPercent)
+    }else if(key.leftArrow || key.rightArrow || key.upArrow || key.downArrow){
+      const delta=key.leftArrow || key.downArrow?-1:1
+      p.draft=String(Math.max(1,Math.min(100,(this.plusPlan?.percent ?? this.plusPercent)+delta)))
+      p.replace=true
+    }else if(key.backspace || key.delete){
+      p.draft=p.draft.slice(0,-1)
+      p.replace=false
+    }else if(/^\d+$/.test(value)){
+      const draft=(p.replace?'':p.draft)+value
+      p.draft=draft.length>3?'':draft
+      p.replace=false
+    }
+  }
   get quality(){return this.profile?.rco?this.selectedQuality:'fast'}
   get qualityRow(){return 5}
   resumeIndex=0
@@ -48,7 +87,13 @@ export class Workbench {
   get repair(){return this.source?.id ? this.source : null}
   get name(){
     return this.filename || (this.repair ?
-      this.repair.name.slice(0,110)+'-R'+this.repair.id.slice(0,8) : this.source?.name || '')
+      Array.from(baseName(this.repair.name)).slice(0,110).join('')+'-R'+this.repair.id.slice(0,8) : this.source?.name || '')
+  }
+  outputName(){
+    if(!this.name)return ''
+    const suffix='-'+qualitySuffix[this.quality]
+    const stem=Array.from(baseName(this.name)).slice(0,128-suffix.length).join('')
+    return baseName(stem)+suffix
   }
   get blocked(){return this.job || this.ui.worker || this.ui.observer || this.server.busy || this.server.loaded}
   sync(){
@@ -88,38 +133,52 @@ export class Workbench {
     child.stdin.on('error',()=>{})
     if(quant)child.once('error',error=>this.ui.logs.add(error.message,'ERROR'))
   }
-  confirmRepair(file,fresh=false){
+  confirmRepair(file,fresh=false,percent=null){
     if(this.job || this.preparing || !file?.receipt)return
     if(this.sourcePath!==file.folder)this.filename=''
     this.sourcePath=file.folder
     this.format=file.profile
     this.ui.setTab(4)
     this.qIndex=4
-    this.approval={...file,fresh,quality:this.quality,output:this.name}
+    if(this.quality==='high_plus' && percent==null){
+      this.configurePlus(p=>this.confirmRepair(file,fresh,p))
+      return
+    }
+    this.approval={...file,fresh,percent,quality:this.quality,output:this.outputName()}
     this.confirming='repair'
   }
   launchQuant(args){
     return spawn(this.python,['-u','-m','heretic.quantization',...args],this.options)
   }
-  async quant(measure,approved=null,fresh=approved?.fresh ?? false){
+  async quant(measure,approved=null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null){
     if(this.preparing || this.job)return
     const source=this.source
+    const plus=!measure && this.quality==='high_plus'
+    if(plus && percent==null && !approved && !this.repair && source){
+      this.configurePlus(p=>this.quant(false,null,fresh,p))
+      return
+    }
     this.preparing=true
     await this.refresh()
     this.preparing=false
     const ui=this.ui
     if(ui.closing)return
     if(this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
+    const output=measure?this.name:this.outputName()
     if(!this.source || !this.profile || this.repair && !approved ||
+        plus!==(!measure && this.quality==='high_plus') ||
+        plus && (!Number.isInteger(percent) || percent<1 || percent>100 ||
+                 source?.folder!==this.source.folder || source.name!==this.source.name) ||
         fresh && (source?.folder!==this.source.folder || source.name!==this.source.name) ||
         approved && (approved.id!==this.repair?.id || approved.receipt!==this.repair?.receipt ||
-          approved.quality!==this.quality || approved.output!==this.name || approved.profile!==this.format)){
+          approved.quality!==this.quality || approved.output!==output || approved.profile!==this.format)){
       ui.notice=ui.t('qMissing');ui.dirty=true;return
     }
     const profile=measure?'GSQ':this.profile.profile
     const args=approved?['--replace-approved',approved.id,approved.receipt,approved.output]:
-      [this.source.folder,profile,this.name]
+      [this.source.folder,profile,output]
     if(fresh)args.unshift('--fresh-measurements')
+    if(plus)args.unshift('--gsq-percent',String(percent))
     if(!measure && this.quality!=='fast')args.unshift('--quality',this.quality)
     return this.runQuant(args,profile,approved)
   }
@@ -131,7 +190,8 @@ export class Workbench {
     if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>c.id===saved.id && c.replace===saved.replace)){
       this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
     }
-    this.selectedQuality='high'
+    this.selectedQuality=saved.quality==='high_plus'?'high_plus':'high'
+    if(saved.gsq_percent)this.plusPercent=saved.gsq_percent
     this.format=saved.profile
     this.sourcePath=saved.source
     this.filename=saved.name
@@ -142,6 +202,9 @@ export class Workbench {
   runQuant(args,profile,approved){
     const ui=this.ui
     const job=this.job=this.launchQuant(args)
+    // A resumed export keeps its original name even if it predates quality suffixes.
+    const resuming=args[0]==='--resume' || args[0]==='--resume-replace'
+    this.jobOutput=profile==='GSQ'?'':resuming?this.filename:args.at(-1)
     this.jobStatus='toolWorking'
     this.detail=profile+' · '+this.sourcePath
     this.since=Date.now()
@@ -206,13 +269,14 @@ export class Workbench {
     const ui=this.ui
     if(this.editing){
       if(key.escape || key.ctrl && value==='c')this.editing=false
-      else if(key.return){this.filename=this.draft.trim();this.editing=false}
+      else if(key.return){this.filename=this.draft.trim().replace(/\.gguf$/i,'');this.editing=false}
       else if(key.backspace)this.draft=Array.from(this.draft).slice(0,-1).join('')
       else if(key.ctrl && value==='u')this.draft=''
       else if(value && !key.ctrl && !key.meta)this.draft=Array.from(this.draft+clean(value)).slice(0,128).join('')
       return true
     }
     if(this.confirming){
+      if(this.confirming==='plus'){this.plusInput(value,key);return true}
       if(this.confirming==='measure'){
         const {source,fresh}=this.measurement
         if(key.escape || key.ctrl && value==='c')this.confirming=''
@@ -273,7 +337,7 @@ export class Workbench {
         return true
       }
       if(i===this.qualityRow){
-        const modes=['fast','balanced','high']
+        const modes=['fast','balanced','high','high_plus']
         if(this.profile?.rco)this.selectedQuality=modes[next(modes,modes.indexOf(this.quality),delta)]
         return true
       }
@@ -287,7 +351,7 @@ export class Workbench {
         this.format=this.formats[next(this.formats,this.formats.indexOf(this.profile),delta)].profile
         this.detail=this.jobStatus=''
       }
-      if(i===2 && key.return){this.draft=this.name;this.editing=true}
+      if(i===2 && key.return){this.draft=baseName(this.outputName());this.editing=true}
       if(i===3 && key.return){
         if(!this.source || !this.profile){ui.notice=ui.t('qMissing');return true}
         this.measurement={source:{...this.source},fresh:false}

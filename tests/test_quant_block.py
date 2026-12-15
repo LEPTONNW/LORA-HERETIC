@@ -149,7 +149,14 @@ class BlockTests(TestCase):
     def test_window_indices_disjoint(self):
         ids = torch.arange(20).reshape(-1, 1)
         chosen, pos, seg, indices = qb.windows(ids[:14], ids[14:], ids, ids)
-        self.assertEqual(indices, [0, 4, 9, 13, 14, 19])
+        self.assertEqual(indices, [*range(14), 14, 19])
+        _, _, _, prior = qb.windows(ids[:14], ids[14:], ids, ids, legacy=True)
+        self.assertEqual(prior, [0, 4, 9, 13, 14, 19])
+        stream = qb.Streams(None, None, None, None, 65)
+        draws = [j for i in range(qb.STEPS) for j in stream.batch(i)]
+        self.assertEqual(draws, [*range(65), *range(63)])
+        self.assertEqual(len(draws)*1024, 131072)
+        self.assertEqual(len(set(draws))*1024, 66560)
         self.assertTrue(torch.equal(chosen, pos) and torch.equal(pos, seg))
 
     def test_restart_restores_residual_and_repairs_torn_layer(self):

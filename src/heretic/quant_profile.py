@@ -11,7 +11,7 @@ from dataclasses import replace
 import torch
 
 from . import quantization as q
-from .quant_block import NAMES, TRAIN, Packed, Streams, run_layer, windows
+from .quant_block import NAMES, VALID, Packed, Streams, run_layer, windows
 
 
 @torch.no_grad()
@@ -52,7 +52,7 @@ def _inputs(config, plan):
     matrix = d.read(key, "cpu")[unique]
     quant = _pack(matrix, plan[key]).decode().to(d.bf)
     scale = torch.tensor(config.hidden_size**.5, dtype=d.bf)
-    return Streams(matrix[inverse]*scale, quant[inverse]*scale, pos, seg, TRAIN), indices
+    return Streams(matrix[inverse]*scale, quant[inverse]*scale, pos, seg, len(ids)-VALID), indices
 
 
 def profile(count, profile_name, compare):

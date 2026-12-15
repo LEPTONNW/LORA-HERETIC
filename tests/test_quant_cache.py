@@ -89,7 +89,7 @@ class CaptureRetentionTests(TestCase):
         self.assertTrue(linked.exists())
         self.assertEqual((unknown / "head.safetensors").read_bytes(), b"keep")
 
-    def test_fresh_recycles_only_shared_measurements_for_this_source(self):
+    def test_fresh_permanently_deletes_only_shared_measurements_for_this_source(self):
         self.capture(self.work)
         names = {"sensitivity.json", *(f"sensitivity-{i:02}.json" for i in range(61)),
                  *(f"plan-{p}.json" for p in q.RCO)}
@@ -101,37 +101,56 @@ class CaptureRetentionTests(TestCase):
             path.write_bytes(b"old")
         other = self.old / "sensitivity.json"
         other.write_bytes(b"other")
-        trash = cache.ROOT / "mock-bin"
-        with patch.object(cache, "recycle", side_effect=lambda p: p.rename(trash)) as move:
-            self.assertEqual(cache.recycle_measurements(self.work, self.signature, q.RCO), 68)
-            self.assertEqual(cache.recycle_measurements(self.work, self.signature, q.RCO), 0)
-            move.assert_called_once()
-        self.assertEqual({p.name for p in trash.iterdir()}, names)
+        with patch("heretic.win_recycle.recycle", side_effect=AssertionError("Unexpected recycle")):
+            self.assertEqual(cache.delete_measurements(self.work, self.signature, q.RCO), 68)
+            self.assertEqual(cache.delete_measurements(self.work, self.signature, q.RCO), 0)
+        self.assertFalse(list(self.work.glob("GSQ-*")))
         self.assertFalse(any((self.work / name).exists() for name in names))
         self.assertTrue(all((self.work / name).read_bytes() == b"old" for name in keep))
         self.assertEqual(other.read_bytes(), b"other")
         self.assertTrue(cache._complete(cache._files(self.work)))
         self.assertEqual(cache._manifest(self.work), self.signature)
 
-    def test_failed_recycle_rolls_back_and_unsafe_records_never_move(self):
+    def test_failed_delete_restores_remaining_files_and_rejects_links(self):
         self.capture(self.work)
         a, b = self.work / "sensitivity-01.json", self.work / "plan-IQ2_S.json"
         a.write_bytes(b"a")
         b.write_bytes(b"b")
         before = set(self.work.iterdir())
-        with patch.object(cache, "recycle", side_effect=OSError("bin unavailable")) as move:
-            with self.assertRaisesRegex(OSError, "bin unavailable"):
-                cache.recycle_measurements(self.work, self.signature, q.RCO)
+        with patch.object(Path, "unlink", side_effect=PermissionError("in use")) as delete:
+            with self.assertRaisesRegex(PermissionError, "in use"):
+                cache.delete_measurements(self.work, self.signature, q.RCO)
             self.assertEqual(set(self.work.iterdir()), before)
             with self.assertRaises(ValueError):
-                cache.recycle_measurements(self.work, "0" * 64, q.RCO)
+                cache.delete_measurements(self.work, "0" * 64, q.RCO)
             with self.assertRaises(ValueError):
-                cache.recycle_measurements(self.work.parent, self.signature, q.RCO)
+                cache.delete_measurements(self.work.parent, self.signature, q.RCO)
             (self.old / "linked").hardlink_to(b)
             with self.assertRaises(ValueError):
-                cache.recycle_measurements(self.work, self.signature, q.RCO)
-            move.assert_called_once()
+                cache.delete_measurements(self.work, self.signature, q.RCO)
+            delete.assert_called_once()
         self.assertEqual((a.read_bytes(), b.read_bytes()), (b"a", b"b"))
+
+    def test_partial_delete_does_not_restore_stale_summary(self):
+        self.capture(self.work)
+        summary = self.work / "sensitivity.json"
+        layer = self.work / "sensitivity-03.json"
+        summary.write_bytes(b"complete")
+        layer.write_bytes(b"partial")
+        unlink = Path.unlink
+
+        def fail_on_layer(path):
+            if path.name == layer.name:
+                raise PermissionError("locked layer")
+            unlink(path)
+
+        with patch.object(Path, "unlink", fail_on_layer):
+            with self.assertRaisesRegex(PermissionError, "locked layer"):
+                cache.delete_measurements(self.work, self.signature, q.RCO)
+        self.assertFalse(summary.exists())
+        self.assertEqual(layer.read_bytes(), b"partial")
+        self.assertFalse(list(self.work.glob("GSQ-*")))
+        self.assertEqual(cache.delete_measurements(self.work, self.signature, q.RCO), 1)
 
     def fake_calibration(self):
         self.capture(self.work)
@@ -142,19 +161,18 @@ class CaptureRetentionTests(TestCase):
         scan, solve = Mock(), Mock()
         self.enterContext(patch.dict(sys.modules, iq31=SimpleNamespace(scan=scan),
                                     allocate31=SimpleNamespace(solve=solve)))
-        trash = cache.ROOT / "mock-bin"
-        move = self.enterContext(patch.object(cache, "recycle", side_effect=lambda p: p.rename(trash)))
-        return scan, solve, move
+        reset = self.enterContext(patch.object(cache, "delete_measurements", wraps=cache.delete_measurements))
+        return scan, solve, reset
 
     def test_reuse_and_fresh_calibration_have_different_effects(self):
-        scan, solve, move = self.fake_calibration()
+        scan, solve, reset = self.fake_calibration()
         summary = self.work / "sensitivity.json"
         summary.write_bytes(b"old")
         partial = self.work / "sensitivity-26.json"
         partial.write_bytes(b"old")
         q.calibrate(self.work, scan_only=True)
         scan.assert_not_called()
-        move.assert_not_called()
+        reset.assert_not_called()
 
         def measure():
             self.assertFalse(summary.exists() or partial.exists())
@@ -163,11 +181,11 @@ class CaptureRetentionTests(TestCase):
         scan.side_effect = measure
         q.calibrate(self.work, fresh=True, profile="GSQ")
         scan.assert_called_once()
-        move.assert_called_once()
+        reset.assert_called_once()
         self.assertEqual([c.args[0] for c in solve.call_args_list], list(q.RCO))
 
     def test_interrupted_fresh_job_resumes_with_its_new_layers(self):
-        scan, _, move = self.fake_calibration()
+        scan, _, reset = self.fake_calibration()
         layer = self.work / "sensitivity-00.json"
         layer.write_bytes(b"old")
         state = {}
@@ -185,7 +203,7 @@ class CaptureRetentionTests(TestCase):
             scan.side_effect = lambda: self.assertEqual(layer.read_bytes(), b"new")
             q.calibrate(self.work, fresh=True, scan_only=True)
         self.assertEqual(scan.call_count, 2)
-        move.assert_called_once()
+        reset.assert_called_once()
 
     def test_dispatch_keeps_reset_explicit(self):
         with patch.object(q, "run") as run:

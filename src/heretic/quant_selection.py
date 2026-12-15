@@ -119,24 +119,34 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     mixed = profile in RCO
     balanced = quality_mode == "balanced"
     from .quant_guard import VERSION, WEIGHTS, publish_allowed
+    from . import quant_gemma as gemma
     guarded = bool(job and job.state.get("quality_policy") == VERSION)
 
     def key_for(quality):
-        return selection_key(quality, balanced=balanced, guarded=guarded)
+        return selection_key(quality, balanced=balanced, guarded=guarded or dual)
 
     plan_file = work/f"plan-{profile}.json"
     if mixed and not current_plan(plan_file, profile, target_bpw=target_bpw):
         raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
     plan = json.loads(plan_file.read_bytes()) if mixed else None
     wide = bool(plan and plan.get("iq_formats"))
+    dual = bool(plan and plan.get("embedding_policy") == gemma.POLICY)
     plans = [("balanced" if mixed else "fixed",plan)]
     if mixed and "alternative" in plan:
         plans.append(("development",plan["alternative"]))
+    if dual:
+        plans = [("fast_" + layout["embedding_type"].lower(), layout) for _, layout in plans]
+        if reference is None:
+            # Reuse the source answer positions only. Both students still run end-to-end.
+            reference = {}
     if mixed or repair:
         capture = json.loads((d.work/"capture.json").read_bytes())
         calibration = dict(capture,cache_id=d.work.name,gsq_steps=GSQ_STEPS,
                            repair_steps=REFIT_STEPS if repair else None,
                            rco_steps=plan["rco_steps"] if mixed else None)
+        if dual:
+            calibration["fast_rco_steps_per_head"] = plan["rco_steps"]
+            calibration["rco_steps"] *= len(gemma.HEADS)
     size = plan["bytes"] if mixed else prior["size"]
     extra = (job.free_slots() if job else 0)
     streams = 0
@@ -217,14 +227,14 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         replayed = 0
         for tag, layout in plans:
             begin = time.monotonic()
-            control = bool(search and search.raw and not guarded)
+            control = bool(search and search.raw and not guarded and not dual)
             if balanced or guarded:
                 search.prepare_layout(layout["plan"])
             if guarded:
                 if "projection_floors" in state and state["projection_floors"] != search.floors:
                     raise ValueError("Projection protection settings changed")
                 state["projection_floors"] = search.floors
-                if options and options[0][3] == "fast_reference" and not search.raw:
+                if options and options[0][3] in ("fast_reference", "fast_q3_k", "fast_q4_k") and not search.raw:
                     search.reencode = set(search.schedule)
             if job and replayed < len(records):
                 from .quant_search import fingerprint
@@ -298,7 +308,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                 actual_bpw=result["actual_bpw"],types=result["types"]))
             elapsed = time.monotonic()-begin
             records[-1].update(seconds=round(elapsed,3), eligible=not control)
-            if balanced or guarded:
+            if dual:
+                records[-1]["embedding_type"] = layout["embedding_type"]
+            if balanced or guarded or dual:
                 records[-1]["selection_score"] = rank[0]
             if search:
                 from .quant_search import fingerprint
@@ -327,7 +339,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     state.update(slot=slot, tag=tag, winner=copy.deepcopy(result), digest=job.seal(handle))
                 state.pop("encoding", None)
                 job.save("selection", records=copy.deepcopy(records), solutions=search.solutions)
-            if balanced or guarded:
+            if balanced or guarded or dual:
                 print(f"GGUF · {tag} · KL P95 {selection['metrics']['kl_p95']:.6f} · score {rank[0]:.6f}", flush=True)
             print(f"GGUF · {tag} · selection KL {selection['metrics']['kl_divergence']:.6f} · "
                   f"top-1 {selection['metrics']['top1_agreement_pct']:.2f}%",flush=True)
@@ -470,15 +482,25 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         if search:
             result["plan_selection"]["search"] = search.summary()
             calibration["rco_steps"] = sum(x.get("steps",0) for x in search.runs)
+            if dual:
+                calibration["rco_steps"] += calibration["cached_plan_steps"]
             print(f"GGUF · {quality_mode} · {search.done} · {len(records)} measurements",flush=True)
         if wide:
             result["iq_formats"] = plan["iq_formats"]
             result["projection_floors"] = plan["projection_floors"]
+        if dual:
+            result["embedding_policy"] = gemma.POLICY
+            result["embedding_type"] = result["plan"]["token_embd.weight"]
+            # Every refinement keeps the winning tied matrix format.
+            result["plan_selection"]["fast_winner"] = next(
+                r["tag"] for r in records[:2] if r["embedding_type"] == result["embedding_type"])
         if guarded:
             result["projection_floors"] = search.floors
+        if guarded or dual:
             result["plan_selection"].update(order=["score_asc","kl_asc","p95_asc","top1_desc","mean_hidden_nmse_asc"],
                                            score_weights=WEIGHTS, transform="x/(1+x) except disagreement")
-            result["plan_selection"]["search"]["feedback"] = "composite selection score and layer drift"
+            if search:
+                result["plan_selection"]["search"]["feedback"] = "composite selection score and layer drift"
         if mixed or repair:
             result["calibration"] = calibration
         if mixed:

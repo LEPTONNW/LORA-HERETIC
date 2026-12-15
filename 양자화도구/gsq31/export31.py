@@ -9,6 +9,7 @@ from iq31 import *
 from native31 import EXTRA, ISOLATED, encode_xs, encoder, importance, library
 from heretic.quantization import TARGETS, RCO, MODELSIZE, MATRIXSIZE
 from heretic.quant_budget import gguf_profile, WIDE_PROFILES, check_wide_plan
+from heretic import quant_gemma as gemma
 from heretic.trial_gguf import _attach, write_base
 
 
@@ -22,6 +23,9 @@ def prepare(profile, name, target, plan=None, *, target_bpw=None):
     expected = TARGETS[profile] if target_bpw is None else target_bpw
     if plan['profile'] != profile or plan['target'] != expected:
         raise ValueError("잘못된 배분 계획입니다.")
+    if plan.get("embedding_policy") == gemma.POLICY:
+        gemma.validate(profile, plan["plan"], head=plan["embedding_type"],
+                       floors=plan["projection_floors"])
     model = Gemma4Model(cfg, gguf.LlamaFileType.MOSTLY_BF16, target, model_name=name,
                         hparams=json.loads((cfg/'config.json').read_bytes()))
     model.prepare_tensors()
@@ -41,6 +45,9 @@ def prepare(profile, name, target, plan=None, *, target_bpw=None):
         raise ValueError("Unexpected Gemma 4 tensor mapping.")
     writer.kv_data[0]['general.file_type'].value = int(getattr(gguf.LlamaFileType,'MOSTLY_'+gguf_profile(profile)))
     writer.add_string('rco.profile',profile)
+    if plan.get("embedding_policy") == gemma.POLICY:
+        writer.add_string('rco.embedding_policy', gemma.POLICY)
+        writer.add_string('rco.embedding_type', plan['embedding_type'])
     writer.add_string('gsq.source_signature',store.signature)
     writer.add_string('gsq.method','Activation-weighted lattice refinement and projection sensitivity')
     writer.add_string('rco.method','Projected assignment with exact byte-budget DP')
@@ -191,10 +198,11 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
                     torch.cuda.manual_seed(int(hashlib.sha256(orig.encode()).hexdigest()[:8],16))
                     with entry.reader() as reader:
                         reader.seek(entry.offset)
-                        if t.dtype in EXTRA:
+                        if t.dtype in EXTRA or t.dtype == Q.Q3_K:
                             write_native(file,pool,reader,*entry.shape,t.dtype,cache[tag][1])
                         else:
                             policy = (tuning.policy(orig, t.dtype.name) if tuning is not None
+                                      and not (tuning.raw and plan.get("embedding_policy") == gemma.POLICY)
                                       and t.dtype in (Q.IQ2_S, Q.IQ3_S) else None)
                             audit[key] = write_lattice(file,reader,entry,t.dtype,cache[tag],policy)
             if file.tell()-pos != t.nbytes:
@@ -251,7 +259,11 @@ def inspect(path, profile, *, target_bpw=None):
                 set(scales)!={n.removesuffix('.weight')+'.scale' for n in names}):
             raise ValueError("Invalid NVFP4 tied embedding or scale table.")
     if profile in WIDE_PROFILES and os.environ.get("HERETIC_GSQ_WIDE") == "1":
-        check_wide_plan(names, gguf=True)
+        expected = TARGETS[profile] if target_bpw is None else target_bpw
+        if gemma.enabled(profile, expected):
+            gemma.validate(profile, names, gguf=True)
+        else:
+            check_wide_plan(names, gguf=True)
     matrix_bpw = 8*matrices/MATRIXSIZE
     payload_bpw = 8*payload/elements
     actual = payload_bpw if profile in RCO else matrix_bpw

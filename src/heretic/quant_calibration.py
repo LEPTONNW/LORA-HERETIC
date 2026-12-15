@@ -19,6 +19,7 @@ from .quant_resume import _path
 RECIPE = "fineweb-mix-v1"
 LEGACY_STACK = "fineweb-stack-v2"
 PUBLIC = "fineweb-stack-v3"
+SENSITIVITY = "fineweb-stack-sensitivity-1024-v1"
 # The web and code token files have not changed since v2. Only the mix
 # assembled in memory changed, so share the existing per-source caches.
 SOURCE_VERSION = LEGACY_STACK
@@ -27,7 +28,8 @@ WEB = dict(general=80, science=48, math=32, engineering=32)
 COUNTS = dict(**WEB, multilingual=32, code=32, esc_can=4)
 EDU = {k: v*2 for k, v in WEB.items()}
 EXPANDED = dict(**EDU, kor_Hang=32, jpn_Jpan=16, cmn_Hani=16, code=64)
-LAYOUTS = {RECIPE: COUNTS, LEGACY_STACK: dict(**EXPANDED, esc_can=8), PUBLIC: EXPANDED}
+LAYOUTS = {RECIPE: COUNTS, LEGACY_STACK: dict(**EXPANDED, esc_can=8), PUBLIC: EXPANDED,
+           SENSITIVITY: {k: v*2 for k, v in EXPANDED.items()}}
 LIMIT = 200_000_000
 SEED = 314159
 # The shard has education scores but no subject labels. Require distinct terms
@@ -131,7 +133,7 @@ def _digest(ids):
     return hashlib.sha256(ids.tobytes(order="C")).hexdigest()
 
 
-def web_cache(folder, cache=CACHE, *, expanded=False):
+def web_cache(folder, cache=CACHE, *, expanded=False, sensitivity=False):
     """Cache IDs and provenance, never executable code or the original web pages."""
     from safetensors import safe_open
     from safetensors.numpy import save_file
@@ -144,6 +146,8 @@ def web_cache(folder, cache=CACHE, *, expanded=False):
     with path.open("rb") as f:
         tokenizer_id = hashlib.file_digest(f, "sha256").hexdigest()
     counts = EDU if expanded else WEB
+    if sensitivity:
+        counts = {k: LAYOUTS[SENSITIVITY][k] for k in WEB}
     base = dict(recipe=SOURCE_VERSION if expanded else RECIPE, tokenizer=tokenizer_id, dataset=DATASET, revision=REVISION,
                 shard=SHARD, license="ODC-By", topics="keyword heuristic", counts=counts)
     key = hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest()
@@ -230,12 +234,17 @@ def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
     if mode not in ("balanced", "high") or recipe not in LAYOUTS:
         raise ValueError("Invalid calibration mix mode.")
     expanded = recipe != RECIPE
-    tokenizer, web, info = web_cache(folder, cache, expanded=expanded)
+    wide = recipe == SENSITIVITY
+    if wide and mode != "high":
+        raise ValueError("Sensitivity always uses all 1,024 windows.")
+    tokenizer, web, info = web_cache(folder, cache, expanded=expanded,
+                                     **({"sensitivity":True} if wide else {}))
     layout = LAYOUTS[recipe]
     counts = {k: v // (2 if mode == "balanced" else 1) for k, v in layout.items()}
     if expanded:
         from .quant_sources import public_windows
-        public, sources = public_windows(tokenizer, info["tokenizer"], cache, mode == "balanced")
+        public, sources = public_windows(tokenizer, info["tokenizer"], cache, mode == "balanced",
+                                         **({"sensitivity":True} if wide else {}))
         if set(public) != EXPANDED.keys() - WEB.keys():
             raise ValueError("Incomplete FineWeb2 / Stack-Edu calibration.")
         web = {**web, **public}

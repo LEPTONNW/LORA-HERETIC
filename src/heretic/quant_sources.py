@@ -216,11 +216,13 @@ def _cached(source, client, cache, tokenizer, tokenizer_id):
     return ids, info
 
 
-def public_windows(tokenizer, tokenizer_id, cache, balanced):
+def public_windows(tokenizer, tokenizer_id, cache, balanced, *, sensitivity=False):
     from concurrent.futures import ThreadPoolExecutor
     groups, metadata = {}, {}
     code = []
     sources = list(_sources())
+    if sensitivity:
+        sources = [dict(s, count=s["count"] * 2) for s in sources]
     with httpx.Client(timeout=60, follow_redirects=True) as client, ThreadPoolExecutor(3) as pool:
         def load(source):
             return _cached(source, client, cache, tokenizer, tokenizer_id)

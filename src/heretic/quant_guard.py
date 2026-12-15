@@ -91,20 +91,24 @@ def publish_allowed(result, job, work, *, separate):
 def precision_floors(rows, formats, cost, allowed, cap_bytes):
     """Reserve a quarter of discretionary bytes, after all mandatory floors.
 
-    Rank one-step upgrades by reduction in measured error per byte. Buy one
+    Rank projection upgrades by reduction in measured error per byte. Buy one
     affordable upgrade per family first, then pool the remaining allowance.
     """
     minimum = allowed.argmax(axis=1)
     spare = int(cap_bytes) - sum(int(cost[i, j]) for i, j in enumerate(minimum))
     groups = defaultdict(list)
+    # Keep the IQ2_S → IQ3_S sensitivity comparison. Charge the entire
+    # upgrade from the cheapest admissible type, including on the wide grid.
+    wide = "IQ1_S" in formats
+    upper = formats.index("IQ3_S") if wide else 1
     for i, row in enumerate(rows):
         name = row["name"]
         family = next((f for f in PROJECTIONS if name.endswith(f)), None)
         if family is None or minimum[i] != 0:
             continue
-        lo, hi = formats[:2]
+        lo, hi = ("IQ2_S" if wide else formats[0]), formats[upper]
         a, b = (row["types"][k] for k in (lo, hi))
-        size = int(cost[i,1]-cost[i,0])
+        size = int(cost[i,upper]-cost[i,0])
         benefit = (.7*(a["validation"]-b["validation"]) + .3*(a["nmse"]-b["nmse"]))
         if size > 0 and benefit > 0:
             groups[family].append((-benefit*row["influence"]*row["n"]**.7/size, name, size))
@@ -115,18 +119,18 @@ def precision_floors(rows, formats, cost, allowed, cap_bytes):
         pair = min(((a,b) for a in groups[PROJECTIONS[0]] for b in groups[PROJECTIONS[1]]
                     if a[2]+b[2] <= spare), key=lambda p:p[0][0]+p[1][0], default=())
         for _, name, size in sorted(pair):
-            floors[name] = formats[1]
+            floors[name] = formats[upper]
             spent += size
     if not floors:
         for _, name, size in ordered:
             if size <= spare:
-                floors[name] = formats[1]
+                floors[name] = formats[upper]
                 spent = size
                 break
     left = spare//4 - spent
     for _, name, size in ordered:
         if name not in floors and size <= left:
-            floors[name] = formats[1]
+            floors[name] = formats[upper]
             left -= size
     if not floors:
         return floors
@@ -136,15 +140,17 @@ def precision_floors(rows, formats, cost, allowed, cap_bytes):
     deltas = cost - cost[range(len(rows)), minimum][:, None]
     unit = math.gcd(*(int(v) for v in deltas.flat))
     limit = (1 << (spare // unit + 1)) - 1
-    options = [[int(d) // unit for d, ok in zip(ds, mask) if ok and d <= spare]
+    options = [[(j, int(d) // unit) for j, (d, ok) in enumerate(zip(ds, mask)) if ok and d <= spare]
                for ds, mask in zip(deltas, allowed)]
 
     def reachable(protected):
         bits = 1
         for r, shifts in zip(rows, options):
-            expanded = 0 if r["name"] in protected else bits
-            for shift in shifts[1:]:
-                expanded |= bits << shift
+            start = upper if r["name"] in protected else 0
+            expanded = 0
+            for level, shift in shifts:
+                if level >= start:
+                    expanded |= bits << shift
             bits = expanded & limit
         return bits.bit_length()
 

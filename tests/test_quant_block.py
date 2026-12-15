@@ -82,6 +82,9 @@ class BlockTests(TestCase):
             kind = gguf.GGMLQuantizationType[name]
             width, size = gguf.GGML_QUANT_SIZES[kind]
             data = rng.integers(0, 256, (2, 3, size), dtype=np.uint8)
+            if name == "IQ1_M":
+                words = data[...,48:].view("<u2")
+                words[:] = (words & 0xfff) | np.array([0,0,0,0x3000],dtype=np.uint16)
             for offset in offsets:
                 j = offset % size
                 data[..., j:j+2].view("<f2")[:] = .125

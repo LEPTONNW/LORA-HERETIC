@@ -1,4 +1,4 @@
-"""Local text only. Training, allocation, plan selection and reporting use separate examples."""
+"""Shared capture dimensions. Evaluation stays independent of public calibration."""
 import json
 import os
 from pathlib import Path
@@ -8,9 +8,12 @@ LENGTH = 1024
 BASE_TRAIN_WINDOWS = 64
 # Only a worker resuming a pre-v3 checkpoint can request the old extra window.
 LEGACY_WINDOW = os.environ.get("HERETIC_GSQ_LEGACY_65") == "1"
-TRAIN_WINDOWS = BASE_TRAIN_WINDOWS + int(LEGACY_WINDOW)
+WIDE_CAPTURE = os.environ.get("HERETIC_GSQ_WIDE") == "1"
+if WIDE_CAPTURE and LEGACY_WINDOW:
+    raise ValueError("Conflicting GSQ capture versions.")
+TRAIN_WINDOWS = 1024 if WIDE_CAPTURE else BASE_TRAIN_WINDOWS + int(LEGACY_WINDOW)
 DEV_WINDOWS = 8
-SAMPLES_PER_WINDOW = 64
+SAMPLES_PER_WINDOW = 4 if WIDE_CAPTURE else 64
 SAMPLES = TRAIN_WINDOWS * SAMPLES_PER_WINDOW
 DEV_SAMPLES = 1024
 GSQ_STEPS = 32
@@ -220,6 +223,8 @@ def _esc_can_segment(tokenizer):
 
 def calibration(tokenizer, dev=False, *, fixed_samples=None):
     """Pack isolated segments and optionally record fixed sample indices by window."""
+    if WIDE_CAPTURE and not dev:
+        raise ValueError("Use the public sensitivity mix for the 1,024-window capture.")
     here = Path(__file__).parent
     rng = Random(SEED + int(dev))
     base_windows = DEV_WINDOWS if dev else BASE_TRAIN_WINDOWS

@@ -12,7 +12,7 @@ from collections import defaultdict
 import numpy as np
 
 from .quant_block import Packed
-from .quant_budget import ORDER
+from .quant_budget import ORDER, WIDE_ORDER, wide_grid
 
 # Ascending stored bytes, matching the mixed-profile allocator. Do not
 # change the allocator signature or invalidate an existing sensitivity run.
@@ -27,7 +27,7 @@ ROTATE = 8
 
 def neighborhoods(rows, current, excluded, profile, *, labels=None):
     """Every eligible projection participates. Balance up/down within a size class."""
-    grid = GRIDS[profile]
+    grid = WIDE_ORDER if wide_grid(profile, rows) else GRIDS[profile]
     groups = defaultdict(list)
     for row in rows:
         key = row["name"]

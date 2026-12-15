@@ -35,6 +35,29 @@ def parse_bpw(profile, raw):
 
 
 ORDER = ("IQ2_S", "IQ3_S", "Q4_0", "Q5_0", "Q8_0")
+WIDE_ORDER = (
+    "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K",
+    "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q8_0",
+)
+WIDE_PROFILES = ("IQ2_XS", "IQ2_S", "IQ2_S_M", "IQ3_XS", "IQ3_S")
+
+
+def wide_grid(profile, rows):
+    """Keep the original candidate order for resumable pre-expansion jobs."""
+    if profile not in WIDE_PROFILES or not rows or "IQ1_S" not in rows[0].get("types", {}):
+        return False
+    if any(not set(WIDE_ORDER).issubset(r["types"]) for r in rows):
+        raise ValueError("Incomplete 11-format sensitivity table")
+    return True
+
+
+def check_wide_plan(plan, *, gguf=False):
+    head = "token_embd.weight" if gguf else "model.language_model.embed_tokens.weight"
+    if plan.get(head) != "Q8_0" or not set(plan.values()).issubset(WIDE_ORDER):
+        raise ValueError("Expected the 11-format IQ grid and Q8_0 tied embedding")
+
+
+
 _PROJECTIONS = {
     "ffn_down": "mlp.down_proj", "ffn_gate": "mlp.gate_proj", "ffn_up": "mlp.up_proj",
     "attn_k": "self_attn.k_proj", "attn_q": "self_attn.q_proj",
@@ -57,7 +80,7 @@ def gguf_profile(profile):
     return "IQ2_S" if profile == "IQ2_S_M" else profile
 
 
-def iq2_floors(*, gguf=False):
+def iq2_floors(*, gguf=False, wide=False):
     floors = {}
     for layer in range(52, 60):
         for key, path in _PROJECTIONS.items():
@@ -67,13 +90,15 @@ def iq2_floors(*, gguf=False):
                 continue  # The reference leaves this one at IQ2_S.
             name = (f"blk.{layer}.{key}.weight" if gguf
                     else f"model.language_model.layers.{layer}.{path}.weight")
-            floors[name] = "Q5_0" if key in _Q5.get(layer, ()) else "IQ3_S"
+            high = "Q8_0" if wide else "Q5_0"
+            floors[name] = high if key in _Q5.get(layer, ()) else "IQ3_S"
     return floors
 
 
-def check_iq2_plan(plan, *, gguf=False):
-    floors = iq2_floors(gguf=gguf)
+def check_iq2_plan(plan, *, gguf=False, wide=False):
+    floors = iq2_floors(gguf=gguf, wide=wide)
+    order = WIDE_ORDER if wide else ORDER
     for key, minimum in floors.items():
-        if plan.get(key) not in ORDER[ORDER.index(minimum):]:
+        if plan.get(key) not in order[order.index(minimum):]:
             raise ValueError(f"IQ2_S_M minimum precision mismatch: {key} requires {minimum} or higher.")
     return floors

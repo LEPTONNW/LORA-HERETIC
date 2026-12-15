@@ -16,7 +16,8 @@ from .quant_gumbel import SEED, CodeSearch, Transfers, storage
 from .quant_memory import MIB, run_bounded
 
 # GGML block layout. Q4_K's minimum and scale must move together.
-SCALES = {"IQ2_XS": (0,), "IQ2_S": (0,), "IQ3_XXS": (0,), "IQ3_S": (0,),
+SCALES = {"IQ1_S": (0,), "IQ1_M": (), "IQ2_XXS": (0,), "Q2_K": (-4,-2), "IQ4_XS": (0,),
+          "IQ2_XS": (0,), "IQ2_S": (0,), "IQ3_XXS": (0,), "IQ3_S": (0,),
           "Q4_0": (0,), "Q5_0": (0,), "Q8_0": (0,), "Q4_K": (0, 2), "Q6_K": (-2,)}
 NAMES = {"q": "self_attn.q_proj.weight", "k": "self_attn.k_proj.weight",
          "v": "self_attn.v_proj.weight", "o": "self_attn.o_proj.weight",
@@ -55,6 +56,16 @@ class Packed:
         if tuple(gain.shape) != self.data.shape[:2]:
             raise ValueError("GGML scale count mismatch")
         data = self.data.copy()
+        if self.kind.name == "IQ1_M":
+            # The high nibble of each of four words carries part of one FP16 scale.
+            words = data[...,48:56].view("<u2")
+            shift = np.array([12,8,4,0],dtype=np.uint16)
+            bits = np.bitwise_or.reduce((words & 0xf000) >> shift,axis=-1)
+            scale = bits.view("<f2").astype(np.float32) * gain.detach().cpu().numpy()
+            adjusted = scale.astype("<f2")
+            if not np.isfinite(adjusted).all():
+                raise ValueError("Non-finite IQ1_M scale")
+            words[:] = (words & 0xfff) | ((adjusted.view("<u2")[...,None] << shift) & 0xf000)
         for offset in SCALES[self.kind.name]:
             j = offset % data.shape[-1]
             scale = data[..., j:j+2].view("<f2")[..., 0]

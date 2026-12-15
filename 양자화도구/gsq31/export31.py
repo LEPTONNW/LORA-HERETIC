@@ -3,11 +3,12 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import shutil
+import os
 
 from iq31 import *
-from native31 import EXTRA, encode_xs, encoder, importance, library
+from native31 import EXTRA, ISOLATED, encode_xs, encoder, importance, library
 from heretic.quantization import TARGETS, RCO, MODELSIZE, MATRIXSIZE
-from heretic.quant_budget import gguf_profile
+from heretic.quant_budget import gguf_profile, WIDE_PROFILES, check_wide_plan
 from heretic.trial_gguf import _attach, write_base
 
 
@@ -65,7 +66,7 @@ def prepare(profile, name, target, plan=None, *, target_bpw=None):
 
 def write_native(file, pool, reader, rows, cols, kind, h):
     weights = importance(h)
-    if kind in (Q.IQ2_XS, Q.IQ3_XXS):
+    if kind in ISOLATED:
         for start in range(0, rows, 1024):
             count = min(1024, rows-start)
             buf = reader.read(count*cols*2)
@@ -220,6 +221,7 @@ def inspect(path, profile, *, target_bpw=None):
                 or reader.fields["rco.profile"].contents() != profile):
             raise ValueError(f"{profile} GGUF profile mismatch")
     types = Counter()
+    weights = Counter()
     layers = [0]*61
     matrices = payload = elements = 0
     names = {}
@@ -237,6 +239,7 @@ def inspect(path, profile, *, target_bpw=None):
         if kind != Q.F32:
             matrices += int(t.n_bytes)
             names[t.name] = kind.name
+            weights[kind.name] += int(t.n_elements)
         idx = int(t.name.split('.')[1]) if t.name.startswith("blk.") else 60
         layers[idx] += int(t.n_bytes)
         if t.name == 'token_embd.weight':
@@ -247,6 +250,8 @@ def inspect(path, profile, *, target_bpw=None):
         if (types['NVFP4'] != 411 or scales.get('token_embd.scale')!=1 or
                 set(scales)!={n.removesuffix('.weight')+'.scale' for n in names}):
             raise ValueError("Invalid NVFP4 tied embedding or scale table.")
+    if profile in WIDE_PROFILES and os.environ.get("HERETIC_GSQ_WIDE") == "1":
+        check_wide_plan(names, gguf=True)
     matrix_bpw = 8*matrices/MATRIXSIZE
     payload_bpw = 8*payload/elements
     actual = payload_bpw if profile in RCO else matrix_bpw
@@ -258,6 +263,8 @@ def inspect(path, profile, *, target_bpw=None):
     return dict(gguf_profile=gguf_profile(profile),target_bpw=target,actual_bpw=actual,
                 matrix_bpw=matrix_bpw,payload_bpw=payload_bpw,
                 file_bpw=8*size/elements,types=dict(types),plan=names,
+                matrix_elements_by_type=dict(weights),
+                weight_share_pct={k: 100*v/MATRIXSIZE for k,v in weights.items()},
                 layer_bytes=layers,lookup=lookup)
 
 

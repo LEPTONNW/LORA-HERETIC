@@ -10,9 +10,10 @@ import numpy as np
 import torch
 
 # (candidate count INCLUDING the incumbent, scalar weights per code)
-SPECS = {"IQ2_XS": (4, 8), "IQ2_S": (4, 8), "IQ3_XXS": (5, 4), "IQ3_S": (5, 4),
+SPECS = {"IQ1_S": (4,8), "IQ1_M": (4,8), "IQ2_XXS": (4,8), "Q2_K": (4,1), "IQ4_XS": (5,1),
+         "IQ2_XS": (4, 8), "IQ2_S": (4, 8), "IQ3_XXS": (5, 4), "IQ3_S": (5, 4),
          "Q4_0": (5, 1), "Q4_K": (5, 1), "Q5_0": (6, 1), "Q6_K": (6, 1), "Q8_0": (6, 1)}
-_LEVELS = {"Q4_0": 16, "Q4_K": 16, "Q5_0": 32, "Q6_K": 64, "Q8_0": 256}
+_LEVELS = {"Q2_K": 4, "IQ4_XS": 16, "Q4_0": 16, "Q4_K": 16, "Q5_0": 32, "Q6_K": 64, "Q8_0": 256}
 
 
 def _unbits(data, bits, stride):
@@ -30,6 +31,19 @@ def _bits(values, bits, stride):
 
 def read_ids(data, kind):
     """Indices in forward weight order, one row per GGML block."""
+    if kind == "IQ1_S":
+        flags = data[:,34:50].view("<u2")
+        high = (flags[:,:,None] >> np.array([0,3,6,9],dtype=np.uint16)) & 7
+        return data[:,2:34].astype(np.uint16) | (high.reshape(len(data),32) << 8)
+    if kind == "IQ1_M":
+        high = _unbits(data[:,32:48],4,1).astype(np.uint16) & 7
+        return data[:,:32].astype(np.uint16) | (high << 8)
+    if kind == "IQ2_XXS":
+        return data[:,2:].reshape(-1,8,8)[:,:,:4].reshape(len(data),32)
+    if kind == "Q2_K":
+        return _unbits(data[:,16:80],2,32)
+    if kind == "IQ4_XS":
+        return _unbits(data[:,8:],4,16)
     if kind == "IQ2_XS":
         return data[:, 2:66].view("<u2") & 511
     if kind == "IQ2_S":
@@ -53,7 +67,21 @@ def read_ids(data, kind):
 
 def write_ids(data, kind, ids):
     """Keep IQ signs, subscales, K minima and all other non-index fields intact."""
-    if kind == "IQ2_XS":
+    if kind == "IQ1_S":
+        data[:,2:34] = ids & 255
+        flags = data[:,34:50].view("<u2")
+        high = (ids >> 8).reshape(-1,8,4) << np.array([0,3,6,9],dtype=np.uint16)
+        flags[:] = (flags & 0xf000) | np.bitwise_or.reduce(high,axis=2)
+    elif kind == "IQ1_M":
+        data[:,:32] = ids & 255
+        data[:,32:48] = (data[:,32:48] & 0x88) | _bits(ids >> 8,4,1)
+    elif kind == "IQ2_XXS":
+        data[:,2:].reshape(-1,8,8)[:,:,:4] = ids.reshape(-1,8,4)
+    elif kind == "Q2_K":
+        data[:,16:80] = _bits(ids,2,32)
+    elif kind == "IQ4_XS":
+        data[:,8:] = _bits(ids,4,16)
+    elif kind == "IQ2_XS":
         fields = data[:, 2:66].view("<u2")
         fields[:] = (fields & 0xfe00) | ids
     elif kind == "IQ2_S":
@@ -88,6 +116,9 @@ def neighbors(kind):
         n = _LEVELS[kind]
         ids = np.arange(n, dtype=np.int32)
         # Nearest distinct legal values, even at an end of the grid.
+        if kind == "IQ4_XS":
+            import gguf
+            ids = np.asarray(gguf.quants.IQ4_NL.kvalues,dtype=np.int32)
         order = np.abs(ids[:, None] - ids).argsort(axis=1, kind="stable")[:, :count]
         return order.astype(np.uint8)
     import gguf

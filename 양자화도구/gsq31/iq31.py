@@ -1,5 +1,9 @@
 from nv31 import *
 from quality_data31 import SAMPLES, SAMPLES_PER_WINDOW, DEV_SAMPLES, GSQ_STEPS, SEED
+if SAMPLES == 4096 and SAMPLES_PER_WINDOW == 4:
+    # Aggregate 16 consecutive windows per RCO loss bin. Both passes use all
+    # 4,096 activation samples without multiplying the optimizer's memory by 16.
+    SAMPLES_PER_WINDOW = 64
 from native31 import EXTRA, candidate
 Q=gguf.GGMLQuantizationType
 def imp_x(a,g):

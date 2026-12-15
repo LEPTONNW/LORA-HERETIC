@@ -121,7 +121,7 @@ To keep the ARA changes, open **5 Quantize** and **choose the merged model you j
 
 ### GSQ and RCO quantization charts
 
-The charts show the earlier training schedule. For current token counts and optimization steps, see the mode descriptions on this page.
+For new exports, Balanced processes **133,120 tokens in 33 steps** per selected layer. HQ processes **266,240 tokens in 65 steps** per layer. Resumed jobs keep their original schedule.
 
 <p align="center">
   <a href="docs/images/gsq-rco/en/full.png"><img src="docs/images/gsq-rco/en/card.svg" width="48%" alt="Open the full GSQ and RCO quantization comparison in English"></a>

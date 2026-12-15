@@ -561,7 +561,7 @@ test('measurement popup lists only applicable steps and maps localized mouse tar
           .map(line=>line.props.data.spans.map(s=>s.text).join(''))
         const text=lines.join('\n')
         for(const key of ['qMeasured','qContinue',step,'qNextSave','qNextKeys','qMode_'+quality,
-                          quality==='high_plus'?'qUltraWarning':'qTimeWarning']){
+                          {balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]||'qTimeWarning']){
           assert.ok(text.includes(ui.t(key)),[language,quality,columns,key].join(' '))
         }
         assert.equal(text.includes(ui.t('qNextPlus')),quality==='high_plus')

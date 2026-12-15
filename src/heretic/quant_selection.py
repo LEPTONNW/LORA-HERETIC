@@ -128,8 +128,19 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                            rco_steps=plan["rco_steps"] if mixed else None)
     size = plan["bytes"] if mixed else prior["size"]
     extra = (job.free_slots() if job else 0)
-    if shutil.disk_usage(work).free + extra < 2*size + (2*2**30 if job else 256*2**20):
-        raise OSError("후보 비교와 저장에 GGUF 두 개 분량의 임시 여유 공간이 필요합니다.")
+    streams = 0
+    if job and job.state.get("joint_calibration") and not job.state.get("joint_finished"):
+        from .quant_block import VALID
+        data = job.state["joint_calibration"]
+        # Two alternating checkpoints, each with teacher and student BF16 streams.
+        positions = data["tokens"] + VALID * data["tokens_per_window"]
+        hidden = int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][1])
+        streams = 2 * 2 * 2 * positions * hidden
+        extra += sum(path.stat().st_size for slot in ("stream0.bin", "stream1.bin")
+                     if (path := job.path(slot)).exists())
+    needed = 2*size + streams + (2*2**30 if job else 256*2**20)
+    if shutil.disk_usage(work).free + extra < needed:
+        raise OSError(f"GGUF 후보와 체크포인트 저장에 {(needed-extra)/2**30:.2f} GiB의 여유 공간이 필요합니다.")
 
     search = None
     if quality_mode != "fast":
@@ -140,8 +151,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         # their own updated table. Never reuse a historical allocation by name.
         source = work if repair else d.work
         rows = json.loads((source / "sensitivity.json").read_bytes())
+        # Old resume records predate the per-job time target.
+        seconds = job.state.get("search_seconds", (3 if balanced else 8)*3600) if job else None
         search = Search(quality_mode, started if started is not None else time.monotonic(),
-                        rows, plan, allocate31.solve)
+                        rows, plan, allocate31.solve, seconds=seconds)
         if group_source is not None:
             from .quant_groups import partition, verify_payload
 

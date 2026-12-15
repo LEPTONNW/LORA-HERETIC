@@ -13,10 +13,10 @@ from .quant_rco import transport as transport
 # Soft limits include calibration. Never abort an export or publish a partial file.
 MODES = {
     # Seven allocation candidates and one selective block refinement.
-    "balanced": dict(seconds=10800, reserve=600, block_reserve=1800,
+    "balanced": dict(seconds=5*3600, reserve=600, block_reserve=1800,
                      choices=(6, 5, 4, 4), steps=(96, 64, 32, 16),
                      proposals=7, iterations=96, feedback=24, blocks=6),
-    "high": dict(seconds=28800, reserve=1500, block_reserve=2700, kl_reserve=10800, choices=8, steps=(256, 128, 64, 32),
+    "high": dict(seconds=10*3600, reserve=1500, block_reserve=2700, kl_reserve=10800, choices=8, steps=(256, 128, 64, 32),
                  proposals=14, iterations=120, feedback=24),
 }
 
@@ -93,8 +93,10 @@ def fingerprint(plan):
 
 
 class Search:
-    def __init__(self, mode, started, rows, plan, solve, *, clock=time.monotonic):
+    def __init__(self, mode, started, rows, plan, solve, *, clock=time.monotonic, seconds=None):
         self.mode, self.config = mode, MODES[mode]
+        if seconds is not None:
+            self.config = dict(self.config, seconds=seconds)
         self.started, self.clock = started, clock
         self.cutoff = (started + self.config["seconds"] - self.config["reserve"]
                        - self.config.get("block_reserve", 0) - self.config.get("kl_reserve", 0))

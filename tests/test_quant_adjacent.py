@@ -8,12 +8,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
 
 from heretic import quant_adjacent as adj, quant_kl as kl, quant_resume as resume
+from heretic import quant_calibration as cal
 from heretic.quant_budget import iq2_floors
 
 
@@ -56,7 +57,26 @@ class AdjacentTests(TestCase):
         from heretic.quant_groups import GROUPS
         self._check_switch({str(i):GROUPS[i%4] for i in range(24)})
 
-    def _check_switch(self, groups):
+    def test_full_mix_including_resume_with_expired_soft_deadline(self):
+        self._check_switch(None, full=True)
+
+    def test_doubled_kl_mix_including_resume(self):
+        self._check_switch(None, full=True, recipe=cal.PUBLIC)
+        self._check_switch(None, full=True, recipe=cal.LEGACY_STACK)
+
+    def test_streamed_head_kl_multiple_rows_and_vocabulary_tiles(self):
+        torch.manual_seed(42)
+        x = torch.randn(129, 7, requires_grad=True)
+        w = torch.randn(31, 7)
+        ref = torch.randn(129, 31).log_softmax(-1)
+        q = kl._logits(x, w, 3.).log_softmax(-1)
+        loss = (ref.exp() * (ref - q)).sum(-1).mean()
+        grad, = torch.autograd.grad(loss, x)
+        actual, dx = kl.kl_adjoint(x.detach(), w, 3., ref, chunk=11)
+        self.assertAlmostEqual(actual, float(loss.detach()), places=5)
+        torch.testing.assert_close(dx, grad)
+
+    def _check_switch(self, groups, full=False, recipe=cal.RECIPE):
         grid = adj.GRIDS["IQ2_S"]
         rows = [row(str(i), i, grid) for i in range(len(groups) if groups else 12)]
         current = {r["name"]: grid[i%3] for i,r in enumerate(rows)}
@@ -65,6 +85,11 @@ class AdjacentTests(TestCase):
         reader = NS(names={k:k for k in current}, tensors=tensors)
         calls = []
         encodes = []
+        inputs = []
+        count = {cal.RECIPE:260, cal.LEGACY_STACK:520, cal.PUBLIC:512}[recipe]
+        info = dict(recipe=recipe, mode="high", seed=cal.SEED, tokens_per_window=1024,
+                    windows=cal.LAYOUTS[recipe], tokens=count*1024, sha256="digest")
+        schedule = cal.kl_schedule(info, kl.STEPS)
         def spec(k, fmt):
             return NS(name=fmt), (1,256), 256, sizes[fmt], sizes[fmt]
 
@@ -73,8 +98,14 @@ class AdjacentTests(TestCase):
             return kl.Packed(np.zeros((1,1,sizes[fmt]), np.uint8), NS(name=fmt), (1,256), 256)
 
         class Model:
-            def __init__(self, reader, options):
+            def __init__(self, reader, options, training=None, stride=16):
                 self.info, self.keys, self.alternatives = {}, list(options), options
+                self.training, self.stride = training, stride
+            def prepare_batch(self, indices):
+                if self.training != ("mixed",):
+                    raise AssertionError("missing training windows")
+                inputs.append(indices)
+                return dict(windows=indices, tokens=len(indices)*1024, positions=len(indices)*1024//self.stride)
             def score(self, choice):
                 return 10.-float(sum(choice))/100
             def __call__(self, choice):
@@ -92,7 +123,11 @@ class AdjacentTests(TestCase):
                 return self.score(choice), -torch.ones(len(choice))
 
         def run(job):
-            return kl._adjacent(reader, rows, current, set(), "IQ2_S", job, math.inf, groups=groups)
+            deadline = math.inf
+            if full and job:
+                deadline = 0
+                job.kl_data = ("mixed",)
+            return kl._adjacent(reader, rows, current, set(), "IQ2_S", job, deadline, groups=groups)
         with (TemporaryDirectory() as tmp, patch.object(resume, "HOME", Path(tmp).resolve()/"jobs"),
               patch.object(adj,"spec",spec), patch.object(kl,"ModelKL",Model),
               patch.object(kl,"_option",encode), redirect_stdout(StringIO())):
@@ -107,6 +142,8 @@ class AdjacentTests(TestCase):
             calls.clear()
             encodes.clear()
             job = resume.Job("a"*32, ["--quality","high"])
+            if full:
+                job.state.update(kl_recipe=info["recipe"], kl_calibration=info)
             job.bind("models","IQ2_S","test","sig","tok",Path(tmp),"alloc",None)
             save = job.save
             def cancel(stage, **kw):
@@ -116,12 +153,30 @@ class AdjacentTests(TestCase):
             with patch.object(job,"save",cancel), self.assertRaises(KeyboardInterrupt):
                 run(job)
             self.assertEqual(len(calls),22)
+            if full:
+                self.assertEqual(inputs, schedule["batches"][:11])
+                invalid = resume.Job(job.key)
+                invalid.state["kl_adjacent"]["schedule"]["batches"].reverse()
+                with self.assertRaisesRegex(ValueError, "schedule differs"):
+                    run(invalid)
             job = resume.Job(job.key)
             actual, overrides, report = run(job)
             self.assertEqual(actual,expected)
             self.assertEqual(set(chosen),set(overrides))
             self.assertEqual(calls,trace)
             self.assertEqual(report["finalists"],all_info["finalists"])
+            if full:
+                self.assertEqual(inputs, schedule["batches"]+[schedule["comparison"]])
+                self.assertEqual(report["unique_train_tokens"],info["tokens"])
+                self.assertEqual(report["sampled_train_tokens"],info["tokens"]*2)
+                self.assertEqual(report["positions"],count*64)
+                self.assertEqual(report["comparison"]["positions"],len(cal.LAYOUTS[recipe])*64)
+                self.assertEqual(sorted(report["windows"]),list(range(count)))
+                inputs.clear()
+                _, again, resumed_report = run(resume.Job(job.key))
+                self.assertEqual(inputs,[schedule["comparison"]])
+                self.assertEqual(resumed_report,report)
+                del again
             self.assertEqual([t["step"] for t in report["history"]], list(range(1,33)))
             self.assertEqual([t["neighborhood"] for t in report["history"]], ([1]*8+[2]*8)*2)
             self.assertEqual(len(encodes),len(set(encodes)))
@@ -134,6 +189,59 @@ class AdjacentTests(TestCase):
                 run(resume.Job(job.key))
 
     def test_real_gemma_layer_all_seven_kl_gates(self):
+        self._check_gradients(1)
+
+    def test_split_kl_with_uneven_last_pass(self):
+        self._check_gradients(5)
+
+    def test_reference_refreshes_and_respects_segment_boundaries(self):
+        from transformers.models.gemma4 import modeling_gemma4 as gm
+        from heretic import quant_repair as repair
+        if __package__:
+            from .test_quant_block import miniature
+        else:
+            from test_quant_block import miniature
+
+        torch.manual_seed(4)
+        cfg = miniature()
+        cfg.num_hidden_layers = 1
+        cfg.layer_types = cfg.layer_types[:1]
+        state = gm.Gemma4TextDecoderLayer(cfg, 0).eval().state_dict()
+        prefix = "model.layers.0."
+        weights = {prefix+k: v for k, v in state.items()}
+        d = NS(bf=torch.float32, dev="cpu", pre="model.", cfg=MagicMock(),
+               hdr={k: {"shape": v.shape} for k, v in weights.items()},
+               paths=lambda i: {k:prefix+k for k in state},
+               read=lambda k: weights[k] if k in weights else torch.ones(128))
+        head = torch.randn(41,128)*.1
+        tensors = {k:NS(data=v, n_elements=v.numel(), tensor_type=None) for k,v in weights.items()}
+        reader = NS(pair=lambda *a, **kw: (head, head.clone()),
+                    names={k:k for k in weights}, tensors=tensors)
+        key = prefix+"mlp.down_proj.weight"
+        alt = {key: NS(data=weights[key]+.01, kind=None)}
+        ids = np.arange(5*16).reshape(5,16) % 41
+        pos = np.tile(np.arange(16)%8, (5,1))
+        seg = np.tile(np.arange(16)//8, (5,1))
+        ids[1,8:] = ids[0,8:]
+        # Use a synthetic config and layer, with no filesystem model reads.
+        d.json = NS(loads=lambda _: {"text_config": {}})
+        with (patch.dict(sys.modules, dense31=d, capture_dense31=gm),
+              patch.object(gm, "Gemma4TextConfig", return_value=cfg),
+              patch.object(repair, "_unpack", side_effect=lambda data,*a,**kw:data),
+              redirect_stdout(StringIO())):
+            model = kl.ModelKL(reader, alt, (ids, pos, seg), stride=4)
+            meta = model.prepare_batch([0,1,2])
+            self.assertEqual(meta, dict(windows=[0,1,2], tokens=48, positions=12))
+            ref = model.ref.clone().reshape(3,4,-1)
+            torch.testing.assert_close(ref[0,2:],ref[1,2:])
+            self.assertLess(abs(model.score([0])), 1.e-6)
+            self.assertTrue(torch.isfinite(model([1])[1]).all())
+            model.prepare_batch([3,4])
+            self.assertEqual(model.ref.shape, (8,41))
+            self.assertFalse(torch.equal(model.ref, ref[0:2].reshape(8,41)))
+            self.assertLess(abs(model.score([0])), 1.e-6)
+
+    def _check_gradients(self, batch):
         from transformers.models.gemma4 import modeling_gemma4 as gm
         from heretic import quant_block as qb, quant_repair as repair
         if __package__:
@@ -156,13 +264,18 @@ class AdjacentTests(TestCase):
         m.keys = {k:i for i,k in enumerate(keys)}
         m.reader = NS(names={k:k for k in state},tensors=tensors)
         m.alternatives = alternatives
-        m.x = torch.randn(1,8,128)
-        m.pos = torch.arange(8)[None]
+        if batch > 1:
+            m.training = ("mixed",)
+        m.x = torch.randn(batch,8,128)
+        m.pos = torch.arange(8)[None].repeat(batch, 1)
         m.used = torch.ones_like(m.pos,dtype=torch.bool)
         m.norm = torch.nn.LayerNorm(128)
         m.cap, m.head = 5., torch.randn(31,128)
-        m.ref = torch.randn(8,31).log_softmax(-1)
-        m.mask = torch.zeros(1,1,8,8)
+        m.ref = torch.randn(8*batch,31).log_softmax(-1)
+        m.mask = torch.zeros(batch,1,8,8)
+        if batch > 1:
+            m.pos[-1,4:] -= 4
+            m.mask[-1,0,4:,:4] = -1.e9
         kind = cfg.layer_types[0]
         angles = gm.Gemma4TextRotaryEmbedding(cfg,device=m.device)(m.mask,m.pos,kind)
         m.angles = {kind:angles}

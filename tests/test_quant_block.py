@@ -218,11 +218,11 @@ class BlockTests(TestCase):
             def simulate(config,i,state,packed,rows,device,**kwargs):
                 if selected:
                     self.assertEqual(i, 1)
-                    self.assertEqual(kwargs["steps"],33 if mixed else qb.BALANCED_STEPS)
+                    self.assertEqual(kwargs["steps"],64 if mixed else qb.BALANCED_STEPS)
                 if mixed:
-                    self.assertEqual(kwargs["steps"],33 if selected else 65)
+                    self.assertEqual(kwargs["steps"],64 if selected else 128)
                     self.assertTrue(rows.single_pass)
-                    self.assertEqual(rows.train,130 if selected else 260)
+                    self.assertEqual(rows.train,256 if selected else 512)
                 calls.append(i)
                 self.assertEqual(float(rows.student.mean()), i+0.)
                 if len(calls) == 2:
@@ -240,7 +240,7 @@ class BlockTests(TestCase):
                   patch.object(qb,"run_layer",simulate)):
                 job = qr.Job("d"*32, ["--quality","balanced" if selected else "high"])
                 if mixed:
-                    n = 130 if selected else 260
+                    n = 256 if selected else 512
                     job.joint_data = [np.zeros((n,8), dtype=np.int32) for _ in range(3)]
                     job.state.update(joint_recipe="test", joint_calibration=dict(
                         mode=job.state["args"][1], recipe="test", tokens=n*8, windows={"test":n}))
@@ -253,7 +253,7 @@ class BlockTests(TestCase):
                 result = qb.refine_blocks(out, parent=parent, job=resumed, selected=selected)
                 if mixed:
                     self.assertEqual(result["processed_train_tokens"], n*8)
-                    self.assertEqual(result["last_accumulation"], 2 if selected else 4)
+                    self.assertEqual(result["last_accumulation"], 4)
                     self.assertEqual(result["validation_indices"], [4,5])
                 if selected:
                     self.assertEqual(result["selected_layers"], [1])

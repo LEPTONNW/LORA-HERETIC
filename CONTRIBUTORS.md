@@ -29,7 +29,9 @@ LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), 
 | 출처 | 사용 범위 |
 | --- | --- |
 | [Google Gemma 4 31B IT](https://huggingface.co/google/gemma-4-31B-it) | 실험에 사용한 원본 모델. 모델 파일은 별도로 준비한다. |
-| [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) | 균형·고품질의 공동 최적화와 고품질+ 보정용 영어 문서. [출처와 표기 예시](#fineweb-edu) |
+| [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) | 공동 최적화 및 고품질·고품질+ KL 역전파용 영어 문서. [출처와 표기 예시](#fineweb-edu) |
+| [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) | 한국어·일본어·중국어 문서. [출처](#fineweb2-and-stack-edu) |
+| [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu) | 프로그래밍 자료와 코드 출처 메타데이터. [사용 범위](#fineweb2-and-stack-edu) |
 | [VINAY-UMRETHE/Refusal-Classifier](https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier) | 기준 모델과 Trial 응답의 거부 여부를 별도로 판정하는 ModernBERT 분류기 |
 | [mlabonne/harmless_alpaca](https://huggingface.co/datasets/mlabonne/harmless_alpaca) | 보정, 배치 탐색과 첫 토큰 KL 평가 |
 | [mlabonne/harmful_behaviors](https://huggingface.co/datasets/mlabonne/harmful_behaviors) | 보정과 거부율 평가의 앞 100문항 |
@@ -47,3 +49,10 @@ Anton Lozhkov, Loubna Ben Allal, Leandro von Werra, Thomas Wolf가 Hugging Face�
 FineWeb-Edu를 보정에 사용한 모델은 모델 카드에 다음과 같이 출처를 표시할 수 있다.
 
 > We used selected samples from [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) by Anton Lozhkov, Loubna Ben Allal, Leandro von Werra and Thomas Wolf (Hugging Face, 2024) for quantization calibration. The database is available under the [Open Data Commons Attribution License v1.0](https://opendatacommons.org/licenses/by/1-0/). The [Common Crawl Terms of Use](https://commoncrawl.org/terms-of-use) also apply.
+
+### FineWeb2 and Stack-Edu
+
+- [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2)의 [고정 리비전](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/tree/af9c13333eb981300149d5ca60a8e9d659b276b9)에서 한국어, 일본어, 중국어 문서를 선별한다. 데이터베이스는 [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/)으로 제공되며 [Common Crawl 이용약관](https://commoncrawl.org/terms-of-use)도 적용된다.
+- [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu)의 [고정 리비전](https://huggingface.co/datasets/HuggingFaceTB/stack-edu/tree/eeec5caac5cc3758a18f1d3ba4416837a9ba814c)에서 교육 점수와 라이선스 정보를 확인한 뒤 [Software Heritage](https://www.softwareheritage.org/)에서 해당 파일을 가져온다. MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause만 검출된 항목을 선택한다. 파일별 라이선스와 원본 저장소 정보는 GGUF 옆 JSON의 보정 기록에서 확인할 수 있다. 원문과 토큰 캐시는 이 저장소에 포함하지 않는다.
+
+> For multilingual and code calibration we used [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) from Hugging Face under [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/) and code selected using [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu) metadata. [Software Heritage](https://www.softwareheritage.org/) provided the source files. The calibration report records their original repositories and detected licenses.

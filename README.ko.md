@@ -123,7 +123,7 @@ Trial을 적용한 모델로 GGUF를 만들려면 **`5 양자화`에서 방금 �
 
 ### GSQ · RCO 양자화 비교표
 
-새 작업에서 균형은 선택한 6개 층에 **층당 133,120토큰과 33단계**를, 고품질은 전체 60개 층에 **층당 266,240토큰과 65단계**를 적용합니다. 재개한 작업은 처음 설정한 학습량을 유지합니다.
+새 작업에서 균형은 선택한 6개 층에 **층당 262,144토큰과 64단계**를, 고품질은 전체 60개 층에 **층당 524,288토큰과 128단계**를 적용합니다. 작업을 재개하면 처음 사용한 데이터와 학습량을 유지합니다. [고품질 모드 변경점 보기](docs/images/gsq-rco/ko/hq-changes.png)
 
 <p align="center">
   <a href="docs/images/gsq-rco/ko/full.png"><img src="docs/images/gsq-rco/ko/card.svg" width="48%" alt="GSQ · RCO 양자화 비교표 한국어판 전체 보기"></a>
@@ -154,23 +154,25 @@ LORA HERETIC은 [GSQ](https://arxiv.org/html/2604.18556v3)와 [RCO](https://arxi
 | 모드 | 목표 시간 | IQ 보정 | 배정과 평가 |
 | --- | --- | --- | --- |
 | **빠르게** (기본) | 20~40분 | 코드 2개, 32회 탐색 후 스케일 보정 | 기존 배정과 최대 2개 후보 비교 |
-| **균형** | 2~3시간 목표 | 코드 4~6개, 16~96회 공동 최적화 | 배정 후보 최대 7개와 층별 보정 후보 1개 |
-| **고품질** | 8시간 목표, 초과 가능 | 코드 8개, 32~256회 공동 최적화 | 저장 후보 최대 16개 |
+| **균형** | 5시간 목표 | 코드 4~6개, 16~96회 공동 최적화 | 배정 후보 최대 7개와 층별 보정 후보 1개 |
+| **고품질** | 10시간 목표, 초과 가능 | 코드 8개, 32~256회 공동 최적화 | 저장 후보 최대 16개 |
 | **고품질+** | 선택한 비율에 따라 달라짐 | 고품질 배정과 추가 블록 학습 | 층당 335,544,320토큰의 1~100% |
 
 IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S, Q4_K_M에서 모드를 선택합니다. 코드와 스케일 공동 최적화는 **IQ2_S·IQ3_S 텐서**에만 적용됩니다. Q4_K_M은 Q4_K와 Q6_K를 배정합니다. 고정 형식은 기존 인코더를 유지합니다. 민감도 측정은 모드에 공통이며 실제 내보내기와 승인한 재양자화에서 추가 최적화를 진행합니다.
 
-**균형**은 실제로 배정된 IQ 형식의 민감도로 행렬별 학습 순위를 정합니다. RCO는 처음에 최대 96회, 피드백 회차마다 최대 24회 갱신합니다. 선택용 평균 KL에 95%, KL 95백분위수에 5%의 가중치를 둡니다. 민감도와 층별 출력 오차 증가량을 바탕으로 6개 층을 골라 Attention과 MLP를 함께 33회씩 갱신합니다. 사이에 있는 층은 순전파로 오차를 전달합니다. 보정 전후를 비교해 더 좋은 후보를 저장합니다. 시간은 실측 전 목표입니다.
+**균형**은 실제로 배정된 IQ 형식의 민감도로 행렬별 학습 순위를 정합니다. RCO는 처음에 최대 96회, 피드백 회차마다 최대 24회 갱신합니다. 선택용 평균 KL에 95%, KL 95백분위수에 5%의 가중치를 둡니다. 민감도와 층별 출력 오차 증가량을 바탕으로 6개 층을 골라 Attention과 MLP를 함께 64회씩 갱신합니다. 사이에 있는 층은 순전파로 오차를 전달합니다. 보정 전후를 비교해 더 좋은 후보를 저장합니다. 시간은 실측 전 목표입니다.
 
-**새 작업의 공동 최적화**에서 균형은 선택한 층당 133,120토큰, 고품질은 층당 266,240토큰을 사용합니다. [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)의 영어 문서를 주제어로 네 분야에서 뽑아 다국어·프로그래밍·ESC/CAN 예제와 섞습니다. 첫 다운로드에는 인터넷 연결이 필요합니다. 토큰 ID는 `cache/calibration`에 저장해 형식별로 재사용하며 저장소에서 제외됩니다. 고품질+는 별도 비율로 FineWeb-Edu 학습량을 설정합니다. 위 시간은 학습량을 확대하기 전의 목표치입니다.
+**새 작업의 보정 데이터**는 [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) 영어 문서 75%, [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) 한국어·일본어·중국어 문서 12.5%, [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu) 코드 12.5%로 구성합니다. 첫 실행에는 인터넷 연결이 필요합니다. 토큰 ID를 `cache/calibration`에 저장해 다른 양자화 형식에서도 재사용합니다. 고품질+는 KL 역전파에 고품질과 같은 자료를 쓰고, 블록 학습에는 선택한 비율만큼 FineWeb-Edu를 사용합니다.
+
+민감도 측정에는 65,536토큰과 학습 표본 4,096개를 씁니다. 새 민감도 측정과 혼합 보정 자료에서 ESC·CAN 전용 예제를 제외했습니다. 호환되는 측정 기록이 없으면 자동으로 다시 측정하며 이전 기록은 유지합니다. 위 시간은 예상 목표입니다.
 
 균형·고품질·고품질+ 작업은 5번 탭에서 **C**를 누르고 중단한 뒤 같은 탭의 **양자화 재개**에서 선택해 이어갈 수 있습니다. 완료한 후보, 층별 출력과 고품질의 KL 갱신 상태를 `cache/quant-resume`에 보존합니다. 진행 중이던 구간은 다시 계산할 수 있으니 완료할 때까지 원본과 캐시를 그대로 두세요.
 
-**고품질**에서는 최상위 후보의 한 층 안에서 Attention과 MLP를 함께 보정합니다. 배정된 형식을 유지하면서 GGML 코드와 스케일을 함께 학습합니다. 1,024토큰짜리 네 구간에서 Gumbel 잡음을 각각 새로 뽑고 기울기를 누적해 Lion으로 65번 갱신합니다. 학습용 260구간을 한 번씩 처리하며 검증용 두 구간은 분리합니다. 블록 보정은 기존 코드를 포함해 2비트는 4개, 3·4비트는 5개, 그 이상은 최대 6개를 비교합니다. GPU 여유 공간이 부족하면 32 MiB 버퍼 두 개로 RAM에서 후보를 순차 전송하며 계산을 병행합니다. 원본 BF16 출력은 목표값으로 사용하고 이전 층의 양자화 오차를 다음 층에 전달합니다. 이 단계의 VRAM 목표는 한 층 전체가 들어가면 95%, 분할 시 90%, 메모리 부족으로 재시도할 때 85%입니다. JSON의 `block_refinement`에 최대 사용량과 채택 여부가 기록됩니다.
+**고품질**에서는 최상위 후보의 한 층 안에서 Attention과 MLP를 함께 보정합니다. 배정된 형식을 유지하면서 GGML 코드와 스케일을 함께 학습합니다. 1,024토큰짜리 네 구간에서 Gumbel 잡음을 각각 새로 뽑고 기울기를 누적해 Lion으로 128번 갱신합니다. 학습용 512구간을 한 번씩 처리하며 검증용 두 구간은 분리합니다. 블록 보정은 기존 코드를 포함해 2비트는 4개, 3·4비트는 5개, 그 이상은 최대 6개를 비교합니다. GPU 여유 공간이 부족하면 32 MiB 버퍼 두 개로 RAM에서 후보를 순차 전송하며 계산을 병행합니다. 원본 BF16 출력은 목표값으로 사용하고 이전 층의 양자화 오차를 다음 층에 전달합니다. 이 단계의 VRAM 목표는 한 층 전체가 들어가면 95%, 분할 시 90%, 메모리 부족으로 재시도할 때 85%입니다. JSON의 `block_refinement`에 최대 사용량과 채택 여부가 기록됩니다.
 
-**균형과 고품질은 일반 Attention·MLP와 ARA가 변경한 Attention 출력 행렬·MLP 하향 투영 행렬에 각각 예산을 배정합니다.** 매 탐색 회차의 민감도와 이전 후보의 평가 결과로 네 그룹의 예산을 정하고 그룹별 RCO를 진행합니다. 고품질은 이어서 선택된 예산을 지키며 표본마다 전체 모델 KL을 한 번에 역전파합니다. ARA 적용 기록이 없으면 일반 두 그룹을 사용합니다. 기존 민감도 기록을 재사용할 수 있고 결과 GGUF의 JSON에서 `rco_groups`로 각 예산과 실제 크기를 확인할 수 있습니다.
+**균형과 고품질은 일반 Attention·MLP와 ARA가 변경한 Attention 출력 행렬·MLP 하향 투영 행렬에 각각 예산을 배정합니다.** 매 탐색 회차의 민감도와 이전 후보의 평가 결과로 네 그룹의 예산을 정하고 그룹별 RCO를 진행합니다. 고품질은 이어서 선택된 예산을 지키며 표본마다 전체 모델 KL을 한 번에 역전파합니다. ARA 적용 기록이 없으면 일반 두 그룹을 사용합니다. 같은 구성의 민감도 기록을 재사용할 수 있고 결과 GGUF의 JSON에서 `rco_groups`로 각 예산과 실제 크기를 확인할 수 있습니다.
 
-균형·고품질의 배분기는 매 단계에 갱신 방향 투영, 바이트 예산 복귀, 모멘텀 이동, 정수 배정을 적용합니다. 재구성 오차로 배정을 탐색한 뒤 후보 GGUF의 **선택용 KL과 레이어 출력 차이**를 다음 배정에 반영합니다. 고품질은 임베딩과 보호 대상을 제외한 디코더 행렬 전체(최대 410개)에서 현재 형식과 인접 정밀도 한 가지를 같은 바이트 예산으로 비교합니다. 양쪽 방향이 모두 가능하면 8단계마다 방향을 바꾸고 각 배정의 옵티마이저 상태를 따로 유지합니다. 전체 어휘의 실제 KL을 역전파해 최대 32회 배정을 갱신합니다. 매회 Gumbel 표본 두 개로 각각 DP를 풀고, 접평면 투영과 편향 보정 Adam, 예산 복귀 및 모멘텀 이동을 적용합니다. 마지막에 잡음을 빼고 계산한 배정을 기존 후보와 비교합니다. 중복 배정, 개선 정체, 남은 시간에 따라 탐색을 줄이고 진행 중인 파일 저장과 검증은 끝까지 마칩니다. 실제 소요 시간은 목표를 넘을 수 있습니다.
+균형·고품질의 배분기는 매 단계에 갱신 방향 투영, 바이트 예산 복귀, 모멘텀 이동, 정수 배정을 적용합니다. 재구성 오차로 배정을 탐색한 뒤 후보 GGUF의 **선택용 KL과 레이어 출력 차이**를 다음 배정에 반영합니다. 고품질은 임베딩과 보호 대상을 제외한 디코더 행렬 전체(최대 410개)에서 현재 형식과 인접 정밀도 한 가지를 같은 바이트 예산으로 비교합니다. 양쪽 방향이 모두 가능하면 8단계마다 방향을 바꾸고 각 배정의 옵티마이저 상태를 따로 유지합니다. 고품질과 고품질+는 524,288토큰을 32단계로 나누어 KL을 역전파합니다. 매 단계에 1,024토큰짜리 16구간을 쓰고 구간당 64곳, 전체 32,768곳에서 전체 어휘의 KL을 계산합니다. 매회 Gumbel 표본 두 개로 각각 DP를 풀고, 접평면 투영과 편향 보정 Adam, 예산 복귀 및 모멘텀 이동을 적용합니다. 마지막에 잡음을 빼고 계산한 배정을 기존 후보와 비교합니다. 중복 배정, 개선 정체, 남은 시간에 따라 배정 탐색을 줄입니다. KL 역전파를 시작하면 시간 목표를 넘겨도 32단계를 마칩니다. 실제 소요 시간은 목표를 넘을 수 있습니다.
 
 단계별 수치는 `plan_selection.candidates`, 탐색 횟수와 종료 사유는 `plan_selection.search`, 채택한 IQ 텐서의 보정 내역은 `iq_refinement`에서 확인합니다. 초기 IQ 보정 전 결과는 비교용입니다. 최종 보고에는 별도 답변을 사용합니다. [양자화 안내서](QUANTIZATION.md)에 계산 방법을 정리했습니다.
 
@@ -267,7 +269,7 @@ Trial 시간은 Optuna 기록에서 계산했습니다. 나머지는 파일 생�
 2. [GSQ](https://arxiv.org/abs/2604.18556)의 Alireza Dadgarnia, Soroush Tabesh, Mahdi Nikdan, Michael Helcig, Eldar Kurtic, Maximilian Kleinegger, Dan Alistarh와 [RCO](https://arxiv.org/abs/2605.00649)의 Michael Helcig, Dan Alistarh의 연구를 참고했습니다.
 3. [Georgi Gerganov](https://github.com/ggerganov)와 [llama.cpp 기여자들](https://github.com/ggml-org/llama.cpp)이 GGML, GGUF와 추론 엔진을 제공했습니다.
 4. 이 파생판을 개발하고 실험한 저는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), Hugging Face에서 [RoundRobin237](https://huggingface.co/RoundRobin237)이라는 이름으로 활동합니다. [OpenAI Codex](https://openai.com/codex/)는 코드 구현, 분석과 문서 작성을 도왔습니다.
-5. **보정 데이터 제공자**는 Hugging Face의 Anton Lozhkov, Loubna Ben Allal, Leandro von Werra, Thomas Wolf(2024)입니다. [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)의 데이터베이스 라이선스는 [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/)이며 [Common Crawl 이용약관](https://commoncrawl.org/terms-of-use)도 적용됩니다. [모델 카드 출처 표기 예시](CONTRIBUTORS.md#fineweb-edu)를 참고하세요.
+5. **보정 데이터 제공자**는 Hugging Face의 Anton Lozhkov, Loubna Ben Allal, Leandro von Werra, Thomas Wolf(2024)입니다. [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)의 데이터베이스 라이선스는 [ODC-By 1.0](https://opendatacommons.org/licenses/by/1-0/)이며 [Common Crawl 이용약관](https://commoncrawl.org/terms-of-use)도 적용됩니다. [모델 카드 출처 표기 예시](CONTRIBUTORS.md#fineweb-edu)를 참고하세요. 새 혼합 자료에 쓰는 [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2)와 [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu)의 [출처와 사용 범위](CONTRIBUTORS.md#fineweb2-and-stack-edu)도 확인할 수 있습니다.
 
 2026-12-14에 공개한 수정판입니다. 원본의 [GNU AGPL v3.0 또는 이후 버전](LICENSE)을 유지합니다. [기여자별 역할과 외부 라이선스](CONTRIBUTORS.md)에서 세부 사항을 확인할 수 있습니다.
 

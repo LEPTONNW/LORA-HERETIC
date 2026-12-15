@@ -557,14 +557,15 @@ test('measurement popup lists only applicable steps and maps localized mouse tar
     const {ui,tool,calls}=await completedScan(quality,profile)
     for(const language of languages){
       ui.t=translator(language)
-      for(const [columns,rows] of [[59,15],[96,22],[154,43]]){
+      for(const [columns,rows] of [[59,15],[59,22],[96,22],[154,43]]){
         const lines=Screen({ui,columns,rows}).props.children
           .map(line=>line.props.data.spans.map(s=>s.text).join(''))
         const text=lines.join('\n')
         for(const key of ['qMeasured','qContinue',step,'qNextSave','qNextKeys','qMode_'+quality,
-                          {balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]||'qTimeWarning']){
+                          {fast:step==='qNextFast'?'qFastWarning':'qTimeWarning',balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]]){
           assert.ok(text.includes(ui.t(key)),[language,quality,columns,key].join(' '))
         }
+        assert.ok(text.includes(ui.t(columns>=79?'qStorageWarning':'qStorageShort')))
         assert.equal(text.includes(ui.t('qNextPlus')),quality==='high_plus')
         for(const key of ['qNextKl','qNextJoint'])assert.equal(text.includes(ui.t(key)),quality.startsWith('high'))
         assert.equal(text.includes(ui.t('qNextBalanced')),quality==='balanced')

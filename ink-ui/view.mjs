@@ -538,9 +538,10 @@ function exportDialog(ui,w,height){
   line(title(t('qContinue')))
   for(const [i,key] of steps.entries())line(title('0'+(i+1)+'  ',violet),piece(t(key),soft))
   if(roomy)line()
-  const warning={balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]||'qTimeWarning'
+  const warning={fast:mixed?'qFastWarning':'qTimeWarning',balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]||'qTimeWarning'
   line(chip('!',gold),title(' '+t(warning),gold))
-  if(roomy)line()
+  const storage=t('qStorageWarning')
+  line(title(widthOf(storage)<=inner?storage:t('qStorageShort'),gold))
 
   const button=(label,active)=>piece(' '+(active?'› ':'  ')+label+'  ',active?black:ink,true,active?mint:raised)
   const start=button(t('qExport'),proceed), later=button(t('qLater'),!proceed)
@@ -665,7 +666,7 @@ function toolRows(ui,w,space){
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
       const mode=tool.quality
-      const goal={fast:'20–40 min',balanced:'4–5 h',high:'10 h+'}[mode]
+      const goal={fast:t('qFastTime'),balanced:'4–5 h',high:'10 h+'}[mode]
       line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
     if(space>=15 && !tool.repair){

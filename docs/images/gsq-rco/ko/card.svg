@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" lang="ko"
+     width="452" height="172" viewBox="0 0 452 172" role="img" aria-labelledby="title">
+  <title id="title">GSQ · RCO 양자화 비교표 한국어판</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".35">
+      <stop stop-color="#0b1423"/>
+      <stop offset="1" stop-color="#332b22"/>
+    </linearGradient>
+    <g id="yes">
+      <circle r="6" fill="#49debb"/>
+      <path d="M-2.8 0l2 2 3.6-4" fill="none" stroke="#0e3640" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path id="no" d="M-3-3l6 6m0-6l-6 6" fill="none" stroke="#ff8497" stroke-width="2" stroke-linecap="round"/>
+    <path id="star" d="M0-7 2-2 7-2 3 1 4 6 0 3.5-4 6-3 1-7-2-2-2Z" fill="#ffd16b"/>
+  </defs>
+  <rect x="1" y="1" width="450" height="170" rx="15" fill="url(#bg)" stroke="#ffd16b" stroke-opacity=".54" stroke-width="2"/>
+  <g font-family="Segoe UI, Malgun Gothic, Apple SD Gothic Neo, Noto Sans KR, sans-serif">
+    <text x="24" y="32" font-size="14" font-weight="700" letter-spacing="2" fill="#ffd16b">GSQ · RCO</text>
+    <text x="23" y="75" font-size="35" font-weight="700" fill="#f5f8ff">한국어</text>
+    <text x="25" y="104" font-size="17" fill="#c1d2e9">비교표 9개 · 134개 항목</text>
+    <text x="25" y="147" font-size="17" font-weight="700" fill="#ffd16b">전체 비교표 보기</text>
+    <path d="M164 141h19m-7-7 7 7-7 7" stroke="#ffd16b" fill="none" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g transform="translate(243 27)">
+    <rect width="184" height="118" rx="9" fill="#101b2d" stroke="#546883"/>
+    <path d="M0 9Q0 0 9 0H175Q184 0 184 9V24H0Z" fill="#253954"/>
+    <path d="M91 1h31v116H91z" fill="#ffd16b" opacity=".12"/>
+    <path d="M91 1h31" stroke="#ffd16b" stroke-width="2"/>
+    <path d="M0 24h184M0 47h184M0 70h184M0 93h184M60 0v118M91 0v118M122 0v118M153 0v118" stroke="#3b4d63"/>
+    <g stroke-width="4" stroke-linecap="round">
+      <path d="M11 12h34M69 12h13M131 12h13M162 12h13" stroke="#97bce1"/>
+      <path d="M100 12h13" stroke="#ffd16b"/>
+      <path d="M11 36h25M11 59h36M11 82h30M11 105h21" stroke="#778da9"/>
+    </g>
+    <use xlink:href="#yes" x="76" y="36"/><use xlink:href="#star" x="107" y="36"/>
+    <use xlink:href="#yes" x="138" y="36"/><use xlink:href="#yes" x="169" y="36"/>
+    <use xlink:href="#no" x="76" y="59"/><use xlink:href="#yes" x="107" y="59"/>
+    <use xlink:href="#yes" x="138" y="59"/><use xlink:href="#yes" x="169" y="59"/>
+    <use xlink:href="#no" x="76" y="82"/><use xlink:href="#no" x="107" y="82"/>
+    <use xlink:href="#yes" x="138" y="82"/><use xlink:href="#yes" x="169" y="82"/>
+    <use xlink:href="#yes" x="76" y="105"/><use xlink:href="#star" x="107" y="105"/>
+    <use xlink:href="#yes" x="138" y="105"/><use xlink:href="#yes" x="169" y="105"/>
+  </g>
+</svg>

@@ -28,6 +28,7 @@
 | 용도 | 준비할 도구 |
 | --- | --- |
 | 모델 처리 | Windows x64, Python 3.11 x64, 지원되는 NVIDIA RTX와 드라이버, CUDA용 PyTorch |
+| 양자화 저장장치 | **NVMe SSD 권장**. HDD처럼 SATA SSD보다 느린 장치에서는 모델과 캐시를 반복해서 읽고 쓸 때 심각한 병목이 생길 수 있다. |
 | 6개 탭 TUI | Node.js 22 이상. 기본 배포본에는 Ink 의존성이 포함된다. Node.js가 없거나 버전이 낮으면 Python 콘솔이 열린다. |
 | 로컬 웹 채팅 | JDK 17과 Gradle 8.10.2. `java.exe`와 `gradle.bat`가 PATH에 있어야 한다. |
 | 선택 기능 빌드 | Visual Studio C++ 도구, MSVC 14.44, Windows SDK, CMake, Ninja. GPU 확장은 CUDA Toolkit 12.8도 필요하다. |

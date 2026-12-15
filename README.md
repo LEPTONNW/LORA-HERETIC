@@ -151,10 +151,15 @@ LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. 
 
 | Quality | Time target | IQ refinement | Allocation and evaluation |
 | --- | --- | --- | --- |
-| **Fast** (default) | 20–40 min | 2 choices, 32 updates, then scale correction | Existing allocation and up to two encoded candidates |
+| **Fast** (default) | ~1 h 30 min | 2 choices, 32 updates, then scale correction | Existing allocation and up to two encoded candidates |
 | **Balanced** | 5 h target | 4–6 choices, 16–96 joint updates | Up to 7 allocations and 1 block refinement |
 | **High Quality** | 10 h target, may run longer | 8 choices, 32–256 joint updates | Up to 16 eligible candidates |
 | **High Quality+** | Depends on selected percentage | High Quality allocation with a larger block training budget | 1–100% of 335,544,320 tokens per block |
+
+The Fast estimate includes the initial sensitivity pass. A compatible cache can shorten the run.
+
+> [!WARNING]
+> **Use an NVMe SSD** for the source model, `cache` and `quantization` folders when possible. Repeated reads and writes of weights and temporary files can create a severe bottleneck on drives slower than a SATA SSD, such as HDDs.
 
 The quality selector appears for IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S and Q4_K_M. Joint IQ code and scale refinement runs only on **IQ2_S and IQ3_S tensors**. Q4_K_M allocates Q4_K and Q6_K blocks. Fixed profiles retain their existing encoder. Sensitivity-only runs prepare the common measurements. The extra work starts on export or approved requantization.
 

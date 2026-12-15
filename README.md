@@ -151,7 +151,7 @@ LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. 
 
 | Quality | Time target | IQ refinement | Allocation and evaluation |
 | --- | --- | --- | --- |
-| **Fast** (default) | ~1 h 30 min | 2 choices, 32 updates, then scale correction | Existing allocation and up to two encoded candidates |
+| **Fast** (default) | ~1 h 30 min | 2 choices, 32 updates, then scale correction | Compare two tied embedding formats at the default IQ2 and IQ3 budgets |
 | **Balanced** | 5 h target | 4–6 choices, 16–96 joint updates | Up to 7 allocations and 1 block refinement |
 | **High Quality** | 10 h target, may run longer | 8 choices, 32–256 joint updates | Up to 16 eligible candidates |
 | **High Quality+** | Depends on selected percentage | High Quality allocation with a larger block training budget | 1–100% of 335,544,320 tokens per block |
@@ -189,7 +189,9 @@ The tool keeps one reusable set of calibration tensors in `cache\gsq31` (about 2
 | IQ3_XS | 3.30 | Q8_0 | 8.50 |
 | IQ3_S | 3.50 | NVFP4 | 4.50 |
 
-**Mixed precision for IQ2 and IQ3.** The allocator can choose from 11 formats per matrix, from `IQ1_S` and `IQ1_M` through `Q8_0`. It uses the measured error and byte budget to decide where low precision is worthwhile. The tied input embedding and output head stay at `Q8_0`. The GGUF sidecar reports the share of matrix weights in each format under `weight_share_pct`.
+**Mixed precision for IQ2 and IQ3.** At the default bpw, Fast encodes two GGUF candidates with the same total tensor size. One uses `Q3_K` for the shared input embedding and output head, the other uses `Q4_K`. Each candidate allocates the remaining bytes to the decoder using measured sensitivity and [per-profile precision floors](QUANTIZATION.md#gemma-4-31b의-공유-임베딩-비교). Fast compares mean KL, KL P95, Top-1 disagreement and layer output NMSE on a separate selection set. Balanced, High and High+ start from the winning allocation.
+
+The GGUF sidecar records both measurements in `plan_selection.candidates`, the Fast winner in `plan_selection.fast_winner` and the final weight distribution in `weight_share_pct`. A custom bpw that differs from the profile default keeps the 11-format search and a `Q8_0` tied embedding. Resumed jobs keep their original allocation policy.
 
 **Choosing an IQ2 preset.** `IQ2_S` targets 2.75 bpw. `IQ2_S_M` uses Q8_0 for 12 matrices and at least IQ3_S for 41 more in layers 52–59. Both use the standard IQ2_S GGUF file type. `IQ2_S_M` is a LORA HERETIC preset recorded in `rco.profile` and the JSON report. To keep both files, select the same source safetensors in tab 5 and export each preset to its own folder under `quantization/`. The 2.75 bpw results below were measured with an earlier `IQ2_S` allocation.
 

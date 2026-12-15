@@ -8,6 +8,7 @@ import math
 import time
 
 from .quant_rco import transport as transport
+from . import quant_gemma as gemma
 
 
 # Soft limits include calibration. Never abort an export or publish a partial file.
@@ -63,6 +64,10 @@ def feedback_weights(rows, history, round_no):
     is not a per-tensor causal estimate. Use layer drift for local evidence.
     """
     best = min(history, key=lambda m: m["rank"])
+    head = best["plan"].get(gemma.HEAD)
+    if head in gemma.HEADS:
+        # A change to every input and output token confounds layer feedback.
+        history = [h for h in history if h["plan"][gemma.HEAD] == head]
     kl = best["rank"][0]
     drift = best["drift"]
     pressure = (kl/(kl+.1)) * (1 + .25*round_no)
@@ -118,6 +123,8 @@ class Search:
         self.estimate = 0.
         self.winning_layout = None
         self.groups = None
+        self.dual = plan.get("embedding_policy") == gemma.POLICY
+        self.fast_seed = None
 
     def expired(self):
         return not self.replay and self.clock() >= self.cutoff
@@ -148,10 +155,15 @@ class Search:
                       round_no=round_no)
         if self.groups:
             config["groups"] = self.groups
-        if self.policies is not None:
+        if self.dual:
+            config.update(embedding_type=self.fast_seed[gemma.HEAD],
+                          seed_plan=self.fast_seed, projection_floors=self.floors)
+        elif self.policies is not None:
             config["projection_floors"] = self.floors
         if round_no < len(self.solutions):
             out = self.solutions[round_no]
+            if self.dual and not round_no and out["initial"]["plan"] != self.fast_seed:
+                raise ValueError("Saved RCO seed differs from the measured Fast winner")
         else:
             out = self.solve(self.plan["profile"], self.plan["target"], search=config)
             if self.policies is not None:
@@ -175,10 +187,21 @@ class Search:
         return out
 
     def propose(self):
+        if self.dual:
+            self.floors = self.plan["projection_floors"]
+            self.raw = True
+            for plan in (self.plan, self.plan["alternative"]):
+                tag = "fast_" + plan["embedding_type"].lower()
+                yield tag, gemma.with_groups(plan, self.rows, self.groups)
+            self.raw = False
+            self.fast_seed = self.winning_layout
+            print(f"RCO · Fast winner · {self.fast_seed[gemma.HEAD]} · "
+                  f"selection KL {self.best[1]:.6f}", flush=True)
         base = self.allocate([1.]*len(self.rows), 0)
         initial = base["initial"]
         has_iq = any(v in ("IQ2_S", "IQ3_S") for v in initial["plan"].values())
-        if has_iq and (self.policies is not None or not self.expired()) and self.first_stage != "joint_gsq":
+        if (not self.dual and has_iq and (self.policies is not None or not self.expired())
+                and self.first_stage != "joint_gsq"):
             self.raw = True
             yield "fast_reference" if self.policies is not None else "initial_dp", initial
             self.raw = False
@@ -186,7 +209,7 @@ class Search:
         yield ("joint_gsq" if has_iq else "initial_dp"), initial
         # A distinct checkpoint is worth measuring even if the surrogate DP
         # wins. A KL comparison can reverse that ordering.
-        development = (base.get("development") if self.groups or self.policies is not None
+        development = (base.get("development") if self.dual or self.groups or self.policies is not None
                        else self.plan.get("alternative"))
         for tag, candidates in (("rco", (base["best"], base["checkpoint"])),
                                 ("development", (development,))):
@@ -240,7 +263,7 @@ class Search:
         return bool(self.replay) or self.cutoff - self.clock() > estimate
 
     def observe(self, layout, rank, quality, elapsed, evaluation):
-        if self.raw and self.policies is None:
+        if self.raw and self.policies is None and not self.dual:
             return
         if not self.history:
             self.first_eval = evaluation
@@ -249,7 +272,7 @@ class Search:
         if not all(math.isfinite(x) and x >= 0 for x in drift):
             raise ValueError("Invalid selection drift")
         self.history.append(dict(rank=rank, plan=layout["plan"], drift=drift,
-                                 mean_kl=rank[1] if self.mode == "balanced" or self.policies else rank[0]))
+                                 mean_kl=rank[1] if self.mode == "balanced" or self.policies or self.dual else rank[0]))
         if self.best is None or rank < self.best:
             self.no_gain, self.best = 0, rank
             self.winning_layout = layout["plan"]

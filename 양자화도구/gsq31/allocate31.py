@@ -4,6 +4,7 @@ Optimize a nonlinear projection reconstruction proxy under a hard GGUF byte budg
 from dense31 import *
 from heretic.quant_budget import check_iq2_plan, iq2_floors, WIDE_ORDER, wide_grid, check_wide_plan
 from heretic.quantization import allocator_signature
+from heretic import quant_gemma as gemma
 from heretic.quant_rco import retract, sample, update
 from quality_data31 import RCO_STEPS, SEED
 import collections
@@ -16,6 +17,25 @@ assert len(set(names))==411 and nt==30697345596 and n.sum()==30696013824
 assert names[-1]==pre+'embed_tokens.weight'
 fixed=int(4*(nt-n.sum()))
 def solve(qt, target, *, drift=None, plan_dir=None, search=None):
+    if not wide_grid(qt, R) or not gemma.enabled(qt, target):
+        return _solve(qt, target, drift=drift, plan_dir=plan_dir, search=search)
+    if search is not None:
+        return _solve(qt, target, search=search, head=search["embedding_type"],
+                      protected=search["projection_floors"])
+    candidates = []
+    for head in gemma.HEADS:
+        print(f"RCO · {qt} · Fast · tied embedding {head}", flush=True)
+        protected = candidates[0]["projection_floors"] if candidates else None
+        candidates.append(_solve(qt, target, drift=drift, head=head, protected=protected))
+    first, second = candidates
+    if first["bytes"] != second["bytes"]:
+        raise ValueError("Embedding candidates have different payloads")
+    first["alternative"] = second
+    savejson((plan_dir or work)/f'plan-{qt}.json', first)
+    return first
+
+
+def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, protected=None):
     # In-depth searches are ephemeral. Never overwrite the Fast/repair plans.
     rows = search["records"] if search is not None else R
     if [row["name"] for row in rows] != names:
@@ -39,6 +59,27 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     torch.manual_seed(SEED + (search['round_no'] if advanced else 0))
     sizes=np.array([gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType[k]] for k in T])
     cost=(n[:,None]//sizes[:,0])*sizes[:,1]
+    if head:
+        if head not in gemma.HEADS or not wide:
+            raise ValueError("Invalid Fast embedding policy")
+        head_bytes = {}
+        for fmt in gemma.HEADS:
+            block, size = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType[fmt]]
+            head_bytes[fmt] = int(n[-1] // block * size)
+        if protected is None:
+            from heretic.quant_guard import precision_floors
+            # Rank the same O/Down upgrades as the previous Q8_0 reference.
+            mask = np.ones_like(cost, dtype=bool)
+            mask[-1, :-1] = False
+            if qt == "IQ2_S_M":
+                for key, fmt in iq2_floors(wide=True).items():
+                    mask[names.index(key), :T.index(fmt)] = False
+            limit = int(target*nt/8) - fixed
+            dynamic = precision_floors(rows, T, cost, mask, limit)
+            protected = gemma.protect(qt, names, cost, head_bytes.values(), dynamic, limit)
+        # The fixed head has one legal slot and its own GGML byte cost.
+        # Do not use a decoder format's proxy as a Q3_K embedding estimate.
+        cost[-1, :] = head_bytes[head]
     unit=int(np.gcd.reduce((cost-cost[:,:1]).flatten()))
     inc=(cost-cost[:,:1])//unit
     idxs=np.arange(len(R))
@@ -47,6 +88,8 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     avg=torch.tensor([[s['types'][q]['nmse'] for q in T] for s in rows],dtype=torch.float64)
     scale=torch.tensor([(s['n']/44040192)**0.70 * (0.55+0.45*min(1.5,s['influence'])) for s in rows],dtype=torch.float64)
     scale[-1]*=2
+    if head:
+        scale[-1] = 0
     # Balance the layer residual impact and observed reconstruction errors across input groups.
     D=(.70*batches+.30*avg.clamp(max=.5)[:,:,None])*scale[:,None,None]*100
     development=torch.tensor([[s['types'][q]['validation'] for q in T] for s in rows],dtype=torch.float64)
@@ -56,6 +99,11 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     generalization=(development-batches.mean(2)).clamp_min(0)
     risk=(development+.30*generalization)*scale[:,None]*100
     D=.55*D+.45*risk[:,:,None]
+    if head:
+        development[-1] = 0
+        if drift:
+            D *= torch.tensor([1.+min(1.,max(0.,drift.get(r["layer"],0.))) for r in rows],
+                              dtype=D.dtype)[:,None,None]
     if advanced:
         D = D * torch.tensor(search["weights"], dtype=D.dtype)[:, None, None]
     which=torch.tensor([s['layer'] for s in rows])
@@ -81,7 +129,7 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
 
     def objective(decision):
         return losses_by_group(decision).sum()
-    # The new IQ profiles protect the tied embedding and output head at Q8_0.
+    # Include fixed metadata tensors and the tied embedding in the payload.
     low=cost[:,0].sum()+fixed
     cap=int((target*nt/8-low)//unit)
     B=(low+cap*unit-fixed)/1.e7
@@ -96,7 +144,13 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
                 allow[i, :T.index(floors[name])] = False
         print(f"RCO · {qt} · {target:g} bpw · 52–59층 최소 정밀도 보호 "
               f"({len(floors)}개 행렬)", flush=True)
-    if wide or (advanced and "projection_floors" in search):
+    if head:
+        floors = protected
+        allow[:-1, :T.index(gemma.MINIMUM[qt])] = False
+        for i, name in enumerate(names):
+            if name in floors:
+                allow[i, :T.index(floors[name])] = False
+    elif wide or (advanced and "projection_floors" in search):
         floors = search.get("projection_floors") if advanced else None
         if floors is None:
             from heretic.quant_guard import precision_floors
@@ -140,6 +194,15 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     def hard(arr):
         return torch.nn.functional.one_hot(torch.from_numpy(arr),len(T)).double()
     picked=dp(D.mean(2))
+    if head and advanced and not search["round_no"]:
+        seed = search["seed_plan"]
+        if seed[names[-1]] != head:
+            raise ValueError("The winning Fast embedding changed")
+        choice = np.array([T.index(seed[k]) for k in names[:-1]] + [len(T)-1])
+        if (not allow[idxs,choice].all()
+                or cost[idxs,choice].sum() != cost[idxs,picked].sum()):
+            raise ValueError("Invalid winning Fast layout")
+        picked = choice
     # Every subsequent pass uses the same largest reachable byte count.
     achieved=8*(fixed+int(cost[idxs,picked].sum()))/nt
     if not 0 <= target-achieved < .001:
@@ -148,7 +211,7 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     best_values = losses_by_group(hard(picked)).numpy()
     initial = best = float(best_values.sum())
     best_y=picked.copy()
-    origin = "initial_dp"
+    origin = initial_origin = "fast_winner" if head and advanced and not search["round_no"] else "initial_dp"
 
     def improve(choice, values, stage, tolerance=0.):
         nonlocal best, origin
@@ -217,7 +280,10 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
             break
     def describe(choice):
         assignment={k:T[v] for k,v in zip(names,choice)}
-        if wide:
+        if head:
+            assignment[names[-1]] = head
+            gemma.validate(qt, assignment, head=head, floors=floors)
+        elif wide:
             check_wide_plan(assignment)
         if qt == 'IQ2_S_M':
             check_iq2_plan(assignment, wide=wide)
@@ -231,6 +297,13 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
         details = dict(group_budgets=grouped.report(labels,n,choice)) if grouped else {}
         if wide:
             details.update(iq_formats=T, projection_floors=floors)
+        if head:
+            weights[T[-1]] -= int(n[-1])
+            weights[head] = weights.get(head, 0) + int(n[-1])
+            weighted = float((development.numpy()[idxs,choice]*n).sum()/n[:-1].sum())
+            details.update(embedding_policy=gemma.POLICY, embedding_type=head,
+                           iq_formats=list(gemma.grid(qt)), proxy_scope="decoder",
+                           matrix_bytes=dict(zip(names, cost[idxs,choice].tolist())))
         return dict(profile=qt,target=target,payload_bpw=actual,bytes=size,stored_elements=nt,
                     fixed_f32_bytes=fixed,unit_bytes=unit,quantized_matrices=len(R),
                     counts=dict(counts),elements=weights,plan=assignment,
@@ -242,7 +315,7 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
         extra = {}
         if grouped and not search["round_no"]:
             extra["development"] = describe(dp(risk))
-        return dict(initial=dict(describe(picked), origin="initial_dp"),
+        return dict(initial=dict(describe(picked), origin=initial_origin),
                     best=dict(describe(best_y), origin=origin),
                     checkpoint=(dict(describe(novel), origin="projected_step")
                                 if novel is not None else None),
@@ -252,6 +325,9 @@ def solve(qt, target, *, drift=None, plan_dir=None, search=None):
     data.update(allocator_signature=allocator_signature(),
                 objective_before=initial,objective_after=best,objectives=history,
                 rco_steps=RCO_STEPS,rco='Projected Adam, exact DP, development error, cumulative residual proxy')
+    if head:
+        print(f"RCO · {qt} · {head} · {data['payload_bpw']:.6f} bpw · {data['counts']}", flush=True)
+        return data
     # At equal storage cost, challenge the usual assignment by putting more
     # weight on large MLP errors and layers where the previous stream drift grew.
     focus=torch.tensor([1.8 if '.mlp.' in name else 1. for name in names],dtype=torch.float64)

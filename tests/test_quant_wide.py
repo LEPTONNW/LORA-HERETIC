@@ -4,6 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import sys
+import os
+from unittest.mock import patch
 from unittest import TestCase
 
 from heretic.quant_adjacent import neighborhoods
@@ -27,10 +29,14 @@ def widen(solve):
                   (50 * block / (size*256)) ** 2 for block, size in sizes.values()]
         row["types"] = {k: dict(nmse=x, validation=x) for k,x in zip(sizes, errors)}
         row["train_batches"] = [[x, x*.9] for x in errors]
+    # Q3_K is only encoded for the fixed head, not extrapolated from the scan.
+    sizes["Q3_K"] = (256, 110)
+    g["gguf"].GGMLQuantizationType["Q3_K"] = "Q3_K"
     return g["R"]
 
 
 class WideBudgetTests(TestCase):
+    @patch.dict(os.environ, {"HERETIC_GSQ_LEGACY_IQ": "1"})
     def test_all_profiles_with_a_low_risk_subset(self):
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
             rows = widen(solve)
@@ -55,6 +61,7 @@ class WideBudgetTests(TestCase):
                     with self.assertRaises(ValueError):
                         check_wide_plan(bad)
 
+    @patch.dict(os.environ, {"HERETIC_GSQ_LEGACY_IQ": "1"})
     def test_grouped_rco_and_kl_grid(self):
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
             rows = widen(solve)

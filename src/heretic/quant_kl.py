@@ -655,4 +655,7 @@ def refine(handle, search, result, job):
         if any(changes.values()):
             raise ValueError("Joint KL changed an RCO group budget")
     layout = dict(search.plan, plan={**current, **{k:keys[k] for k in chosen}})
+    if "embedding_type" in layout:
+        from .quant_gemma import HEAD
+        layout.update(embedding_type=current[HEAD], projection_floors=search.floors)
     return layout, {reader.names[k]:v for k,v in chosen.items()}, summary

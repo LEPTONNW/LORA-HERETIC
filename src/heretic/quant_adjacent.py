@@ -27,7 +27,10 @@ ROTATE = 8
 
 def neighborhoods(rows, current, excluded, profile, *, labels=None):
     """Every eligible projection participates. Balance up/down within a size class."""
+    from . import quant_gemma as gemma
     grid = WIDE_ORDER if wide_grid(profile, rows) else GRIDS[profile]
+    if grid is WIDE_ORDER and current.get(gemma.HEAD) in gemma.HEADS:
+        grid = gemma.grid(profile)
     groups = defaultdict(list)
     for row in rows:
         key = row["name"]

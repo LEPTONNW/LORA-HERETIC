@@ -275,6 +275,7 @@ def allocator_signature():
     digest = hashlib.sha256((TOOLS / "allocate31.py").read_bytes())
     digest.update(Path(__file__).with_name("quant_budget.py").read_bytes())
     digest.update(Path(__file__).with_name("quant_rco.py").read_bytes())
+    digest.update(Path(__file__).with_name("quant_gemma.py").read_bytes())
     return digest.hexdigest()
 
 
@@ -284,17 +285,19 @@ _OLD_SINGLE = "3418e4fc27bac46ddb4a3c9bdc65d920e88c4a4d4ee0be585fd2c9540d1ebae1"
 _FIRST_GROUPED = "d79a9684c0b039ab77b2501d48eb474263eeabb45e117a0324023b9475b35832"
 _GUARDED = "14460b343b4e024a0982eb550fee650877f95c7dbf349f587ef816a1f04c4080"
 _WIDE = "d3649bf57b8a80a5cf9b69480bcb13a397988c81b8d9ede47f680f1bf170a878"
+_TIED = "3c9f4a867eceda28cab14e366a8fb2df5344c511deaccaa1953728f5f41a0d6b"
 
 
 def _legacy_allocator(saved, current):
-    return saved == _OLD_SINGLE and current in (_FIRST_GROUPED, _GUARDED, _WIDE)
+    return saved == _OLD_SINGLE and current in (_FIRST_GROUPED, _GUARDED, _WIDE, _TIED)
 
 
 def _compatible_allocator(saved, current):
     # Old jobs keep their original capture directory and format grid.
     return (saved == current or _legacy_allocator(saved, current)
-            or (saved == _FIRST_GROUPED and current in (_GUARDED, _WIDE))
-            or (saved == _GUARDED and current == _WIDE))
+            or (saved == _FIRST_GROUPED and current in (_GUARDED, _WIDE, _TIED))
+            or (saved == _GUARDED and current in (_WIDE, _TIED))
+            or (saved == _WIDE and current == _TIED))
 
 
 def current_plan(path, profile, *, target_bpw=None):
@@ -302,6 +305,7 @@ def current_plan(path, profile, *, target_bpw=None):
         return False
     try:
         from .quant_budget import WIDE_ORDER, WIDE_PROFILES, check_iq2_plan, check_wide_plan
+        from . import quant_gemma as gemma
 
         expected = TARGETS[profile] if target_bpw is None else target_bpw
         plan = json.loads(path.read_bytes())
@@ -310,12 +314,31 @@ def current_plan(path, profile, *, target_bpw=None):
             return False
         layouts = (plan, plan["alternative"]) if "alternative" in plan else (plan,)
         wide = "iq_formats" in plan
+        if os.environ.get("HERETIC_GSQ_WIDE") == "1" and profile in WIDE_PROFILES and not wide:
+            return False
+        dual = wide and gemma.enabled(profile, expected)
+        if dual:
+            if tuple(x["embedding_type"] for x in layouts) != gemma.HEADS:
+                return False
+            a, b = layouts
+            if a["bytes"] != b["bytes"] or a["projection_floors"] != b["projection_floors"]:
+                return False
         for layout in layouts:
             if layout["profile"] != profile or layout["target"] != expected:
                 return False
             if len(layout["plan"]) != 411 or not 0 <= expected - layout["payload_bpw"] < .001:
                 return False
-            if wide:
+            if dual:
+                if (layout.get("embedding_policy") != gemma.POLICY
+                        or layout["iq_formats"] != list(gemma.grid(profile))
+                        or layout["matrix_bytes"].keys() != layout["plan"].keys()
+                        or sum(layout["matrix_bytes"].values())+layout["fixed_f32_bytes"] != layout["bytes"]):
+                    return False
+                gemma.validate(profile, layout["plan"], head=layout["embedding_type"],
+                               floors=layout["projection_floors"])
+            elif "embedding_policy" in layout:
+                return False
+            elif wide:
                 if profile not in WIDE_PROFILES or layout["iq_formats"] != list(WIDE_ORDER):
                     return False
                 check_wide_plan(layout["plan"])
@@ -491,6 +514,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
                       HERETIC_GSQ_WIDE="1" if not job or job.state["capture_windows"]==1024 else "0",
+                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous != allocator else "0",
                       HERETIC_GSQ_LEGACY_65="1" if legacy_window else "0",
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))

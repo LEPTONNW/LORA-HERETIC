@@ -421,6 +421,8 @@ def enable_for_new_job(job, mode, percent):
         job.state["joint_recipe"] = ALIGNED
     if mode == "high":
         job.state["kl_recipe"] = ALIGNED
+        # High+ shares the High KL recipe. Preserve the stage list on resume.
+        job.state["scale_kl_recipe"] = "ggml-scale-v1"
 
 
 def prepare(job, folder, mode):

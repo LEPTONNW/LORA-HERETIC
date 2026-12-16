@@ -153,7 +153,7 @@ LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. 
 | --- | --- | --- | --- |
 | **Fast** (default) | 2 h+ | 2 choices, 32 updates, then scale correction | Compare up to 5 candidates at the default IQ2 and IQ3 budgets |
 | **Balanced** | 7 h+ | 4–6 choices, 16–96 joint updates | Up to 10 eligible candidates |
-| **High Quality** | 16 h+ | 8 choices, 32–256 joint updates | Up to 18 eligible candidates |
+| **High Quality** | 16 h+ base plus scale tuning | 8 choices, 32–256 joint updates | Up to 19 eligible candidates |
 | **High Quality+** | Depends on selected percentage | High Quality allocation with a larger block training budget | 1–100% of 335,544,320 tokens per block |
 
 The Fast estimate includes the initial sensitivity pass. A compatible cache can shorten the run.
@@ -184,6 +184,10 @@ Balanced, High Quality and High Quality+ learn the code probabilities and block 
 The KL stage uses measured throughput to adjust the draw count. Free RAM and VRAM determine how many draws run at once. When memory allows, a dedicated CUDA stream and two 32 MiB pinned buffers prefetch the next layer while the GPU processes the current one. If parallel evaluation runs out of memory, the same draws run sequentially. The JSON report records both counts in `kl_optimization.history` as `draws` and `parallel`.
 
 The final noise-free assignment competes against the incumbent before joint block refinement. Duplicate layouts, stalled improvement or limited time can shorten the allocation search. Once the KL stage begins, it completes all 32 steps even if the job exceeds its time target. A running export and its integrity checks can extend past the time target.
+
+**Scale tuning after joint refinement** runs for 32 additional steps on new HQ and Ultra exports. RCO caches BF16 logits from the selected source at all 32,768 scored positions. For a merged ARA export, these are the post-ARA reference scores. The scale pass reconstructs the full vocabulary distribution in FP32 and reruns the reference model only for missing or corrupt batches. It adjusts attention and MLP block scales across all 60 layers while keeping formats, codes and the tied embedding fixed.
+
+The tuned candidate must lower mean KL on the selection set without worsening KL P95, top-1 agreement or mean layer output NMSE. Check `scale_refinement.selected` and `scale_refinement.cache_hits` in the GGUF report. Allow **16 GiB per active or paused job** for the logits, in addition to candidate files and optimizer checkpoints. Completion releases the temporary space. Older checkpoints keep their original stages. The extra 2 h 30 min is a planning estimate pending GPU measurements.
 
 Check `plan_selection.candidates` for per-stage scores, `plan_selection.search` for iterations and stopping reason, and `iq_refinement` for the chosen IQ tensors. The final report uses separate answers. For the exact procedure, see the [quantization guide (Korean)](QUANTIZATION.md).
 

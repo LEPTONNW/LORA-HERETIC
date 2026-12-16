@@ -185,7 +185,21 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         streams = 2 * 2 * 2 * positions * hidden
         extra += sum(path.stat().st_size for slot in ("stream0.bin", "stream1.bin")
                      if (path := job.path(slot)).exists())
-    needed = 2*size + streams + (2*2**30 if job else 256*2**20)
+    scale_stage = bool(job and quality_mode == "high" and job.state.get("scale_kl_recipe")
+                       and not job.state.get("scale_kl_finished"))
+    teacher_bytes = 0
+    if scale_stage:
+        from .quant_teacher import required_bytes
+        teacher_bytes = required_bytes(job, int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][0]))
+        # The two optimizer slots replace the residual streams after the joint
+        # winner is sealed. Bound even a full set of 32-weight blocks.
+        elements = sum(math.prod(v["shape"]) for k, v in d.hdr.items()
+                       if ".layers." in k and len(v["shape"]) == 2)
+        streams = max(streams, 2*2*4*((elements+31)//32))
+        extra += sum(path.stat().st_size for slot in ("scale-teacher.bin", "scale0.bin", "scale1.bin")
+                     if (path := job.path(slot)).exists())
+        print(f"GGUF · scale KL · {teacher_bytes/2**30:.2f} GiB temporary teacher cache", flush=True)
+    needed = 2*size + streams + teacher_bytes + (2*2**30 if job else 256*2**20)
     if shutil.disk_usage(work).free + extra < needed:
         raise OSError(f"GGUF 후보와 체크포인트 저장에 {(needed-extra)/2**30:.2f} GiB의 여유 공간이 필요합니다.")
 
@@ -521,8 +535,52 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             if job:
                 if report["selected"]:
                     state.update(slot=job.other(), tag=tag, digest=job.seal(winner))
-                job.save("publish", joint_finished=True, records=copy.deepcopy(records),
+                job.save("scale KL" if scale_stage else "publish",
+                         joint_finished=True, records=copy.deepcopy(records),
                          winner=copy.deepcopy(result))
+        if scale_stage:
+            from .quant_scale import refine_scales
+            # Never change the sealed post-joint winner. Only the other
+            # candidate slot is used, including on interrupted materialization.
+            for stream in ("stream0.bin", "stream1.bin"):
+                path = job.path(stream)
+                if path.is_file():
+                    with path.open("r+b") as f:
+                        f.truncate(0)
+            slot = job.other()
+            scratch = job.open(stack, slot)
+            begin = time.monotonic()
+            report = refine_scales(winner, scratch, job)
+            quality = quality_report(scratch, label="scale_kl", reference=reference)
+            if search.groups:
+                verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
+            selection = quality["selection"]
+            if selection["token_ids_sha256"] != records[0]["token_ids_sha256"]:
+                raise ValueError("Scale KL selection inputs changed")
+            rank = key_for(quality)
+            # If joint GSQ won, the old RCO rank is no longer the incumbent.
+            incumbent = key_for(result["quality"])
+            row = dict(selection, tag="scale_kl", mean_hidden_nmse=rank[-1],
+                       actual_bpw=result["actual_bpw"], types=result["types"],
+                       eligible=True, seconds=round(time.monotonic()-begin, 3),
+                       report_metrics=quality["metrics"], parent=tag, selection_score=rank[0])
+            records.append(row)
+            passed = consider(row, quality, rank, incumbent)
+            if selection["metrics"]["kl_divergence"] >= result["quality"]["selection"]["metrics"]["kl_divergence"]:
+                passed = False
+                row.update(promoted=False, reason="no selection KL improvement")
+            report.update(parent=tag, selected=passed)
+            result["scale_refinement"] = report
+            if passed:
+                winner.close()
+                winner, tag = scratch, "scale_kl"
+                result["quality"] = quality
+                state.update(slot=slot, tag=tag, digest=job.seal(winner))
+            else:
+                scratch.close()
+            print(f"GGUF · scale KL · selected {tag}", flush=True)
+            job.save("publish", scale_kl_finished=True, records=copy.deepcopy(records),
+                     winner=copy.deepcopy(result))
         if search and search.groups:
             info = result["rco_groups"]
             info["measured_bytes"] = verify_payload(result["quality"], info["budgets"], search.groups)

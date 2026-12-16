@@ -120,7 +120,14 @@ class MeasurementGuards(unittest.TestCase):
         with patch.dict("os.environ", HERETIC_GSQ_ALIGNED="1"):
             self._resume_at_kl(True)
 
-    def _resume_at_kl(self, modern):
+    def test_scale_promotes_only_against_the_sealed_joint_candidate(self):
+        with patch.dict("os.environ", HERETIC_GSQ_ALIGNED="1"):
+            for kl, hits, accepted in ((.45, 258, False), (.43, 257, False),
+                                       (.44, 259, False), (.43, 258, True)):
+                with self.subTest(kl=kl, hits=hits):
+                    self._resume_at_kl(True, (kl, hits, accepted))
+
+    def _resume_at_kl(self, modern, scale_case=None):
         from heretic import quant_resume, quant_selection
         key = "model.language_model.layers.0.self_attn.o_proj.weight"
         layout = dict(plan={key:"IQ3_S"},objective=.1,bytes=4,payload_bpw=2.75)
@@ -139,6 +146,10 @@ class MeasurementGuards(unittest.TestCase):
             if modern:
                 if label != "fast_reference":
                     q = quality(kl=.4, hits=257)
+                if label == "block_joint":
+                    q = quality(kl=.44)
+                if label == "scale_kl":
+                    q = quality(kl=scale_case[0], hits=scale_case[1])
                 q["by_group"] = {"ko": q["metrics"].copy()}
                 q["selection"]["by_group"] = {"ko": q["selection"]["metrics"].copy()}
             q["selection"]["token_ids_sha256"] = "123"
@@ -149,7 +160,20 @@ class MeasurementGuards(unittest.TestCase):
             (work/"capture.json").write_text("{}")
             (work/"plan-IQ2_S.json").write_text(json.dumps(dict(
                 profile="IQ2_S",target=2.75,bytes=4,rco_steps=1)))
-            modules = dict(dense31=SimpleNamespace(work=work),
+            def joint(handle, **kw):
+                if scale_case:
+                    handle.seek(0)
+                    handle.write(b"join")
+                return dict(layers=[dict(accepted=True)] if scale_case else [])
+
+            def refine(parent, scratch, job):
+                self.assertTrue(job.state["joint_finished"])
+                parent.seek(0)
+                self.assertEqual(parent.read(), b"join")
+                scratch.write(b"tune")
+                return dict(steps=32)
+
+            modules = dict(dense31=SimpleNamespace(work=work,pre="",hdr={"embed_tokens.weight":{"shape":[5,2]}}),
                            quality_data31=SimpleNamespace(GSQ_STEPS=32, REFIT_STEPS=1),
                            allocate31=SimpleNamespace(solve=solve),
                            export31=SimpleNamespace(write_candidate=write,
@@ -160,10 +184,14 @@ class MeasurementGuards(unittest.TestCase):
                   patch("heretic.quant_report.quality_report",side_effect=evaluate),
                   patch("heretic.quantization.current_plan",return_value=True),
                   patch("heretic.quantization.models",return_value=[]),
-                  patch("heretic.quant_block.refine_blocks",return_value=dict(layers=[])),
+                  patch("heretic.quant_block.refine_blocks",side_effect=joint),
+                  patch("heretic.quant_teacher.required_bytes",return_value=0),
+                  patch("heretic.quant_scale.refine_scales",side_effect=refine) as tuning,
                   patch("heretic.quant_kl.refine",side_effect=[KeyboardInterrupt,(None,{},dict(steps=0))])):
                 job = quant_resume.Job("a"*32,["--quality","high","output","IQ2_S","test"])
                 job.state["quality_policy"] = guard.VERSION
+                if scale_case:
+                    job.state["scale_kl_recipe"] = "ggml-scale-v1"
                 job.bind("output","IQ2_S","test","sig","tok",work,"alloc",None)
                 target = job.path("publish.part")
                 args = (target,"IQ2_S","test",work)
@@ -172,6 +200,14 @@ class MeasurementGuards(unittest.TestCase):
                 restored = quant_resume.Job(job.key)
                 with patch.object(quant_resume,"active",restored):
                     result = quant_selection.choose(*args,quality_mode="high")
+                if scale_case:
+                    tuning.assert_called_once()
+                    accepted = scale_case[2]
+                    self.assertEqual(result["scale_refinement"]["selected"], accepted)
+                    self.assertEqual(target.read_bytes(), b"tune" if accepted else b"join")
+                    self.assertEqual(result["plan_selection"]["selected"], "scale_kl" if accepted else "block_joint")
+                    return
+                tuning.assert_not_called()
                 self.assertEqual(result["plan_selection"]["selected"],"fast_reference")
                 self.assertEqual(result["projection_floors"],{key:"IQ3_S"})
                 self.assertEqual(target.read_bytes(),b"fast")

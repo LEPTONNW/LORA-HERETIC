@@ -119,6 +119,7 @@ class Search:
         self.audit = {}
         self.no_gain = 0
         self.best = None
+        self.bounded = False
         self.replay = 0
         self.first_stage = None
         self.policies = None
@@ -279,7 +280,7 @@ class Search:
         return bool(self.replay) or self.cutoff - self.clock() > estimate
 
     def observe(self, layout, rank, quality, elapsed, evaluation):
-        from .quant_guard import promotion
+        from .quant_guard import bounded_promotion, promotion
         from .quant_policy import aligned
         if self.raw and self.policies is None and not self.dual:
             return
@@ -291,7 +292,11 @@ class Search:
             raise ValueError("Invalid selection drift")
         strict = aligned() and ("fast_variant" in layout or layout.get("embedding_imatrix") is False or
                                 (not self.raw and self.policies is not None))
-        promoted, _ = promotion(rank, self.best, strict=strict)
+        if self.bounded:
+            initial = self.history[0]["rank"] if self.history else None
+            promoted = bounded_promotion(rank, self.best, initial)["passed"]
+        else:
+            promoted, _ = promotion(rank, self.best, strict=strict)
         weighted = layout.get("embedding_imatrix", True) if self.raw else self.embedding_imatrix
         self.history.append(dict(rank=rank, plan=layout["plan"], drift=drift, promoted=promoted,
                                  embedding_imatrix=weighted,

@@ -16,6 +16,7 @@ import numpy as np
 
 from .quant_calibration import EXPANDED, LENGTH, SOURCE_VERSION, _LimitedShard, _digest
 from .quant_resume import _path
+from .quant_plus import downloading
 
 FINEWEB2 = "HuggingFaceFW/fineweb-2"
 FW_REV = "af9c13333eb981300149d5ca60a8e9d659b276b9"
@@ -51,7 +52,10 @@ def _groups(client, source, columns, limit):
         shard.url = ("https://huggingface.co/datasets/" + shard.label + "/resolve/"
                      + source["revision"] + "/" + source["shard"])
         with pq.ParquetFile(shard, pre_buffer=True) as table:
-            for i in range(min(limit, table.num_row_groups)):
+            if source.get("proportional"):
+                limit = table.num_row_groups
+                shard.limit = shard.size + 2**20
+            for i in range(source.get("start_group", 0), min(limit, table.num_row_groups)):
                 group = table.read_row_group(i, columns=columns, use_threads=False)
                 yield i, group.to_pylist()
 
@@ -69,7 +73,8 @@ def _tokens(tokenizer, text):
 
 def _language(client, source, tokenizer):
     label = source["name"]
-    hosts, seen = set(), set()
+    hosts = {r["host"] for r in source.get("previous", ())}
+    seen = set()
     columns = ["text", "url", "language_score"]
     for group, rows in _groups(client, source, columns, 24):
         for index, row in enumerate(rows):
@@ -139,7 +144,8 @@ def _blob(client, row):
 
 
 def _code(client, source, tokenizer):
-    repos, seen = set(), set()
+    repos = {r["repo_name"] for r in source.get("previous", ())}
+    seen = {r["blob_id"] for r in source.get("previous", ())}
     tried = 0
     language = CODE[source["name"]][3]
     for group, rows in _groups(client, source, None, 32):
@@ -188,7 +194,7 @@ def _cached(source, client, cache, tokenizer, tokenizer_id):
         print(f"GSQ · {source['dataset']} · {label} · sampling {count} windows", flush=True)
         sample = _language if label in LANG else _code
         records, windows = [], []
-        with closing(sample(client, source, tokenizer)) as it:
+        with downloading(label), closing(sample(client, source, tokenizer)) as it:
             for ids, record in it:
                 windows.append(ids)
                 records.append(record)

@@ -4,6 +4,7 @@ import {once} from 'node:events'
 import {join} from 'node:path'
 import {createInterface} from 'node:readline'
 import {clean} from './logs.mjs'
+import {QuantProgress} from './quant-progress.mjs'
 
 const next=(items,index,delta)=>items.length ? (index+delta+items.length)%items.length : 0
 const local='http://127.0.0.1:18761'
@@ -28,6 +29,44 @@ export class Workbench {
     return {percent,tokens,steps:Math.ceil(tokens/4096),windows:Math.ceil(tokens/(20*4096))*4}
   }
   exportPrompt=null
+  lowDisk=''
+  diskStop(drive){
+    this.lowDisk=drive
+    this.ui.notice=this.ui.t('qNoSpace')+'  '+drive
+    this.ui.logs.add(this.ui.notice,'WARN')
+    this.ui.dirty=true
+  }
+  diskPath(disk,send){
+    this.exportPrompt={disk,send,draft:'',proceed:true,error:disk.error}
+    this.ui.dirty=true
+  }
+  diskAnswer(proceed){
+    const p=this.exportPrompt
+    if(!p?.disk)return
+    const folder=p.draft.trim().replace(/^"(.*)"$/,'$1')
+    if(proceed && !/^[a-z]:[\\/]/i.test(folder)){p.error='path';return}
+    this.exportPrompt=null
+    this.ui.dirty=true
+    p.send(proceed?folder:null)
+  }
+  diskInput(value,key){
+    const p=this.exportPrompt
+    if(key.escape || key.ctrl && value==='c')this.diskAnswer(false)
+    else if(key.return)this.diskAnswer(p.proceed)
+    else if(key.tab || key.leftArrow || key.rightArrow)p.proceed=!p.proceed
+    else if(key.backspace || key.delete)p.draft=Array.from(p.draft).slice(0,-1).join('')
+    else if(key.ctrl && value==='u')p.draft=''
+    else if(value && !key.ctrl && !key.meta){
+      p.draft=Array.from(p.draft+clean(value)).slice(0,2048).join('')
+      p.proceed=true
+      p.error=''
+    }
+    return true
+  }
+  warnUltra(percent,format,output,start){
+    this.exportPrompt={quality:'high_plus',percent,format,output,start,proceed:false,key:this.selectionKey()}
+    this.ui.dirty=true
+  }
   selectionKey(){
     return JSON.stringify([this.sourcePath,this.source?.name,this.repair?.id,this.repair?.receipt,
       this.format,this.quality,this.outputName()])
@@ -35,10 +74,16 @@ export class Workbench {
   answerExport(proceed){
     const prompt=this.exportPrompt, ui=this.ui
     if(!prompt)return
+    if(prompt.disk)return this.diskAnswer(proceed)
     this.exportPrompt=null
-    this.qIndex=4
     ui.dirty=true
     ui.notice=''
+    if(prompt.start){
+      if(!proceed){ui.notice=ui.t('qUltraCancelled');return}
+      if(ui.closing || prompt.key!==this.selectionKey()){ui.notice=ui.t('qSelectionChanged');return}
+      return prompt.start()
+    }
+    this.qIndex=4
     if(!proceed){
       ui.notice=ui.t('qDeferred')
       return
@@ -103,7 +148,23 @@ export class Workbench {
   jobBpw=null
   job=null
   jobStatus=''
+  progress=null
+  get displayedProgress(){
+    if(this.job && this.progress)return this.progress
+    const card=this.qIndex===7?this.checkpoint:null
+    if(!card && this.progress && this.progressKey===this.selectionKey())return this.progress
+    const profile=card?this.formats.find(p=>p.profile===card.profile):this.profile
+    const config={quality:card?.quality??this.quality,mixed:!!profile?.rco,
+      repair:card?!!card.replace:!!this.repair,measure:card?card.profile==='GSQ':this.qIndex===3 && !this.repair}
+    const preview=new QuantProgress(config,card)
+    if(card)preview.status='paused'
+    return preview
+  }
   detail=''
+  downloads=new Set()
+  get downloadStatus(){
+    return this.downloads.size?this.ui.t('qDownloading')+'  ·  '+[...this.downloads].join(' + '):''
+  }
   get sources(){return [...(this.ui.stats.sources || []),...this.files.filter(f=>f.folder)]}
   get formats(){return this.ui.stats.formats || []}
   get files(){return this.ui.stats.ggufs || []}
@@ -161,9 +222,33 @@ export class Workbench {
     for(const stream of [child.stdout,child.stderr]){
       const events=createInterface({input:stream,crlfDelay:Infinity})
       events.on('line',line=>{
-        const text=clean(line)
+        let text=clean(line)
         if(!text)return
-        if(quant && stream===child.stdout)this.detail=text
+        if(quant && stream===child.stdout){
+          if(this.job!==child)return
+          if(this.progress?.observe(text)){this.ui.dirty=true;return}
+          if(text.startsWith('HERETIC-DISK-LOW ')){
+            this.diskStop(text.slice('HERETIC-DISK-LOW '.length))
+            return
+          }
+          if(text.startsWith('HERETIC-DISK-PATH ')){
+            const data=JSON.parse(text.slice('HERETIC-DISK-PATH '.length))
+            this.diskPath(data,path=>child.stdin.write('checkpoint '+JSON.stringify(path)+'\n'))
+            return
+          }
+          const event=text.match(/^GSQ-DOWNLOAD ([+-]) (.+)$/)
+          if(event){
+            const [,op,label]=event
+            if(op==='+')this.downloads.add(label)
+            else this.downloads.delete(label)
+            this.ui.dirty=true
+            if(op==='-')return
+            text=this.ui.t('qDownloading')+'  ·  '+label
+            this.ui.logs.add(text,'STAGE')
+            return
+          }
+          this.detail=text
+        }
         this.ui.logs.add(text,/ERROR|Exception|Error:|Traceback/.test(text)?'ERROR':'TUI')
         this.ui.dirty=true
       })
@@ -186,14 +271,20 @@ export class Workbench {
     this.confirming='repair'
   }
   launchQuant(args){
-    return spawn(this.python,['-u','-m','heretic.quantization',...args],this.options)
+    return spawn(this.python,['-u','-m','heretic.quantization',...args],
+      {...this.options,env:{...(this.options?.env||process.env),HERETIC_INK_DISK:'1',HERETIC_INK_PROGRESS:'1'}})
   }
-  async quant(measure,approved=null,targetBpw=approved?.targetBpw ?? null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null){
+  async quant(measure,approved=null,targetBpw=approved?.targetBpw ?? null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null,confirmed=false){
     if(this.preparing || this.job || this.exportPrompt)return
     const source=this.source, selection=this.selectionKey()
     const plus=!measure && this.quality==='high_plus'
     if(plus && percent==null && !approved && !this.repair && source){
       this.configurePlus(p=>this.quant(false,null,targetBpw,fresh,p))
+      return
+    }
+    if(plus && !confirmed && Number.isInteger(percent) && percent>=1 && percent<=100){
+      this.warnUltra(percent,this.format,this.outputName(targetBpw),
+        ()=>this.quant(false,approved,targetBpw,fresh,percent,true))
       return
     }
     this.preparing=true
@@ -225,30 +316,42 @@ export class Workbench {
     if(measure && this.quality!=='fast')args.unshift('--measure-quality',this.quality==='balanced'?'balanced':'high')
     return this.runQuant(args,profile,approved,targetBpw,separate)
   }
-  async resume(saved){
-    if(!saved || this.job || this.preparing)return
+  async resume(saved,confirmed=false){
+    if(!saved || this.job || this.preparing || this.exportPrompt)return
+    if(saved.quality==='high_plus' && !confirmed){
+      const snapshot={...saved}
+      this.warnUltra(saved.gsq_percent,saved.profile,saved.name,()=>this.resume(snapshot,true))
+      return
+    }
     this.preparing=true
     await this.refresh()
     this.preparing=false
-    if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>c.id===saved.id && c.replace===saved.replace)){
+    if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>
+      ['id','replace','quality','gsq_percent','name','profile','source'].every(k=>c[k]===saved[k]))){
       this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
     }
-    this.selectedQuality=['balanced','high_plus'].includes(saved.quality)?saved.quality:'high'
+    this.selectedQuality=['fast','balanced','high_plus'].includes(saved.quality)?saved.quality:'high'
     if(saved.gsq_percent)this.plusPercent=saved.gsq_percent
-    this.format=saved.profile
+    if(saved.profile!=='GSQ')this.format=saved.profile
     this.sourcePath=saved.source
-    this.filename=saved.name
+    this.filename=saved.profile==='GSQ'?'':saved.name
     this.qIndex=4
     this.runQuant([saved.replace?'--resume-replace':'--resume',saved.id],saved.profile,
-      saved.replace?saved:null,null,false)
+      saved.replace?saved:null,null,false,saved)
   }
-  runQuant(args,profile,approved,targetBpw,separate){
+  runQuant(args,profile,approved,targetBpw,separate,card=null){
     const ui=this.ui
     const scan=profile==='GSQ' && !approved ? {
       key:this.selectionKey(),quality:this.quality,format:this.format,mixed:!!this.profile?.rco,
       output:this.outputName(),proceed:false
     } : null
     const job=this.job=this.launchQuant(args)
+    this.progress=new QuantProgress({quality:this.quality,mixed:!!this.profile?.rco,
+      measure:profile==='GSQ',repair:!!approved},card)
+    this.progress.status='running'
+    this.progressKey=this.selectionKey()
+    this.lowDisk=''
+    this.downloads.clear()
     // A resumed export keeps its original name even if it predates quality suffixes.
     const resuming=args[0]==='--resume' || args[0]==='--resume-replace'
     this.jobOutput=profile==='GSQ'?'':resuming?this.filename:args.at(-1)
@@ -259,6 +362,9 @@ export class Workbench {
     ui.logs.add(this.detail,'STAGE')
     this.log(job,true)
     job.once('close',code=>{
+      this.progress.finish(code)
+      this.downloads.clear()
+      if(this.exportPrompt?.disk)this.exportPrompt=null
       this.job=null
       this.confirming=''
       if(approved && !separate && code===0){
@@ -266,8 +372,10 @@ export class Workbench {
         this.filename=''
         if(this.fileId===approved.id)this.fileId=''
       }
+      this.progressKey=this.selectionKey()
       const kept=!separate && code===3
-      this.jobStatus=code===0?(separate?'qSavedSeparate':'qDone'):kept?'qKept':code===130?'qStop':'qFailed'
+      this.jobStatus=code===75?'qNoSpace':code===0?(separate?'qSavedSeparate':'qDone'):kept?'qKept':code===130?'qStop':'qFailed'
+      this.lowDisk=''
       if(scan && code===0 && !ui.closing){
         this.jobStatus='qMeasured'
         this.exportPrompt=scan
@@ -334,6 +442,7 @@ export class Workbench {
   }
   input(value,key){
     const ui=this.ui
+    if(this.exportPrompt?.disk)return this.diskInput(value,key)
     if(this.exportPrompt){
       const prompt=this.exportPrompt
       if(key.leftArrow || key.upArrow)prompt.proceed=true

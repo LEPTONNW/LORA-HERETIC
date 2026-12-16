@@ -15,6 +15,11 @@ _events = None
 _answers = queue.Queue()
 
 
+def disk_request():
+    if _events is not None:
+        return lambda data: send("disk_path", **data)
+
+
 def send(event, **data):
     if _events is not None:
         _events.write((json.dumps(dict(event=event, **data)) + "\n").encode("ascii"))
@@ -32,8 +37,17 @@ class _Prompt:
         )
 
     def unsafe_ask(self):
+        from .disk_guard import stopped
+        if stopped():
+            raise KeyboardInterrupt
         send("ask", **self.data)
-        value = _answers.get()
+        while True:
+            try:
+                value = _answers.get(timeout=.25)
+                break
+            except queue.Empty:
+                if stopped():
+                    raise KeyboardInterrupt
         if value is None:
             raise KeyboardInterrupt
         if self.data["kind"] == "select":
@@ -83,12 +97,17 @@ def _commands():
             while b"\n" in buf:
                 line, _, buf = buf.partition(b"\n")
                 command = json.loads(line)
-                if command.get("interrupt"):
+                if "checkpoint" in command:
+                    from .disk_guard import reply
+                    reply(command["checkpoint"])
+                elif command.get("interrupt"):
                     _thread.interrupt_main()
                 else:
                     _answers.put(command["answer"])
     except (OSError, ValueError, KeyError):
         pass
+    from .disk_guard import reply
+    reply(None)
     _answers.put(None)
     _thread.interrupt_main()
 

@@ -28,6 +28,12 @@ def summary(quality):
                                         "input_set","token_ids_sha256","device","metrics")}
 
 
+def report_snapshot(quality):
+    # Keep just the held-out measurements needed for publication and re-check.
+    return dict(summary(quality), layers=[
+        dict(hidden_state_nmse=x["hidden_state_nmse"]) for x in quality["layers"]])
+
+
 def comparable(old, new):
     """Both passes must contain valid scores on the exact same answer mask."""
     if (old["schema"] != 2 or not old["token_ids_sha256"]
@@ -46,13 +52,41 @@ def improved(old, new):
     return gain >= 0 and hits >= 0 and (gain >= 1e-6 or hits > 0)
 
 
+def replacement_check(original, previous, candidate):
+    from .quant_guard import report_gate
+
+    current = report_gate(previous, candidate, bounded=True)
+    first = report_gate(original, candidate, bounded=True)
+    return dict(previous=current, original=first, passed=current["passed"] and first["passed"])
+
+
 def replacement_allowed(result, key):
+    from .quant_guard import ACCEPTANCE, needs_initial_report, report_gate
+
     repair = result["repair"]
     gate = repair["comparison"]
-    return (repair.get("save_mode", "replace") == "replace"
-            and result.get("same_bpw_comparison", {}).get("passed", True) is True
-            and repair["previous_id"]==key and gate["accepted"] is True
-            and gate["candidate"]==summary(result["quality"])
+    if (repair.get("save_mode", "replace") != "replace" or repair["previous_id"] != key
+            or gate["accepted"] is not True
+            or result.get("same_bpw_comparison", {}).get("passed", True) is not True):
+        return False
+    plan = result.get("plan_selection", {})
+    if plan.get("acceptance_policy") == ACCEPTANCE:
+        try:
+            previous, candidate = gate["previous"], gate["candidate"]
+            publication = result["same_bpw_comparison"]
+            if (gate.get("policy") != ACCEPTANCE or publication.get("separate") is not False
+                    or not all(c["passed"] is True for c in publication["checked"])
+                    or candidate != report_snapshot(result["quality"])
+                    or not comparable(previous, candidate)):
+                return False
+            if needs_initial_report(plan):
+                if not report_gate(plan["initial_report"], candidate, bounded=True)["passed"]:
+                    return False
+            check = replacement_check(gate["original"], previous, candidate)
+            return check["passed"] and gate["decision"] == check
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            return False
+    return (gate["candidate"] == summary(result["quality"])
             and improved(gate["previous"],gate["candidate"]))
 
 
@@ -83,12 +117,25 @@ def _publish_bytes(candidate, path, profile, result):
     size = os.fstat(candidate.fileno()).st_size
     digest = hashlib.sha256()
     print(f"GGUF · 선택한 파일 저장 중 · {size/2**30:.2f} GiB",flush=True)
-    from .quant_resume import active as job
+    from .quant_resume import active as job, progress
+    # Copy and verify the file. The worker exit status confirms publication.
+    total = 2 * size
+    completed = 0
+    interval = max(1, total // 100)
+    def advance(count):
+        nonlocal completed
+        previous = completed
+        completed += count
+        if completed // interval != previous // interval or completed == total:
+            progress(phase="Save", done=completed, total=total)
     mode = "wb" if job and path == job.path("publish.part") else "xb"
     with path.open(mode) as output:
+        from .disk_guard import check
         while chunk := candidate.read(16*2**20):
+            check()
             digest.update(chunk)
             output.write(chunk)
+            advance(len(chunk))
         output.flush()
         os.fsync(output.fileno())
     if (path.stat().st_size != size or
@@ -99,6 +146,7 @@ def _publish_bytes(candidate, path, profile, result):
     with path.open("rb") as saved:
         while chunk := saved.read(16*2**20):
             check.update(chunk)
+            advance(len(chunk))
     if check.digest() != digest.digest():
         raise ValueError("Saved GGUF checksum mismatch")
     result["sha256"] = digest.hexdigest()
@@ -118,27 +166,47 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
 
     mixed = profile in RCO
     balanced = quality_mode == "balanced"
-    from .quant_guard import VERSION, WEIGHTS, publish_allowed, promotion
+    from .quant_guard import (VERSION, WEIGHTS, ACCEPTANCE, LIMITS, MIN_GAIN, JOINT_GAIN,
+                              publish_allowed, promotion, bounded_promotion)
     from .quant_policy import aligned, VERSION as evaluation_policy
     from . import quant_gemma as gemma
     from . import quant_fast as fast
     guarded = bool(job and job.state.get("quality_policy") == VERSION)
     modern = aligned()
+    bounded = bool(job and job.state.get("acceptance_policy") == ACCEPTANCE)
+    if bounded and not modern:
+        raise ValueError("Bounded acceptance requires the aligned evaluation protocol")
 
     def consider(record, quality, rank, incumbent, *, seed=False):
         strict = modern and (guarded or dual) and not seed
-        passed, regressions = promotion(rank, incumbent, strict=strict)
+        if bounded:
+            if incumbent is None:
+                job.state["initial_report"] = report_snapshot(quality)
+            initial = records[0]["rank"] if incumbent is not None else None
+            decision = bounded_promotion(rank, incumbent, initial)
+            record["acceptance"] = decision
+            passed = decision["passed"]
+            checks = decision["checks"]
+            regressions = sorted({k for check in checks.values() for k in check["regressions"]})
+            strict = False
+            if decision["relaxed"]:
+                print(f"GGUF · {record['tag']} · 허용 범위 내 채택 · {', '.join(regressions)}", flush=True)
+            elif not passed:
+                reasons = [f"{label}={','.join(c['reasons'])}" for label,c in checks.items() if not c["passed"]]
+                print(f"GGUF · {record['tag']} · 기존 후보 유지 · {' '.join(reasons)}", flush=True)
+        else:
+            passed, regressions = promotion(rank, incumbent, strict=strict)
         if modern:
             record.update(promoted=passed, regressions=regressions, require_no_regression=strict,
                           report_metrics=quality["metrics"], report_by_group=quality["by_group"],
                           report_mean_hidden_nmse=math.fsum(
                               layer["hidden_state_nmse"] for layer in quality["layers"]) / len(quality["layers"]))
-            if regressions:
+            if regressions and not bounded:
                 print(f"GGUF · {record['tag']} · 기존 후보 유지 · 악화 {', '.join(regressions)}", flush=True)
         return passed
 
     def key_for(quality):
-        return selection_key(quality, balanced=balanced, guarded=guarded or dual)
+        return selection_key(quality, balanced=balanced, guarded=guarded or dual or bounded)
 
     plan_file = work/f"plan-{profile}.json"
     if mixed and not current_plan(plan_file, profile, target_bpw=target_bpw):
@@ -151,6 +219,11 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         plans.append(("development",plan["alternative"]))
     if dual:
         def fast_winner():
+            # The next Fast proposal depends on the winner at that point in
+            # the original sequence, which can differ from the final winner.
+            if job and not search and replayed and replayed < len(records):
+                row = next(r for r in reversed(records[:replayed]) if r.get("promoted"))
+                return row["embedding_type"], row["drift"], row.get("embedding_imatrix", True)
             incumbent = options[0][2]
             return (incumbent["plan"]["token_embd.weight"],
                     [layer["selection_hidden_state_nmse"] for layer in incumbent["quality"]["layers"]],
@@ -222,6 +295,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         search = Search(quality_mode, started if started is not None else time.monotonic(),
                         rows, plan, allocate31.solve, seconds=seconds)
         search.policies = policies
+        search.bounded = bounded
         search.fast_rows = fast_rows
         if job and job.state.get("rco_sampling"):
             from .quant_sampling import checkpoint_limit
@@ -250,9 +324,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         if job:
             state = job.state
             records = copy.deepcopy(state.get("records", []))
-            search.solutions = state.get("solutions", [])
-            search.replay = len(records) + int("encoding" in state)
-            search.first_stage = records[0]["tag"] if records else state.get("encoding", [None,None])[1]
+            if search:
+                search.solutions = state.get("solutions", [])
+                search.replay = len(records) + int("encoding" in state)
+                search.first_stage = records[0]["tag"] if records else state.get("encoding", [None,None])[1]
             if state["slot"]:
                 winner = job.open(stack, state["slot"], keep=True)
                 if job.seal(winner) != state["digest"]:
@@ -263,7 +338,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     search.floors = state.get("projection_floors", {})
                 if repair:
                     shared = {v["name"]:v for v in result["repair"]["remeasured"]}
-            if state.get("search_finished"):
+            if not search and state.get("fast_finished"):
+                plans = ()
+            if search and state.get("search_finished"):
                 plans = ()
                 search.fast_extras = sum(r["tag"] in fast.EXTRA for r in records)
                 search.runs = state["runs"]
@@ -287,8 +364,11 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             if job and replayed < len(records):
                 from .quant_search import fingerprint
                 row = records[replayed]
-                if row["tag"] != tag or row["plan_sha256"] != fingerprint(layout):
+                if row["tag"] != tag or row["plan_sha256"] != (fingerprint(layout) if layout else None):
                     raise ValueError("Stored candidate sequence differs from current allocator")
+                if not search:
+                    replayed += 1
+                    continue
                 cached = dict(layers=[dict(selection_hidden_state_nmse=x) for x in row["drift"]])
                 accepted = search.observe(layout, tuple(row["rank"]), cached, row["seconds"], row["eval_seconds"])
                 if modern and accepted != row["promoted"]:
@@ -296,7 +376,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 replayed += 1
                 search.replay -= 1
                 continue
-            if job:
+            if job and search:
                 search.replay = 0
             limit = search.config["proposals"] if search else (
                 len(gemma.HEADS) + int(gemma.adaptive()) if dual else len(plans))
@@ -310,11 +390,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             if job:
                 from .quant_search import fingerprint
                 slot = job.other()
-                token = [slot, tag, len(records), fingerprint(layout)]
+                token = [slot, tag, len(records), fingerprint(layout) if layout else None]
                 keep = state.get("encoding") == token and job.path(slot+".part").is_file()
-                job.save("encode · "+tag, encoding=token, solutions=search.solutions)
+                job.save("encode · "+tag, encoding=token, solutions=search.solutions if search else [])
                 handle = job.open(stack, slot, keep=keep)
-                search.resume_encoder = True
+                if search:
+                    search.resume_encoder = True
             else:
                 handle = stack.enter_context(tempfile.NamedTemporaryFile(
                     mode="w+b",dir=work,prefix="candidate-",suffix=".gguf",delete=True))
@@ -377,7 +458,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                         records[-1]["custom_rows"] = sum(r["custom_rows"] for r in result["fast_encoder"].values())
                         print(f"GGUF · {tag} · GGML {records[-1]['native_rows']:,} / "
                               f"GSQ {records[-1]['custom_rows']:,} rows", flush=True)
-            if balanced or guarded or dual:
+            if balanced or guarded or dual or bounded:
                 records[-1]["selection_score"] = rank[0]
             promoted = not control and consider(
                 records[-1], quality, rank, options[0][0] if options else None,
@@ -405,19 +486,23 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 if repair:
                     shared = {row["name"]:row for row in details["remeasured"]}
             if job:
+                if not search:
+                    records[-1].update(plan_sha256=token[-1], promoted=promoted)
                 records[-1].update(drift=[row["selection_hidden_state_nmse"] for row in quality["layers"]],
                                    rank=list(rank), eval_seconds=time.monotonic()-eval_started)
                 replayed = len(records)
                 if options and options[0][1] is handle:
                     state.update(slot=slot, tag=tag, winner=copy.deepcopy(result), digest=job.seal(handle))
                 state.pop("encoding", None)
-                job.save("selection", records=copy.deepcopy(records), solutions=search.solutions)
-            if balanced or guarded or dual:
+                job.save("selection", records=copy.deepcopy(records), solutions=search.solutions if search else [])
+            if balanced or guarded or dual or bounded:
                 print(f"GGUF · {tag} · KL P95 {selection['metrics']['kl_p95']:.6f} · score {rank[0]:.6f}", flush=True)
             print(f"GGUF · {tag} · selection KL {selection['metrics']['kl_divergence']:.6f} · "
                   f"top-1 {selection['metrics']['top1_agreement_pct']:.2f}%",flush=True)
 
-        if job and not state.get("search_finished"):
+        if job and not search and not state.get("fast_finished"):
+            job.save("Fast · GGUF", fast_finished=True)
+        if job and search and not state.get("search_finished"):
             if balanced:
                 state["balanced_plan"] = search.winning_layout
             elif guarded:
@@ -522,6 +607,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                     actual_bpw=result["actual_bpw"], types=result["types"],
                                     eligible=True, seconds=round(time.monotonic()-begin, 3),
                                     report_metrics=quality["metrics"], parent=tag))
+                if bounded:
+                    records[-1]["full_blocks"] = sum(
+                        layer.get("block_comparison", {}).get("selected") == "full"
+                        for layer in report["layers"])
                 if balanced or guarded:
                     records[-1]["selection_score"] = rank[0]
                 if consider(records[-1], quality, rank, incumbent):
@@ -566,7 +655,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                        report_metrics=quality["metrics"], parent=tag, selection_score=rank[0])
             records.append(row)
             passed = consider(row, quality, rank, incumbent)
-            if selection["metrics"]["kl_divergence"] >= result["quality"]["selection"]["metrics"]["kl_divergence"]:
+            if not bounded and selection["metrics"]["kl_divergence"] >= result["quality"]["selection"]["metrics"]["kl_divergence"]:
                 passed = False
                 row.update(promoted=False, reason="no selection KL improvement")
             report.update(parent=tag, selected=passed)
@@ -595,6 +684,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                          order=["kl_asc","top1_desc","mean_hidden_nmse_asc"])
         if modern:
             result["plan_selection"]["evaluation_policy"] = evaluation_policy
+        if bounded:
+            result["plan_selection"].update(acceptance_policy=ACCEPTANCE, limits=LIMITS,
+                                            min_nmse_gain=MIN_GAIN, joint_nmse_gain=JOINT_GAIN,
+                                            initial_report=state.get("initial_report"))
         if balanced:
             result["plan_selection"]["order"].insert(0, "selection_score_asc")
             result["plan_selection"]["score_weights"] = dict(kl_divergence=.95, kl_p95=.05)
@@ -622,7 +715,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     r["tag"] for r in records[:2] if r["embedding_type"] == result["embedding_type"])
         if guarded:
             result["projection_floors"] = search.floors
-        if guarded or dual:
+        if guarded or dual or bounded:
             result["plan_selection"].update(order=["score_asc","kl_asc","p95_asc","top1_desc","mean_hidden_nmse_asc"],
                                            score_weights=WEIGHTS, transform="x/(1+x) except disagreement")
             if search:
@@ -637,18 +730,28 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             print(f"GGUF · 기존 24문항 결과를 새 평가 기준으로 재측정 · {path.name}", flush=True)
             return quality_report(path, label="previous", reference=reference)
 
-        allowed = not guarded or publish_allowed(
+        allowed = not (guarded or bounded) or publish_allowed(
             result, job, work, separate=bool(repair and repair["save_mode"] == "separate"),
             remeasure=remeasure if modern else None)
         if repair:
-            before, after = summary(baseline), summary(result["quality"])
+            snapshot = report_snapshot if bounded else summary
+            before, after = snapshot(baseline), snapshot(result["quality"])
             mode = repair["save_mode"]
             if mode not in ("replace", "separate") or not comparable(before, after):
                 raise ValueError("기존 파일과 새 후보의 평가 기준 또는 측정값이 유효하지 않습니다.")
-            meets_gate = (improved(before, after)
+            if bounded:
+                # Carry the first approved GGUF through successive replacements.
+                # A separately saved file starts its own chain when it is picked.
+                last = prior.get("repair", {}).get("comparison", {})
+                original = (last["original"] if last.get("policy") == ACCEPTANCE
+                            and last.get("accepted") is True else before)
+                comparison = replacement_check(original, before, after)
+            meets_gate = ((comparison["passed"] if bounded else improved(before, after))
                           and result.get("same_bpw_comparison", {}).get("passed", True))
             gate = dict(previous=before, candidate=after, meets_quality_gate=meets_gate,
                         accepted=mode == "replace" and meets_gate)
+            if bounded:
+                gate.update(policy=ACCEPTANCE, original=original, decision=comparison)
             result["repair"]["comparison"] = gate
             d.savejson(work/"comparison.json",dict(previous_id=prior["id"],save_mode=mode,
                                                    previous_bpw=prior.get("actual_bpw"),

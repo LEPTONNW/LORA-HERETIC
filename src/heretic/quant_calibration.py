@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from .project_paths import ROOT
-from .quant_plus import DATASET, LENGTH, REVISION, SHARD, _RemoteShard
+from .quant_plus import DATASET, LENGTH, REVISION, SHARD, MIX_RECIPE, _RemoteShard, downloading
 from .quant_resume import _path
 
 RECIPE = "fineweb-mix-v1"
@@ -59,10 +59,11 @@ def topic(text):
 
 class _LimitedShard(_RemoteShard):
     transferred = 0
+    limit = LIMIT
 
     def read(self, size=-1):
-        if size < 0 or self.transferred + size > LIMIT:
-            raise OSError(f"{self.label} selection reached the 200 MB read limit.")
+        if size < 0 or self.transferred + size > self.limit:
+            raise OSError(f"{self.label} selection reached the {self.limit/1e6:.0f} MB read limit.")
         data = super().read(size)
         self.transferred += len(data)
         return data
@@ -74,18 +75,31 @@ def _source_groups(source):
         # Deterministic, spread across the shard. Never fetch other columns.
         groups = list(range(table.num_row_groups))
         random.Random(SEED).shuffle(groups)
-        for i in groups[:64]:
+        for i in groups[getattr(source, "start_group", 0):getattr(source, "stop_group", 64)]:
             chunk = table.read_row_group(i, columns=["text", "url", "score"], use_threads=False)
             yield i, chunk.to_pylist()
 
 
-def _select(tokenizer, source, counts=WEB):
-    pools = {label: [] for label in counts}
+def _select(tokenizer, source, counts=WEB, *, pools=None, checkpoint=None):
+    if pools is None:
+        pools = {label: [] for label in counts}
     seen, hosts, fragments = set(), Counter(), set()
+    # Compact hashes bound RAM for the larger GSQ+ sample. Keep the original
+    # tuple comparison for earlier recipes so their selections do not change.
+    def pieces_of(tokens):
+        if checkpoint:
+            raw = np.asarray(tokens, dtype="<i4").tobytes()
+            return {hashlib.sha256(raw[x:x+256]).digest() for x in range(0, len(raw), 256)}
+        return {tuple(tokens[x:x+64]) for x in range(0, LENGTH, 64)}
+    for pool in pools.values():
+        for ids, record in pool:
+            seen.add(record[3])
+            hosts[record[4]] += 1
+            fragments.update(pieces_of(ids))
     used = []
     groups = _source_groups(source)
     try:
-        for group, rows in groups:
+        for ordinal, (group, rows) in enumerate(groups, getattr(source, "start_group", 0)):
             used.append(group)
             ranked = sorted(enumerate(rows), key=lambda pair: pair[1]["score"] or 0, reverse=True)
             for index, row in ranked:
@@ -102,7 +116,7 @@ def _select(tokenizer, source, counts=WEB):
                 if not host or hosts[host] >= 2:
                     continue
                 hint = topic(text[:4400])
-                if not hint or len(pools[hint]) >= counts[hint]:
+                if not hint or (not checkpoint and len(pools[hint]) >= counts[hint]):
                     continue
                 tokens = tokenizer.encode(text, add_special_tokens=False).ids[:LENGTH]
                 if len(tokens) != LENGTH or len(set(tokens)) < 165:
@@ -113,13 +127,21 @@ def _select(tokenizer, source, counts=WEB):
                     continue
                 normalized = " ".join(excerpt.lower().split())
                 digest = hashlib.sha256(normalized.encode()).hexdigest()
-                pieces = {tuple(tokens[x:x+64]) for x in range(0, LENGTH, 64)}
+                pieces = pieces_of(tokens)
                 if digest in seen or len(pieces) < 14 or len(pieces & fragments) >= 3:
                     continue
-                pools[label].append((tokens, [group, index, round(score, 4), digest]))
+                record = [group, index, round(score, 4), digest]
+                if checkpoint:
+                    record.extend([host, ordinal])
+                    tokens = np.asarray(tokens, dtype="<i4")
+                pools[label].append((tokens, record))
                 seen.add(digest)
                 hosts[host] += 1
                 fragments.update(pieces)
+                if checkpoint:
+                    checkpoint(pools)
+                    if all(len(pools[k]) >= n for k, n in counts.items()):
+                        return pools, used
             print(f"GSQ · FineWeb-Edu · {source.transferred/1e6:.1f} MB · " +
                   " · ".join(f"{k} {len(pools[k])}/{v}" for k, v in counts.items()), flush=True)
             if all(len(pools[k]) == n for k, n in counts.items()):
@@ -164,7 +186,8 @@ def web_cache(folder, cache=CACHE, *, expanded=False, sensitivity=False):
     tokenizer.no_truncation()
     if not target.exists():
         print(f"GSQ · {DATASET} · {REVISION[:12]} · ODC-By · sampling", flush=True)
-        pools, stats = download(tokenizer, counts)
+        with downloading("FineWeb-Edu"):
+            pools, stats = download(tokenizer, counts)
         blocks = {k: np.array([r[0] for r in pools[k]], dtype="<i4") for k in counts}
         meta = dict(base, **stats, documents={k: [v[1] for v in pools[k]] for k in WEB},
                     digests={k: _digest(v) for k, v in blocks.items()})
@@ -421,6 +444,8 @@ def enable_for_new_job(job, mode, percent):
         job.state["joint_recipe"] = ALIGNED
     if mode == "high":
         job.state["kl_recipe"] = ALIGNED
+        if percent is not None:
+            job.state["gsq_plus_recipe"] = MIX_RECIPE
         # High+ shares the High KL recipe. Preserve the stage list on resume.
         job.state["scale_kl_recipe"] = "ggml-scale-v1"
 

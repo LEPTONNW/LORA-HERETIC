@@ -222,6 +222,7 @@ export class Session {
     if (!this.home || this.issue) return
     if (this.stats.missingModel) {this.auto='';this.notice=this.t('missingModel');return}
     if (resume && !this.study.precision) { this.notice = this.t('noResume'); return }
+    this.tools.lowDisk=''
     const s = this.stats
     const p = this.worker = spawn(python, [
       '-u','-c','from heretic.tui_bridge import worker; raise SystemExit(worker())',
@@ -248,12 +249,16 @@ export class Session {
       this.safe = null
       this.phase = this.speed = ''
       this.clearPrompt()
-      this.notice = code === 0 ? this.t('ended') : this.t('exitCode',code)+'   '+this.t('seeLogs')
+      if(this.tools.exportPrompt?.disk)this.tools.exportPrompt=null
+      this.tools.lowDisk=''
+      this.notice = code === 75 ? this.t('qNoSpace') : code === 0 ? this.t('ended') : this.t('exitCode',code)+'   '+this.t('seeLogs')
       this.dirty = true
     })
   }
   event(msg) {
     this.dirty = true
+    if(msg.event==='disk_low')this.tools.diskStop(msg.drive)
+    if(msg.event==='disk_path')this.tools.diskPath(msg,checkpoint=>this.send({checkpoint}))
     if (msg.event === 'phase') {this.phase = msg.text; this.speed = ''}
     if (msg.event === 'safe') this.safe = [msg.gpu,msg.ram]
     if (msg.event === 'generation') {

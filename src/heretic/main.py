@@ -376,6 +376,8 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         if settings.checkpoint_action == "continue" and not Path(study_checkpoint_file).is_file():
             raise ValueError("이어갈 레이어 탐색 기록이 없습니다. Start로 새 탐색을 시작하세요.")
 
+    from .disk_guard import journal
+    journal(study_checkpoint_file)
     lock_obj = JournalFileOpenLock(study_checkpoint_file)
     backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
     storage = JournalStorage(backend)
@@ -489,6 +491,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                     leases.enter_context(study_lease(str(next_file)))
                 recycle_previous(study_checkpoint_file, restored)
                 study_checkpoint_file = str(next_file)
+                journal(study_checkpoint_file)
                 lock_obj = JournalFileOpenLock(study_checkpoint_file)
             else:
                 os.unlink(study_checkpoint_file)
@@ -1060,6 +1063,9 @@ def _run(trial_files: ExitStack, leases: ExitStack):
     trial_loop_active = True
 
     while trial_loop_active:
+        from .disk_guard import stopped
+        if stopped():
+            raise KeyboardInterrupt
         if not reproduction_mode:
             # If no trials at all have been evaluated, the study must have been stopped
             # by pressing Ctrl+C while the first trial was running. In this case, we just
@@ -1849,8 +1855,12 @@ def main():
     # Install Rich traceback handler.
     install()
 
+    from .disk_guard import watch
+    from .tui_bridge import send, disk_request
+
     try:
-        run()
+        with watch(lambda drive: send("disk_low", drive=drive), disk_request()):
+            run()
     except BaseException as error:
         # Transformers appears to handle KeyboardInterrupt (or BaseException)
         # internally in some places, which can re-raise a different error in the handler,

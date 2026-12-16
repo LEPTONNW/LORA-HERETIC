@@ -146,6 +146,8 @@ def _measure(evaluator, entries, label):
 
 
 def save_trial(evaluator, trial, destination, trial_base, digest):
+    from .disk_guard import check
+    check(destination)
     model = evaluator.model
     stream = model.layer_stream
     precision = model.settings.trial_format or "BF16"

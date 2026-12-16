@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""High Quality+ training budgets and pinned FineWeb-Edu calibration tokens."""
+"""High Quality+ training budgets and reproducible calibration tokens."""
 from __future__ import annotations
 
 import hashlib
@@ -7,7 +7,9 @@ import io
 import os
 import re
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import Lock
 
 import numpy as np
 
@@ -23,6 +25,20 @@ BATCH = LENGTH * WIDTH
 FULL = 4096 * 4096 * EPOCHS
 # A bounded cohort replaces hundreds of GiB of simultaneous BF16 residuals.
 COHORT = 128
+MIX_RECIPE = "fineweb-stack-proportional-v1"
+_event_lock = Lock()
+
+
+@contextmanager
+def downloading(label):
+    """Keep the Ink indicator active across concurrent reads, even on errors."""
+    with _event_lock:
+        print(f"GSQ-DOWNLOAD + {label}", flush=True)
+    try:
+        yield
+    finally:
+        with _event_lock:
+            print(f"GSQ-DOWNLOAD - {label}", flush=True)
 
 
 def parse_percent(value):
@@ -175,6 +191,12 @@ def prepare(folder, cache, tokenizer, percent, job):
     if cache.resolve() != cache:
         raise ValueError("Unsafe GSQ+ cache directory")
     cache.mkdir(parents=True, exist_ok=True)
+    recipe = job.state.get("gsq_plus_recipe") if job else None
+    if recipe is not None:
+        if recipe != MIX_RECIPE:
+            raise ValueError("Unsupported GSQ+ data recipe")
+        from .quant_plus_mix import prepare_mix
+        return prepare_mix(folder, cache, tokenizer, budget, job)
     key = hashlib.sha256(f"v1:{tokenizer}:{URL}".encode()).hexdigest()
     path = _path(cache, key+".bin")
     ids = None
@@ -187,7 +209,8 @@ def prepare(folder, cache, tokenizer, percent, job):
             print(f"GSQ+ · FineWeb-Edu · cached {size:,} tokens", flush=True)
     new = ids is None
     if new:
-        ids = _encode(folder, size)
+        with downloading("FineWeb-Edu"):
+            ids = _encode(folder, size)
     info = dict(percent=percent, tokens=budget.tokens, steps=budget.steps,
                 windows=budget.windows, cohort_windows=COHORT, tokens_per_window=LENGTH,
                 reference_tokens=FULL, calibration_tokens=size, passes=budget.tokens/size,
@@ -243,14 +266,14 @@ class Cohorts:
         from .quant_block import NAMES, Packed, _context, forward
         from .quant_plus_state import check_pause
 
-        # EOS-delimited packed text. Every independent 1024-token window has
+        # Every independent 1024-token window has
         # the same causal mask and positions, including the final masked loss.
         pos = torch.arange(LENGTH)[None]
         seg = torch.zeros_like(pos)
         cache = torch.device("cpu") if parts > 1 else device
         ids = torch.from_numpy(self.calibration.ids[start:start+count]).long()
         ref, inp = self.embeddings(ids, config)
-        print(f"GSQ+ · block {index+1} · FineWeb-Edu {start+1}–{start+count}/"
+        print(f"GSQ+ · block {index+1} · windows {start+1}–{start+count}/"
               f"{self.calibration.budget.windows} · replay {index} layers", flush=True)
         for layer in range(index):
             check_pause()

@@ -118,9 +118,24 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
 
     mixed = profile in RCO
     balanced = quality_mode == "balanced"
-    from .quant_guard import VERSION, WEIGHTS, publish_allowed
+    from .quant_guard import VERSION, WEIGHTS, publish_allowed, promotion
+    from .quant_policy import aligned, VERSION as evaluation_policy
     from . import quant_gemma as gemma
+    from . import quant_fast as fast
     guarded = bool(job and job.state.get("quality_policy") == VERSION)
+    modern = aligned()
+
+    def consider(record, quality, rank, incumbent, *, seed=False):
+        strict = modern and (guarded or dual) and not seed
+        passed, regressions = promotion(rank, incumbent, strict=strict)
+        if modern:
+            record.update(promoted=passed, regressions=regressions, require_no_regression=strict,
+                          report_metrics=quality["metrics"], report_by_group=quality["by_group"],
+                          report_mean_hidden_nmse=math.fsum(
+                              layer["hidden_state_nmse"] for layer in quality["layers"]) / len(quality["layers"]))
+            if regressions:
+                print(f"GGUF · {record['tag']} · 기존 후보 유지 · 악화 {', '.join(regressions)}", flush=True)
+        return passed
 
     def key_for(quality):
         return selection_key(quality, balanced=balanced, guarded=guarded or dual)
@@ -130,12 +145,23 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         raise ValueError("RCO 배정 기준이 바뀌었습니다. 양자화를 다시 시작하세요.")
     plan = json.loads(plan_file.read_bytes()) if mixed else None
     wide = bool(plan and plan.get("iq_formats"))
-    dual = bool(plan and plan.get("embedding_policy") == gemma.POLICY)
+    dual = bool(plan and plan.get("embedding_policy") == gemma.policy())
     plans = [("balanced" if mixed else "fixed",plan)]
     if mixed and "alternative" in plan:
         plans.append(("development",plan["alternative"]))
     if dual:
-        plans = [("fast_" + layout["embedding_type"].lower(), layout) for _, layout in plans]
+        def fast_winner():
+            incumbent = options[0][2]
+            return (incumbent["plan"]["token_embd.weight"],
+                    [layer["selection_hidden_state_nmse"] for layer in incumbent["quality"]["layers"]],
+                    incumbent.get("embedding_imatrix", True))
+
+        if fast.compare_fast() and quality_mode == "fast":
+            import allocate31
+            table = json.loads(((work if repair else d.work)/"sensitivity.json").read_bytes())
+            plans = fast.plans(plan, fast_winner, table, allocate31.solve)
+        else:
+            plans = gemma.fast_plans(plan, lambda: fast_winner()[0])
         if reference is None:
             # Reuse the source answer positions only. Both students still run end-to-end.
             reference = {}
@@ -172,6 +198,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         # their own updated table. Never reuse a historical allocation by name.
         source = work if repair else d.work
         rows = json.loads((source / "sensitivity.json").read_bytes())
+        fast_rows = rows
         policies = None
         if guarded:
             from .quant_measure import second_pass
@@ -181,6 +208,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         search = Search(quality_mode, started if started is not None else time.monotonic(),
                         rows, plan, allocate31.solve, seconds=seconds)
         search.policies = policies
+        search.fast_rows = fast_rows
         if group_source is not None:
             from .quant_groups import partition, verify_payload
 
@@ -218,6 +246,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     shared = {v["name"]:v for v in result["repair"]["remeasured"]}
             if state.get("search_finished"):
                 plans = ()
+                search.fast_extras = sum(r["tag"] in fast.EXTRA for r in records)
                 search.runs = state["runs"]
                 search.done = state["stop"]
                 if balanced or guarded:
@@ -234,7 +263,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 if "projection_floors" in state and state["projection_floors"] != search.floors:
                     raise ValueError("Projection protection settings changed")
                 state["projection_floors"] = search.floors
-                if options and options[0][3] in ("fast_reference", "fast_q3_k", "fast_q4_k") and not search.raw:
+                if options and options[0][3].startswith("fast_") and not search.raw:
                     search.reencode = set(search.schedule)
             if job and replayed < len(records):
                 from .quant_search import fingerprint
@@ -242,13 +271,18 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 if row["tag"] != tag or row["plan_sha256"] != fingerprint(layout):
                     raise ValueError("Stored candidate sequence differs from current allocator")
                 cached = dict(layers=[dict(selection_hidden_state_nmse=x) for x in row["drift"]])
-                search.observe(layout, tuple(row["rank"]), cached, row["seconds"], row["eval_seconds"])
+                accepted = search.observe(layout, tuple(row["rank"]), cached, row["seconds"], row["eval_seconds"])
+                if modern and accepted != row["promoted"]:
+                    raise ValueError("Candidate promotion differs from the checkpoint.")
                 replayed += 1
                 search.replay -= 1
                 continue
             if job:
                 search.replay = 0
-            limit = search.config["proposals"] if search else len(plans)
+            limit = search.config["proposals"] if search else (
+                len(gemma.HEADS) + int(gemma.adaptive()) if dual else len(plans))
+            if dual and fast.compare_fast():
+                limit += len(fast.EXTRA)
             index = len(search.history) + 1 if search else len(records) + 1
             step = "control" if control else f"{index}/{limit}"
             print(f"GGUF · {quality_mode} · {tag} · {step}",flush=True)
@@ -274,6 +308,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 raise ValueError("Search changed the requested GGUF payload budget")
             if repair and not control:
                 details = copy.deepcopy(repair)
+                if dual and gemma.adaptive():
+                    details["compare_embedding"] = True
                 refine(handle, profile, details, shared=shared,
                        reencoded=search.reencode if balanced or guarded else ())
                 handle.flush()
@@ -310,8 +346,24 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             records[-1].update(seconds=round(elapsed,3), eligible=not control)
             if dual:
                 records[-1]["embedding_type"] = layout["embedding_type"]
+                if gemma.adaptive() and (not search or search.raw):
+                    records[-1]["embedding_imatrix"] = layout.get("embedding_imatrix", True)
+                    result["embedding_imatrix"] = records[-1]["embedding_imatrix"]
+                    if fast.compare_fast():
+                        previous = options[0][2] if options else {}
+                        carried = {k:v for k,v in previous.get("fast_encoder", {}).items()
+                                   if previous["plan"].get(k) == result["plan"].get(k)}
+                        result["fast_encoder"] = {**carried, **result.get("fast_encoder", {})}
+                        records[-1]["native_rows"] = sum(r["native_rows"] for r in result["fast_encoder"].values())
+                        records[-1]["custom_rows"] = sum(r["custom_rows"] for r in result["fast_encoder"].values())
+                        print(f"GGUF · {tag} · GGML {records[-1]['native_rows']:,} / "
+                              f"GSQ {records[-1]['custom_rows']:,} rows", flush=True)
             if balanced or guarded or dual:
                 records[-1]["selection_score"] = rank[0]
+            promoted = not control and consider(
+                records[-1], quality, rank, options[0][0] if options else None,
+                seed=(not search or search.raw) and records[-1].get("embedding_imatrix", True)
+                     and tag not in fast.EXTRA)
             if search:
                 from .quant_search import fingerprint
                 records[-1].update(plan_sha256=fingerprint(layout), proxy=layout["objective"],
@@ -321,9 +373,11 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     records[-1]["group_budgets"] = layout["group_budgets"]
                 if control:
                     records[-1]["purpose"] = "unrefined IQ control"
-                search.observe(layout, rank, quality, elapsed, time.monotonic()-eval_started)
+                accepted = search.observe(layout, rank, quality, elapsed, time.monotonic()-eval_started)
+                if modern and accepted != promoted:
+                    raise ValueError("Search and export selected different candidates.")
             # At most two scratch GGUFs, even for a long feedback sequence.
-            if control or (options and rank >= options[0][0]):
+            if not promoted:
                 handle.close()
             else:
                 if options:
@@ -382,7 +436,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                         report_metrics=quality["metrics"], parent=tag))
                     if guarded:
                         records[-1]["selection_score"] = rank[0]
-                    if rank < incumbent:
+                    if consider(records[-1], quality, rank, incumbent):
                         winner.close()
                         incumbent, winner, tag = rank, handle, "actual_kl"
                         result.update(candidate, quality=quality)
@@ -451,7 +505,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                     report_metrics=quality["metrics"], parent=tag))
                 if balanced or guarded:
                     records[-1]["selection_score"] = rank[0]
-                if rank < incumbent:
+                if consider(records[-1], quality, rank, incumbent):
                     winner.close()
                     winner, tag = scratch, "block_joint"
                     result["quality"] = quality
@@ -476,6 +530,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     f.truncate(0)
         result["plan_selection"] = dict(selected=tag,candidates=records,target_bpw=result["target_bpw"],
                                          order=["kl_asc","top1_desc","mean_hidden_nmse_asc"])
+        if modern:
+            result["plan_selection"]["evaluation_policy"] = evaluation_policy
         if balanced:
             result["plan_selection"]["order"].insert(0, "selection_score_asc")
             result["plan_selection"]["score_weights"] = dict(kl_divergence=.95, kl_p95=.05)
@@ -489,11 +545,18 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             result["iq_formats"] = plan["iq_formats"]
             result["projection_floors"] = plan["projection_floors"]
         if dual:
-            result["embedding_policy"] = gemma.POLICY
+            result["embedding_policy"] = gemma.policy()
             result["embedding_type"] = result["plan"]["token_embd.weight"]
             # Every refinement keeps the winning tied matrix format.
-            result["plan_selection"]["fast_winner"] = next(
-                r["tag"] for r in records[:2] if r["embedding_type"] == result["embedding_type"])
+            if gemma.adaptive():
+                best_fast = next(r for r in reversed(records) if "embedding_imatrix" in r and r["promoted"])
+                if best_fast["embedding_type"] != result["embedding_type"]:
+                    raise ValueError("Refinement changed the winning Fast embedding.")
+                result["embedding_imatrix"] = best_fast["embedding_imatrix"]
+                result["plan_selection"]["fast_winner"] = best_fast["tag"]
+            else:
+                result["plan_selection"]["fast_winner"] = next(
+                    r["tag"] for r in records[:2] if r["embedding_type"] == result["embedding_type"])
         if guarded:
             result["projection_floors"] = search.floors
         if guarded or dual:
@@ -505,8 +568,15 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             result["calibration"] = calibration
         if mixed:
             print(f"RCO · selected {tag} · {result['actual_bpw']:.6f} bpw",flush=True)
+        def remeasure(item, path):
+            if baseline is not None and prior and prior["id"] == item["id"]:
+                return baseline
+            print(f"GGUF · 기존 24문항 결과를 새 평가 기준으로 재측정 · {path.name}", flush=True)
+            return quality_report(path, label="previous", reference=reference)
+
         allowed = not guarded or publish_allowed(
-            result, job, work, separate=bool(repair and repair["save_mode"] == "separate"))
+            result, job, work, separate=bool(repair and repair["save_mode"] == "separate"),
+            remeasure=remeasure if modern else None)
         if repair:
             before, after = summary(baseline), summary(result["quality"])
             mode = repair["save_mode"]

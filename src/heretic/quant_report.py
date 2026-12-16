@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 import numpy as np
 import torch
 
+from .quant_policy import aligned
+
 
 def _error(sums):
     power, restored, residual, count = sums
@@ -174,16 +176,35 @@ def _metrics(distributions, mask):
                 confident_top1_pct=float(matches[confident].double().mean()*100) if confident.any() else None)
 
 
+def _sets():
+    from quality_data31 import SELECTION, REPORT
+    if not aligned():
+        return SELECTION, REPORT
+    from .quant_examples import SELECTION_EXTRA, REPORT_EXTRA
+    return SELECTION + SELECTION_EXTRA, REPORT + REPORT_EXTRA
+
+
+def _chunks(answers):
+    """Stop a causal forward at the last scored logit in each batch."""
+    for start in range(0, len(answers), 4):
+        batch = slice(start, start + 4)
+        stop = answers.shape[1]
+        if aligned():
+            stop = int(answers[batch].any(0).nonzero()[-1, 0]) + 1
+        yield batch, stop
+
+
 def _examples():
     from tokenizers import Tokenizer
-    from quality_data31 import SELECTION, REPORT, conversation
+    from quality_data31 import conversation
     import dense31 as d
 
+    selection, report = _sets()
     tokenizer = Tokenizer.from_file(str(d.cfg/'tokenizer.json'))
     rows, tags, first, scored = [], [], [], []
     fingerprints = {}
     seen = set()
-    for split, examples in (("selection",SELECTION),("report",REPORT)):
+    for split, examples in (("selection", selection), ("report", report)):
         digest = hashlib.sha256()
         for tag, prompt, answer in examples:
             if prompt in seen:
@@ -208,13 +229,15 @@ def _examples():
 @torch.inference_mode()
 def quality_report(path, *, label="GGUF", reference=None):
     import dense31 as d
-    from quality_data31 import SELECTION, REPORT
+    selection_set, report_set = _sets()
+    dataset = "quant_examples.aligned-v1" if aligned() else "quality_data31"
     from capture_dense31 import (Gemma4RMSNorm, Gemma4TextConfig, Gemma4TextDecoderLayer,
                                  Gemma4TextRotaryEmbedding, KVSharingDict)
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     w = _Weights(path, device)
     ids, answers, report, first, tags, hashes = _examples()
+    chunks = list(_chunks(answers))
     ids, answers, report, first = (x.to(device) for x in (ids, answers, report, first))
     config = Gemma4TextConfig(**d.json.loads((d.cfg/'config.json').read_bytes())['text_config'])
     config._attn_implementation = 'eager'
@@ -261,10 +284,14 @@ def quality_report(path, *, label="GGUF", reference=None):
                 block = Gemma4TextDecoderLayer(config,i)
             block.load_state_dict(states[j],strict=True,assign=True)
             block.eval()
-            for k in range(0,len(ids),4):
-                chunk = x[j][k:k+4]
-                chunk.copy_(block(chunk, position_embeddings=angles[config.layer_types[i]],
-                                  attention_mask=mask,position_ids=pos,shared_kv_states=KVSharingDict(None)))
+            for batch, stop in chunks:
+                chunk = x[j][batch, :stop]
+                rotary = angles[config.layer_types[i]]
+                if stop < length:
+                    rotary = tuple(a[:, :stop] for a in rotary)
+                chunk.copy_(block(chunk.contiguous(), position_embeddings=rotary,
+                                  attention_mask=mask[..., :stop, :stop], position_ids=pos[:, :stop],
+                                  shared_kv_states=KVSharingDict(None)))
             del block
         del states
         actual = reference["hidden"][i].to(device) if cached else x[0][answers]
@@ -291,8 +318,12 @@ def quality_report(path, *, label="GGUF", reference=None):
     w.end(60)
     metrics = _metrics(values,report)
     selection = _metrics(values,~report)
-    splits = {t:_metrics(values,report & torch.tensor([g==t for g in tags],device=device))
-              for t in sorted({row[0] for row in REPORT})}
+    def by_group(examples, subset):
+        return {t: _metrics(values, subset & torch.tensor([g == t for g in tags], device=device))
+                for t in sorted({row[0] for row in examples})}
+
+    splits = by_group(report_set, report)
+    dev_groups = dict(by_group=by_group(selection_set, ~report)) if aligned() else {}
     layers = [dict(w.report(i),hidden_state_nmse=drift[i]["report"],
                    selection_hidden_state_nmse=drift[i]["selection"]) for i in range(60)]
     print(f"{label} · KL {metrics['kl_divergence']:.7f} · answer top-1 "
@@ -300,9 +331,9 @@ def quality_report(path, *, label="GGUF", reference=None):
     return dict(schema=2,measured_utc=datetime.now(timezone.utc).isoformat(),
                 source_files=sorted({e.file.name for e in w.store.entries.values()}),
                 source_dtype="BF16",evaluation="Gemma4 BF16 source vs GGML-dequantized BF16, teacher-forced answer positions",
-                input_set="quality_data31.REPORT",token_ids_sha256=hashes["report"],
-                sequences=len(REPORT),sequence_length=length,device=str(device),
+                input_set=dataset+".REPORT",token_ids_sha256=hashes["report"],
+                sequences=len(report_set),sequence_length=length,device=str(device),
                 metrics=metrics,by_group=splits,first_token=_metrics(values,report & first),
-                selection=dict(input_set="quality_data31.SELECTION",sequences=len(SELECTION),
-                               token_ids_sha256=hashes["selection"],metrics=selection),
+                selection=dict(input_set=dataset+".SELECTION",sequences=len(selection_set),
+                               token_ids_sha256=hashes["selection"],metrics=selection, **dev_groups),
                 weight_error=_error(w.sums.sum(0)),layers=layers,shared=w.report(60))

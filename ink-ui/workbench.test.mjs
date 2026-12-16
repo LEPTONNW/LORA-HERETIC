@@ -549,6 +549,17 @@ async function completedScan(quality='high',profile='Q4_K_M',code=0){
   return {ui,tool,calls}
 }
 
+test('quantization durations are estimates in all locales',()=>{
+  for(const language of languages){
+    const t=translator(language)
+    for(const [mode,hours] of [['Fast',2],['Balance',7],['High',16]]){
+      const estimate=t('q'+mode+'Time')
+      assert.ok(estimate.startsWith(String(hours)) && estimate.endsWith('+'))
+      assert.ok(t('q'+mode+'Warning').includes(estimate))
+    }
+  }
+})
+
 test('measurement popup lists only applicable steps and maps localized mouse targets',async()=>{
   for(const [quality,profile,step] of [
     ['fast','NVFP4','qNextFixed'],['fast','Q4_K_M','qNextFast'],

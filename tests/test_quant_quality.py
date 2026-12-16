@@ -379,3 +379,12 @@ class ReferenceTests(TestCase):
             store.signature = "b"
             quant_report.quality_report(None,reference=cache)
             self.assertEqual(len(calls),300)
+            with (patch.dict("os.environ", HERETIC_GSQ_ALIGNED="1"),
+                  patch.object(quant_report, "_sets", return_value=([("sample",)], [("sample",)])),
+                  patch.object(modules["capture_dense31"], "Gemma4TextRotaryEmbedding",
+                               lambda *a, **kw: lambda x, p, t: (p, p))):
+                trimmed = quant_report.quality_report(None)
+                self.assertEqual(trimmed["selection"]["metrics"], first["selection"]["metrics"])
+                self.assertEqual(trimmed["metrics"], first["metrics"])
+                self.assertEqual(trimmed["layers"], first["layers"])
+                self.assertEqual(trimmed["selection"]["by_group"]["sample"], first["selection"]["metrics"])

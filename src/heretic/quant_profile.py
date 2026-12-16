@@ -66,6 +66,8 @@ def profile(count, profile_name, compare):
             or json.loads((work/"capture.json").read_bytes())["signature"] != ck.signature):
         raise ValueError("Run GSQ sensitivity on models first")
     os.environ.update(HERETIC_GSQ_INPUT=str(model), HERETIC_GSQ_WORK=str(work),
+                      HERETIC_GSQ_WIDE="1", HERETIC_GSQ_ALIGNED="1", HERETIC_GSQ_ADAPTIVE="1",
+                      HERETIC_GSQ_FAST_COMPARE="1",
                       HERETIC_GSQ_SIGNATURE=ck.signature, HF_HUB_OFFLINE="1",
                       TRANSFORMERS_OFFLINE="1", HERETIC_CHAT_SOURCE=str(q.QUANT_TOOLS/"llama.cpp-b12977"))
     sys.path.insert(0, str(q.TOOLS))

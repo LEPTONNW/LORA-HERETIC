@@ -19,7 +19,11 @@ from .quant_resume import _path
 RECIPE = "fineweb-mix-v1"
 LEGACY_STACK = "fineweb-stack-v2"
 PUBLIC = "fineweb-stack-v3"
+ALIGNED = "fineweb-stack-chat-v4"
+CHAT_LENGTH = 128
+CHAT_PREFIX = 40
 SENSITIVITY = "fineweb-stack-sensitivity-1024-v1"
+FAST_MIX = "fineweb-stack-sensitivity-chat-1024-v2"
 # The web and code token files have not changed since v2. Only the mix
 # assembled in memory changed, so share the existing per-source caches.
 SOURCE_VERSION = LEGACY_STACK
@@ -29,7 +33,10 @@ COUNTS = dict(**WEB, multilingual=32, code=32, esc_can=4)
 EDU = {k: v*2 for k, v in WEB.items()}
 EXPANDED = dict(**EDU, kor_Hang=32, jpn_Jpan=16, cmn_Hani=16, code=64)
 LAYOUTS = {RECIPE: COUNTS, LEGACY_STACK: dict(**EXPANDED, esc_can=8), PUBLIC: EXPANDED,
+           ALIGNED: dict(general=96, science=56, math=52, engineering=46,
+                         kor_Hang=102, jpn_Jpan=16, cmn_Hani=16, code=128),
            SENSITIVITY: {k: v*2 for k, v in EXPANDED.items()}}
+LAYOUTS[FAST_MIX] = {k: 2*v for k, v in LAYOUTS[ALIGNED].items()}
 LIMIT = 200_000_000
 SEED = 314159
 # The shard has education scores but no subject labels. Require distinct terms
@@ -229,12 +236,68 @@ def _shuffle(rows):
     random.Random(SEED).shuffle(rows)
 
 
+def _chat_window(tokenizer, label, row, length=CHAT_LENGTH):
+    """Pack independent continuation tasks, using only source text as answers."""
+    instruction = {
+        "kor_Hang": "다음 글의 뒷부분을 이어 써 줘.",
+        "jpn_Jpan": "次の文章の続きを書いてください。",
+        "cmn_Hani": "请续写下面的文章。",
+        "code": "Continue the following source code.",
+    }.get(label, "Continue the following passage.")
+
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    start = encode("<bos><|turn>user\n" + instruction + "\n")
+    middle = encode("<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+    end = encode("<turn|>\n")
+    context = CHAT_PREFIX - len(start) - len(middle)
+    answer = length - CHAT_PREFIX - len(end)
+    if context < 4 or answer < 80:
+        raise ValueError("Incompatible tokenizer for Gemma chat calibration.")
+    ids = []
+    for i in range(0, LENGTH, length):
+        ids.extend(start)
+        ids.extend(row[i:i+context])
+        ids.extend(middle)
+        ids.extend(row[i+context:i+context+answer])
+        ids.extend(end)
+    return ids, np.arange(LENGTH) % length, np.arange(LENGTH) // length
+
+
+def chat_positions():
+    # Logits at position p predict token p+1. Do not score the prompt or delimiters.
+    within = np.linspace(CHAT_PREFIX - 1, CHAT_LENGTH - 10, CHAT_LENGTH // 16, dtype=int)
+    return (np.arange(0, LENGTH, CHAT_LENGTH)[:, None] + within).ravel().tolist()
+
+
+def fast_samples(segments):
+    """Spread four samples over answer logits, with disjoint causal contexts where possible."""
+    rng = random.Random(SEED)
+    selected = {}
+    for index, row in enumerate(segments):
+        parts = int(row[-1]) + 1
+        if parts == 1:
+            continue
+        length = LENGTH // parts
+        if length not in (128, 256, 512):
+            raise ValueError("Unsupported Fast chat segment length.")
+        # Stratify by position in the answer, including short prefixes.
+        available = length - 10 - (CHAT_PREFIX - 1) + 1
+        spans = list(range(parts)) * max(1, 4 // parts)
+        rng.shuffle(spans)
+        selected[index] = sorted(
+            part * length + CHAT_PREFIX - 1 + rng.randrange(j*available//4, (j+1)*available//4)
+            for j, part in enumerate(spans[:4]))
+    return selected
+
+
 def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
     """Balance takes the first half of each subject and programming language."""
     if mode not in ("balanced", "high") or recipe not in LAYOUTS:
         raise ValueError("Invalid calibration mix mode.")
     expanded = recipe != RECIPE
-    wide = recipe == SENSITIVITY
+    wide = recipe in (SENSITIVITY, FAST_MIX)
     if wide and mode != "high":
         raise ValueError("Sensitivity always uses all 1,024 windows.")
     tokenizer, web, info = web_cache(folder, cache, expanded=expanded,
@@ -243,8 +306,12 @@ def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
     counts = {k: v // (2 if mode == "balanced" else 1) for k, v in layout.items()}
     if expanded:
         from .quant_sources import public_windows
-        public, sources = public_windows(tokenizer, info["tokenizer"], cache, mode == "balanced",
-                                         **({"sensitivity":True} if wide else {}))
+        options = {}
+        if wide:
+            options["sensitivity"] = True
+        if recipe in (ALIGNED, FAST_MIX):
+            options["aligned"] = True
+        public, sources = public_windows(tokenizer, info["tokenizer"], cache, mode == "balanced", **options)
         if set(public) != EXPANDED.keys() - WEB.keys():
             raise ValueError("Incomplete FineWeb2 / Stack-Edu calibration.")
         web = {**web, **public}
@@ -253,8 +320,13 @@ def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
         if label in web:
             if len(web[label]) < count:
                 raise ValueError("Too few calibration windows for " + label)
-            examples.extend((row, range(LENGTH), [0]*LENGTH) for row in web[label][:count])
-        elif recipe != PUBLIC:
+            for row in web[label][:count]:
+                if recipe in (ALIGNED, FAST_MIX) and len(examples) % 2:
+                    length = (128, 256, 512)[(len(examples)//2) % 3] if recipe == FAST_MIX else CHAT_LENGTH
+                    examples.append(_chat_window(tokenizer, label, row, length))
+                else:
+                    examples.append((row, range(LENGTH), [0]*LENGTH))
+        elif recipe in (RECIPE, LEGACY_STACK):
             examples.extend(_local(tokenizer, label, count))
         else:
             raise ValueError("Missing public calibration source: " + label)
@@ -278,6 +350,15 @@ def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
                                       terms="https://commoncrawl.org/terms-of-use")
         metadata.update(sources=sources, fineweb2_tokens=sum(counts[k] for k in public if k != "code")*LENGTH,
                         stack_tokens=counts["code"]*LENGTH, local_tokens=counts.get("esc_can",0)*LENGTH)
+    if recipe == FAST_MIX:
+        lengths = Counter(int(LENGTH // (int(v) + 1)) for v in seg[:, -1])
+        metadata.update(context_windows={str(k): v for k, v in sorted(lengths.items())},
+                        chat_prefix=CHAT_PREFIX, chat_task="source continuation",
+                        chat_windows=int(np.count_nonzero(seg[:, -1])))
+    if recipe == ALIGNED:
+        metadata.update(chat_windows=np.flatnonzero(seg[:, -1]).tolist(),
+                        chat_length=CHAT_LENGTH, chat_prefix=CHAT_PREFIX,
+                        chat_positions=chat_positions(), chat_task="source continuation")
     return (ids, pos, seg), metadata
 
 
@@ -292,6 +373,22 @@ def kl_schedule(info, steps):
     _shuffle(labels)
     batches = [[] for _ in range(steps)]
     comparison = []
+    if info["recipe"] == ALIGNED:
+        chats = set(info["chat_windows"])
+        if (len(chats) != len(labels)//2 or steps != 32 or info["chat_positions"] != chat_positions()
+                or not chats <= set(range(len(labels)))):
+            raise ValueError("Invalid chat calibration schedule.")
+        # Spread each source across steps. Every step gets 8 plain and 8 chat rows.
+        for chat in (False, True):
+            offset = 0
+            for label in layout:
+                indices = [i for i, k in enumerate(labels) if k == label and (i in chats) == chat]
+                comparison.append(indices[0])
+                for j, idx in enumerate(indices):
+                    batches[(offset + j) % steps].append(idx)
+                offset += len(indices)
+        return dict(version=4, sha256=info["sha256"], batches=batches, comparison=comparison,
+                    position_stride=16, chat_positions=info["chat_positions"])
     # Alternate Japanese and Chinese. Preserve v1/v2 offsets on resume.
     offset = 0
     for label, count in layout.items():
@@ -321,9 +418,9 @@ def enable_for_new_job(job, mode, percent):
         from .quant_search import MODES
         job.state["search_seconds"] = MODES[mode]["seconds"]
     if mode in ("balanced", "high") and percent is None:
-        job.state["joint_recipe"] = PUBLIC
+        job.state["joint_recipe"] = ALIGNED
     if mode == "high":
-        job.state["kl_recipe"] = PUBLIC
+        job.state["kl_recipe"] = ALIGNED
 
 
 def prepare(job, folder, mode):
@@ -349,3 +446,6 @@ def prepare(job, folder, mode):
         rest = f"{info['tokens']-info['web_tokens']:,} local"
     print(f"GSQ · {mode} · {info['web_tokens']:,} FineWeb-Edu + {rest} · "
           f"{info['tokens']:,} tokens · {info['sha256'][:12]}", flush=True)
+    if info.get("recipe") == ALIGNED:
+        print(f"GSQ · {ALIGNED} · 한국어 {info['windows']['kor_Hang']} · 코드 {info['windows']['code']} · "
+              f"대화 형식 {len(info['chat_windows'])}/{len(data[0])}구간", flush=True)

@@ -77,6 +77,14 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
             limit = int(target*nt/8) - fixed
             dynamic = precision_floors(rows, T, cost, mask, limit)
             protected = gemma.protect(qt, names, cost, head_bytes.values(), dynamic, limit)
+            if gemma.adaptive():
+                from heretic.quant_groups import partition
+                edited = set()
+                if "cfg" in globals():
+                    _, context = partition(rows, cfg, globals().get("pair_info"))
+                    edited.update(context["edited"])
+                ranked = gemma.rebalance(qt, rows, cost, protected, edited)
+                protected = gemma.protect(qt, names, cost, head_bytes.values(), ranked, limit)
         # The fixed head has one legal slot and its own GGML byte cost.
         # Do not use a decoder format's proxy as a Q3_K embedding estimate.
         cost[-1, :] = head_bytes[head]
@@ -301,7 +309,7 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
             weights[T[-1]] -= int(n[-1])
             weights[head] = weights.get(head, 0) + int(n[-1])
             weighted = float((development.numpy()[idxs,choice]*n).sum()/n[:-1].sum())
-            details.update(embedding_policy=gemma.POLICY, embedding_type=head,
+            details.update(embedding_policy=gemma.policy(), embedding_type=head,
                            iq_formats=list(gemma.grid(qt)), proxy_scope="decoder",
                            matrix_bytes=dict(zip(names, cost[idxs,choice].tolist())))
         return dict(profile=qt,target=target,payload_bpw=actual,bytes=size,stored_elements=nt,

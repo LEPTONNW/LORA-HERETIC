@@ -216,13 +216,22 @@ def _cached(source, client, cache, tokenizer, tokenizer_id):
     return ids, info
 
 
-def public_windows(tokenizer, tokenizer_id, cache, balanced, *, sensitivity=False):
+def public_windows(tokenizer, tokenizer_id, cache, balanced, *, sensitivity=False, aligned=False):
     from concurrent.futures import ThreadPoolExecutor
     groups, metadata = {}, {}
     code = []
     sources = list(_sources())
-    if sensitivity:
+    if sensitivity and aligned:
+        from .quant_calibration import FAST_MIX, LAYOUTS
+        counts = LAYOUTS[FAST_MIX]
+        sources = [dict(s, count=counts[s["name"]] if s["name"] in LANG else
+                        s["count"] * counts["code"] // EXPANDED["code"]) for s in sources]
+    elif sensitivity:
         sources = [dict(s, count=s["count"] * 2) for s in sources]
+    elif aligned:
+        # Reuse the 128 code windows already cached by sensitivity measurement.
+        sources = [dict(s, count=102 if s["name"] == "kor_Hang" else
+                        s["count"] * (2 if s["name"] in CODE else 1)) for s in sources]
     with httpx.Client(timeout=60, follow_redirects=True) as client, ThreadPoolExecutor(3) as pool:
         def load(source):
             return _cached(source, client, cache, tokenizer, tokenizer_id)

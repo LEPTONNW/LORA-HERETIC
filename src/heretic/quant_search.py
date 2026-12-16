@@ -63,11 +63,12 @@ def feedback_weights(rows, history, round_no):
     This is a heuristic. With several simultaneous changes a KL difference
     is not a per-tensor causal estimate. Use layer drift for local evidence.
     """
-    best = min(history, key=lambda m: m["rank"])
+    best = min((h for h in history if h.get("promoted", True)), key=lambda m: m["rank"])
     head = best["plan"].get(gemma.HEAD)
     if head in gemma.HEADS:
         # A change to every input and output token confounds layer feedback.
-        history = [h for h in history if h["plan"][gemma.HEAD] == head]
+        history = [h for h in history if h["plan"][gemma.HEAD] == head
+                   and h.get("embedding_imatrix", True) == best.get("embedding_imatrix", True)]
     kl = best["rank"][0]
     drift = best["drift"]
     pressure = (kl/(kl+.1)) * (1 + .25*round_no)
@@ -94,7 +95,10 @@ def feedback_weights(rows, history, round_no):
 
 
 def fingerprint(plan):
-    return hashlib.sha256(json.dumps(plan["plan"], sort_keys=True).encode()).hexdigest()
+    digest = hashlib.sha256(json.dumps(plan["plan"], sort_keys=True).encode())
+    if plan.get("embedding_imatrix") is False:
+        digest.update(b"/plain-embedding")
+    return digest.hexdigest()
 
 
 class Search:
@@ -123,8 +127,12 @@ class Search:
         self.estimate = 0.
         self.winning_layout = None
         self.groups = None
-        self.dual = plan.get("embedding_policy") == gemma.POLICY
+        self.dual = plan.get("embedding_policy") == gemma.policy()
         self.fast_seed = None
+        self.embedding_imatrix = True
+        self.fast_rows = rows
+        self.fast_extras = 0
+        self.winning_drift = None
 
     def expired(self):
         return not self.replay and self.clock() >= self.cutoff
@@ -188,10 +196,13 @@ class Search:
 
     def propose(self):
         if self.dual:
+            from .quant_fast import plans
             self.floors = self.plan["projection_floors"]
             self.raw = True
-            for plan in (self.plan, self.plan["alternative"]):
-                tag = "fast_" + plan["embedding_type"].lower()
+            def winner():
+                return self.winning_layout[gemma.HEAD], self.winning_drift, self.embedding_imatrix
+            for tag, plan in plans(self.plan, winner, self.fast_rows, self.solve):
+                self.fast_extras += int("fast_variant" in plan)
                 yield tag, gemma.with_groups(plan, self.rows, self.groups)
             self.raw = False
             self.fast_seed = self.winning_layout
@@ -224,7 +235,7 @@ class Search:
             else:
                 self.runs.append(dict(stage=tag, skipped="no_distinct_assignment"))
         for i in range(1, self.config["proposals"]+1):
-            if len(self.history) >= self.config["proposals"]:
+            if len(self.history) >= self.config["proposals"] + self.fast_extras:
                 return
             if not self.affordable():
                 self.done = "time_budget"
@@ -263,6 +274,8 @@ class Search:
         return bool(self.replay) or self.cutoff - self.clock() > estimate
 
     def observe(self, layout, rank, quality, elapsed, evaluation):
+        from .quant_guard import promotion
+        from .quant_policy import aligned
         if self.raw and self.policies is None and not self.dual:
             return
         if not self.history:
@@ -271,14 +284,22 @@ class Search:
         drift = [x["selection_hidden_state_nmse"] for x in quality["layers"]]
         if not all(math.isfinite(x) and x >= 0 for x in drift):
             raise ValueError("Invalid selection drift")
-        self.history.append(dict(rank=rank, plan=layout["plan"], drift=drift,
+        strict = aligned() and ("fast_variant" in layout or layout.get("embedding_imatrix") is False or
+                                (not self.raw and self.policies is not None))
+        promoted, _ = promotion(rank, self.best, strict=strict)
+        weighted = layout.get("embedding_imatrix", True) if self.raw else self.embedding_imatrix
+        self.history.append(dict(rank=rank, plan=layout["plan"], drift=drift, promoted=promoted,
+                                 embedding_imatrix=weighted,
                                  mean_kl=rank[1] if self.mode == "balanced" or self.policies or self.dual else rank[0]))
-        if self.best is None or rank < self.best:
+        if promoted:
+            self.embedding_imatrix = weighted
+            self.winning_drift = drift
             self.no_gain, self.best = 0, rank
             self.winning_layout = layout["plan"]
             self.winning_schedule = self.schedule
         else:
             self.no_gain += 1
+        return promoted
 
     def summary(self):
         return dict(mode=self.mode, time_limit_seconds=self.config["seconds"],
@@ -286,7 +307,7 @@ class Search:
                     joint_block_reserve_seconds=self.config.get("block_reserve", 0),
                     kl_reserve_seconds=self.config.get("kl_reserve", 0),
                     elapsed_seconds=round(self.clock()-self.started, 3),
-                    stage_limit=self.config["proposals"], stop=self.done, runs=self.runs,
+                    stage_limit=self.config["proposals"] + self.fast_extras, stop=self.done, runs=self.runs,
                     choices=self.config["choices"], matrix_step_limits=(
                         self.winning_schedule if self.mode == "balanced" or self.policies else self.schedule),
                     method="IQ joint code/scale refinement and projected Adam with discrete DP",

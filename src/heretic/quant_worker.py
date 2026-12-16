@@ -55,7 +55,8 @@ def serve():
         while line := stream.readline():
             kind, rows, cols = map(int, line.split())
             fmt = Q(kind)
-            if fmt not in (Q.IQ1_S, Q.IQ1_M, Q.IQ2_XXS, Q.IQ2_XS, Q.IQ3_XXS, Q.IQ4_XS):
+            if fmt not in (Q.IQ1_S, Q.IQ1_M, Q.IQ2_XXS, Q.IQ2_XS, Q.IQ3_XXS, Q.IQ4_XS,
+                           Q.IQ2_S, Q.IQ3_S):
                 raise ValueError(f"Invalid XS type: {fmt}")
             if fmt not in encoders:
                 encoders[fmt] = _encoder(gg, Q, (fmt,))[0]

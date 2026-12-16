@@ -105,6 +105,35 @@ class _Exact:
         self.choices = [[(int(j), int(delta[i,j] // unit)) for j in np.flatnonzero(mask)]
                         for i, mask in enumerate(allowed)]
 
+    def batch(self, scores):
+        """Vectorize the draw axis only. Preserve scalar tie order and exact bytes."""
+        draws, rows, _ = scores.shape
+        cap = self.capacity
+        prev = np.full((draws,cap+1),np.inf)
+        prev[:,0] = 0.
+        back = np.empty((rows,draws,cap+1),np.uint8)
+        for i, choices in enumerate(self.choices):
+            cur = np.full_like(prev,np.inf)
+            for j, delta in choices:
+                value = prev[:,:cap+1-delta] + scores[:,i,j,None]
+                dest = cur[:,delta:]
+                np.copyto(back[i,:,delta:],j,where=value < dest)
+                np.minimum(dest,value,out=dest)
+            prev = cur
+        if not np.isfinite(prev[:,cap]).all():
+            raise ValueError("No finite exact batched assignment")
+        result = np.empty((draws,rows),np.int64)
+        remaining = [cap]*draws
+        for i in reversed(range(rows)):
+            offsets = dict(self.choices[i])
+            for j,p in enumerate(remaining):
+                choice = back[i,j,p]
+                result[j,i] = choice
+                remaining[j] -= offsets[int(choice)]
+        if any(remaining):
+            raise ValueError("Incorrect RCO backtracking budget")
+        return result
+
     def __call__(self, scores):
         cap = self.capacity
         prev = np.full(cap+1, np.inf)
@@ -158,6 +187,13 @@ class GroupDP:
                 self.parts.append((idx, solver, amount/1.e7))
             masks[idx] = mask
         self.allowed = torch.from_numpy(masks)
+
+    def batch(self, scores):
+        values = scores.detach().numpy()
+        result = np.tile(self.seed,(len(values),1))
+        for idx, solver, _ in self.parts:
+            result[:,idx] = solver.batch(values[:,idx])
+        return result
 
     def __call__(self, scores):
         values = scores.detach().numpy()

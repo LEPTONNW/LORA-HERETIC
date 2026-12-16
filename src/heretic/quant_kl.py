@@ -89,7 +89,7 @@ class ByteDP:
 
 
 def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS,
-             stop_at=None, offset=0, schedule=None):
+             stop_at=None, offset=0, schedule=None, draw_limit=None):
     """objective returns actual forward KL and its derivative w.r.t. each alternative gate."""
     costs = dp.costs
     allowed = torch.ones_like(costs, dtype=torch.bool)
@@ -112,7 +112,7 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
         start = time.monotonic()
         inputs = {}
         if schedule:
-            # A global step, not a neighborhood-local Adam index. Both
+            # A global step, not a neighborhood-local Adam index. All
             # Gumbel draws use the same reference and the same input.
             indices = schedule["batches"][number-1]
             inputs = objective.prepare_batch(indices)
@@ -120,11 +120,41 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
                   f"{inputs['positions']:,} KL positions", flush=True)
         leaf = logits.detach().requires_grad_(True)
         values = []
+        extra = {}
+        if draw_limit:
+            from .quant_pipeline import run_draws
+            from .quant_sampling import plan_step, disagreement
+            width, prefetch = objective.capacity(draw_limit)
+            # One serial pair per neighborhood measures this machine, model and budget.
+            if not history:
+                width, prefetch = 1, False
+            elif any(row["retry"] for row in history):
+                width, prefetch = 1, False
+            elif any(r["parallel"] > 1 and r["draw_seconds"]/r["draws"] >
+                     history[0]["draw_seconds"]/2 for r in history[-3:]):
+                width = 1
+            draws = plan_step(history, draw_limit, width)
+            width = min(width,draws)
+            print(f"RCO · KL {number}/{total} · Gumbel {draws}/{draw_limit} · "
+                  f"parallel {width} · prefetch {prefetch}",flush=True)
+            started = time.monotonic()
+            batch = []
+            for j in range(draws):
+                rng = torch.Generator().manual_seed(714203 + draw_limit*(number-1) + j)
+                batch.append(sample(leaf,.01**(i/max(1,steps-1)),dp,rng))
+            choices = [c for c,_ in batch]
+            scores,extra = run_draws(objective,choices,width,prefetch)
+            extra.update(draws=draws,disagreement=disagreement(choices),
+                         draw_seconds=round(time.monotonic()-started,6))
         for j in range(draws):
-            print(f"RCO · KL {number}/{total} · sample {j+1}/{draws}", flush=True)
-            rng = torch.Generator().manual_seed(714203 + draws*(number-1) + j)
-            choice, z = sample(leaf, .01**(i/max(1, steps-1)), dp, rng)
-            value, grad = objective(choice)
+            if draw_limit:
+                _, z = batch[j]
+                value, grad = scores[j]
+            else:
+                print(f"RCO · KL {number}/{total} · sample {j+1}/{draws}", flush=True)
+                rng = torch.Generator().manual_seed(714203 + draws*(number-1) + j)
+                choice, z = sample(leaf, .01**(i/max(1, steps-1)), dp, rng)
+                value, grad = objective(choice)
             if not math.isfinite(value) or not torch.isfinite(grad).all():
                 raise ValueError("Non-finite calibration KL or gradient")
             z[:,1].backward(grad.detach().to(z)/draws)
@@ -133,7 +163,7 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
             logits, moments = dp.update(logits, leaf.grad, moments, i+1, .15)
         else:
             logits, moments = update(logits, leaf.grad, moments, costs, dp.budget, allowed, i+1, .15)
-        history.append(dict(step=number, kl=values, grad_norm=float(leaf.grad.norm()), **inputs,
+        history.append(dict(step=number, kl=values, grad_norm=float(leaf.grad.norm()), **inputs, **extra,
                             seconds=round(time.monotonic()-start, 3)))
         commit(dict(logits=logits.tolist(), m=moments[0].tolist(), v=moments[1].tolist(),
                     history=history))
@@ -194,6 +224,8 @@ class ModelKL:
     training: tuple | None = None
     stride: int = 16
     chat_positions: list | None = None
+    adaptive: bool = False
+    safe: bool = False
 
     @torch.no_grad()
     def __post_init__(self):
@@ -225,11 +257,24 @@ class ModelKL:
     def prepare_batch(self, indices):
         self.ref = None  # Release the previous full-vocabulary distribution before rebuilding it.
         inputs = [torch.as_tensor(a[indices], dtype=torch.long, device=self.device) for a in self.training]
-        self._reference(*inputs)
+        if self.adaptive and self.prefetch_ok():
+            from .quant_pipeline import recoverable, release
+            try:
+                self._reference(*inputs, prefetch=True)
+            except (MemoryError,RuntimeError) as exc:
+                if not recoverable(exc):
+                    raise
+                self.safe = True
+            if self.safe:
+                print("RCO · KL · retrying reference without lookahead",flush=True)
+                release(self)
+                self._reference(*inputs)
+        else:
+            self._reference(*inputs)
         return dict(windows=indices, tokens=inputs[0].numel(), positions=int(self.used.sum()))
 
     @torch.no_grad()
-    def _reference(self, ids, pos, seg):
+    def _reference(self, ids, pos, seg, *, prefetch=False):
         cfg = self.cfg
         if ids.shape[1] > cfg.sliding_window or cfg.num_kv_shared_layers:
             raise ValueError("Unsupported KL context")
@@ -249,32 +294,63 @@ class ModelKL:
         cpu_ids = ids.cpu()
         self.x = (self.head[cpu_ids]*scale).to(self.device)
         x = (self.source_head[cpu_ids]*scale).to(self.device)
+        if prefetch:
+            from .quant_pipeline import Transfers
+            with Transfers(self.device,1) as pipe:
+                def teacher(i,upload):
+                    return self.read_layer(i, (), teacher=True, upload=upload)
+                for i, payload in pipe.layers(range(cfg.num_hidden_layers),teacher):
+                    if i % 10 == 0:
+                        print(f"RCO · KL reference · layer {i+1}/{cfg.num_hidden_layers} · prefetch", flush=True)
+                    with pipe.lane(0):
+                        x = self.layer(i,x,teacher=True,prepared=payload)
+                        if i < self.first:
+                            self.x = self.layer(i,self.x)
+                    pipe.join()
+                    del payload
+            return self._finish_reference(x)
         for i in range(cfg.num_hidden_layers):
             if i % 10 == 0:
                 print(f"RCO · KL reference · layer {i+1}/{cfg.num_hidden_layers}", flush=True)
             x = self.layer(i, x, teacher=True)
             if i < self.first:
                 self.x = self.layer(i, self.x)
+        self._finish_reference(x)
+
+    def _finish_reference(self, x):
         x = self.norm(x[self.used])
         self.ref = _distribution(x, self.source_head, self.cap)
 
-    def _load_layer(self, i, gates=None, *, teacher=False):
+    def prefetch_ok(self):
+        from .quant_sampling import GIB, device_room, host_room
+        return (self.device.type == "cuda" and not self.safe
+                and host_room() >= GIB and device_room(self.device) >= 6*GIB)
+
+    def capacity(self,limit):
+        from .quant_sampling import capacity, device_room, host_room
+        if not self.prefetch_ok():
+            return 1,False
         import dense31 as d
-        from capture_dense31 import Gemma4TextDecoderLayer, KVSharingDict
+        layer = max(sum(math.prod(d.hdr[k]["shape"]) for k in d.paths(i).values())
+                    for i in range(self.cfg.num_hidden_layers))*self.x.element_size()
+        activation = self.x.numel()*self.x.element_size()*(self.cfg.num_hidden_layers-self.first)
+        return capacity(host_room(), device_room(self.device),activation,layer,limit=limit)
+
+    @torch.no_grad()
+    def read_layer(self, i, choices, *, teacher=False, backward=False, upload=None):
+        """Materialize each endpoint at most once for all live samples."""
+        import dense31 as d
         from .quant_repair import _unpack
 
         def decode(data, kind, shape):
-            # Only BF16 crosses the bus. Avoid a full extra FP32 device copy.
-            return _unpack(data, kind, shape, 1., device="cpu").to(d.bf).to(self.device)
+            value = _unpack(data, kind, shape, 1., device="cpu").to(d.bf)
+            return upload(value) if upload else value.to(self.device)
 
-        with torch.device("meta"):
-            block = Gemma4TextDecoderLayer(self.cfg, i)
-        overrides = {}
-        state = {}
+        state, endpoints = {}, {}
         for local, key in d.paths(i).items():
             shape = d.hdr[key]["shape"]
             if teacher or len(shape) != 2:
-                state[local] = d.read(key)
+                state[local] = upload(d.read(key,"cpu")) if upload and self.device.type=="cuda" else d.read(key)
                 continue
             t = self.reader.tensors[self.reader.names[key]]
             if t.n_elements != math.prod(shape):
@@ -282,18 +358,33 @@ class ModelKL:
             if key not in self.keys:
                 state[local] = decode(t.data, t.tensor_type, shape)
                 continue
-            if gates is None:
+            if not choices and not backward:
                 raise ValueError("Missing KL selector")
             j, alt = self.keys[key], self.alternatives[key]
-            if not torch.is_grad_enabled():
-                # The hard forward needs just the chosen endpoint. Decode the
-                # other one only for the backward replay of this single layer.
-                state[local] = (decode(alt.data, alt.kind, shape) if self._choice[j]
-                                else decode(t.data, t.tensor_type, shape))
-                continue
-            base = state[local] = decode(t.data, t.tensor_type, shape)
-            other = decode(alt.data, alt.kind, shape)
-            overrides[local] = torch.lerp(base.float(), other.float(), gates[j]).to(d.bf)
+            base = decode(t.data,t.tensor_type,shape) if backward or any(not c[j] for c in choices) else None
+            other = decode(alt.data,alt.kind,shape) if backward or any(c[j] for c in choices) else None
+            endpoints[local] = (j,base,other)
+        return state,endpoints
+
+    def _load_layer(self, i, gates=None, *, teacher=False, prepared=None, choice=None):
+        from capture_dense31 import Gemma4TextDecoderLayer, KVSharingDict
+        from dense31 import bf
+        backward = torch.is_grad_enabled() and gates is not None
+        if choice is None and gates is not None and not backward:
+            choice = self._choice
+        if prepared is None:
+            prepared = self.read_layer(i, () if choice is None else (choice,),
+                                       teacher=teacher, backward=backward)
+        shared,endpoints = prepared
+        state,overrides = shared.copy(),{}
+        with torch.device("meta"):
+            block = Gemma4TextDecoderLayer(self.cfg, i)
+        for local,(j,base,other) in endpoints.items():
+            if backward:
+                state[local] = base
+                overrides[local] = torch.lerp(base.float(),other.float(),gates[j]).to(bf)
+            else:
+                state[local] = other if choice[j] else base
         block.load_state_dict(state, strict=True, assign=True)
         block.eval().requires_grad_(False)
         angles = self.angles[self.cfg.layer_types[i]]
@@ -314,13 +405,13 @@ class ModelKL:
         for start in range(0, count, width):
             yield slice(start, min(start+width, count))
 
-    def layer(self, i, x, gates=None, *, teacher=False):
-        apply = self._load_layer(i, gates, teacher=teacher)
+    def layer(self, i, x, gates=None, *, teacher=False, prepared=None, choice=None):
+        apply = self._load_layer(i, gates, teacher=teacher, prepared=prepared, choice=choice)
         if self.training is None:
             return apply(x, slice(None))
         return torch.cat([apply(x[span], span) for span in self._spans()])
 
-    def _backward_layer(self, i, x, gates, adjoint, grad):
+    def _backward_layer(self, i, x, gates, adjoint, grad, *, prepared=None):
         if self.training is None:
             v = x.to(self.device).detach().requires_grad_(True)
             out = self.layer(i, v, gates)
@@ -331,7 +422,7 @@ class ModelKL:
         # Unpack the two endpoints once per layer. Only their shared lerp
         # graph survives between passes. The seed already averages all
         # positions, including a final pass with a single window.
-        apply = self._load_layer(i, gates)
+        apply = self._load_layer(i, gates, prepared=prepared)
         previous = torch.empty_like(adjoint)
         for span in self._spans():
             v = x[span].to(self.device).detach().requires_grad_(True)
@@ -446,6 +537,7 @@ def _options(keys, job):
 
 def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=None, policies=None):
     from .quant_adjacent import ROTATE, OptionCache, fingerprint, movable, neighborhoods, spec
+    from .quant_sampling import checkpoint_limit
 
     # Keep a common set of keys so both neighborhoods can share the
     # same model and the same reference for the final DP comparison.
@@ -483,17 +575,23 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
         deadline = math.inf
         print(f"RCO · KL · {info['recipe']} · {info['tokens']:,} tokens in {STEPS} steps · "
               f"{WINDOWS_PER_PASS} windows/pass · {info['sha256'][:12]}", flush=True)
+    draw_limit = checkpoint_limit(job.state) if schedule else None
+    dynamic = draw_limit is not None
     data = job.state.get("kl_adjacent") if job else None
     if data is None:
         data = dict(signature=signature, optimizers=[None]*len(plans), complete=False)
         if schedule:
             data["schedule"] = schedule
+        if dynamic:
+            data["draw_limit"] = draw_limit
         if job:
             job.save("KL adjacent", kl_adjacent=data)
     if data["signature"] != signature:
         raise ValueError("KL candidates differ from the saved optimizer coordinates")
     if data.get("schedule") != schedule:
         raise ValueError("KL calibration schedule differs from the checkpoint.")
+    if data.get("draw_limit") != draw_limit:
+        raise ValueError("KL sampling policy differs from the checkpoint.")
     states = data["optimizers"]
     layer_cache = {}
     cache = OptionCache(job, lambda key, fmt: _option(key, fmt, layer_cache, policies=policies)
@@ -515,6 +613,9 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
             model = (ModelKL(reader, options, job.kl_data, schedule["position_stride"],
                              schedule.get("chat_positions"))
                      if schedule else ModelKL(reader, options))
+            if dynamic:
+                model.adaptive = True
+                model.safe = any(r.get("retry") for r in history())
         else:
             if list(options) != list(model.keys):
                 raise ValueError("KL gate order changed")
@@ -535,8 +636,9 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
         return sorted((dict(row, neighborhood=i+1) for i, st in enumerate(states)
                        if st for row in st["history"]), key=lambda h: h["step"])
 
+    count = f"2–{draw_limit}" if dynamic else str(DRAWS)
     print(f"RCO · actual KL · {len(plans[0])} variable matrices · current + 1 neighbor · "
-          f"{len(plans)} neighborhoods · {DRAWS} samples/step", flush=True)
+          f"{len(plans)} neighborhoods · {count} samples/step", flush=True)
     if not data["complete"]:
         # Each neighborhood has its own Adam trajectory. A changed direction
         # must never inherit gradients or moments for the opposite format.
@@ -555,7 +657,7 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
             objective = activate(which)
             _, local = optimize(dps[which], objective, prev, commit, deadline,
                                 steps=STEPS//len(plans), stop_at=stop, offset=start-begin,
-                                schedule=schedule)
+                                schedule=schedule, draw_limit=draw_limit)
             if len(local) < stop:
                 break
         data["complete"] = True
@@ -602,10 +704,16 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
                    stop="step_limit" if len(log)==STEPS else "time_budget",
                    final="noise-free log-probability DP")
     if schedule:
+        if dynamic:
+            summary.update(draw_limit=draw_limit,samples_per_step=[row["draws"] for row in log],
+                           model_passes=sum(row["unique_draws"] for row in log),
+                           parallel_peak=max(row["parallel"] for row in log),
+                           retry_steps=[row["step"] for row in log if row["retry"]])
         summary.update(input_set=info["recipe"], calibration=info, window_schedule="stratified single pass",
                        schedule_version=schedule["version"], tokens_per_window=info["tokens_per_window"],
                        windows=[i for row in log for i in row["windows"]],
-                       unique_train_tokens=info["tokens"], sampled_train_tokens=info["tokens"]*DRAWS,
+                       unique_train_tokens=info["tokens"],
+                       sampled_train_tokens=sum(row["tokens"]*len(row["kl"]) for row in log),
                        positions=sum(row["positions"] for row in log), position_stride=schedule["position_stride"],
                        windows_per_pass=WINDOWS_PER_PASS, comparison=comparison)
     if groups:

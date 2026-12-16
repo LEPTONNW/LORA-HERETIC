@@ -132,6 +132,7 @@ class Search:
         self.embedding_imatrix = True
         self.fast_rows = rows
         self.fast_extras = 0
+        self.draw_limit = None
         self.winning_drift = None
 
     def expired(self):
@@ -163,6 +164,8 @@ class Search:
                       round_no=round_no)
         if self.groups:
             config["groups"] = self.groups
+            if self.draw_limit:
+                config["draw_limit"] = self.draw_limit
         if self.dual:
             config.update(embedding_type=self.fast_seed[gemma.HEAD],
                           seed_plan=self.fast_seed, projection_floors=self.floors)
@@ -192,6 +195,8 @@ class Search:
                               feedback_kl=min((h["mean_kl"] for h in self.history),default=None)))
         if self.groups:
             self.runs[-1]["group_budgets"] = out["initial"]["group_budgets"]
+        if "draws_by_step" in out:
+            self.runs[-1].update(draw_limit=out["draw_limit"],draws_by_step=out["draws_by_step"])
         return out
 
     def propose(self):

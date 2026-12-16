@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Synthetic end-to-end KL schedules. No calibration files, real models or GGUFs."""
+import importlib
 import math
 import sys
 from contextlib import redirect_stdout
@@ -204,7 +205,7 @@ class AdjacentTests(TestCase):
 
     def test_reference_refreshes_and_respects_segment_boundaries(self):
         from transformers.models.gemma4 import modeling_gemma4 as gm
-        from heretic import quant_repair as repair
+        repair = importlib.import_module("heretic.quant_repair")
         if __package__:
             from .test_quant_block import miniature
         else:
@@ -257,7 +258,8 @@ class AdjacentTests(TestCase):
 
     def _check_gradients(self, batch):
         from transformers.models.gemma4 import modeling_gemma4 as gm
-        from heretic import quant_block as qb, quant_repair as repair
+        qb = importlib.import_module("heretic.quant_block")
+        repair = importlib.import_module("heretic.quant_repair")
         if __package__:
             from .test_quant_block import miniature
         else:
@@ -306,6 +308,17 @@ class AdjacentTests(TestCase):
             result, backward = m(choice)
             self.assertEqual(unpack.call_count, 3*len(keys))
             self.assertAlmostEqual(m.score(choice),result,places=5)
+            if batch > 1:
+                from heretic.quant_pipeline import evaluate
+                other = [1-x for x in choice]
+                second = m(other)
+                unpack.reset_mock()
+                both = evaluate(m,[choice,other],check_memory=False)
+                # Both endpoint sets are decoded only once per pass.
+                self.assertEqual(unpack.call_count,4*len(keys))
+                for got,want in zip(both,[(result,backward),second],strict=True):
+                    self.assertAlmostEqual(got[0],want[0],places=5)
+                    torch.testing.assert_close(got[1],want[1])
         self.assertTrue((backward.abs()>0).all())
         self.assertAlmostEqual(float(loss.detach()),result,places=5)
         torch.testing.assert_close(backward,grad,rtol=2e-4,atol=2e-5)

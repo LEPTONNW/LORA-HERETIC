@@ -412,6 +412,10 @@ def refine(path, profile, report, *, shared=None, reencoded=()):
             name = info["name"]
             tensor, key = tensors[name], keys[name]
             kind = tensor.tensor_type
+            if report.get("compare_embedding") and name == "token_embd.weight":
+                # The full-model head comparison owns these rows, including on replay.
+                info.update(new_format=kind.name, accepted_rows=0, method="Fast embedding comparison")
+                continue
             if shared and key not in reencoded and shared[name]["new_format"] == kind.name:
                 info.update(shared[name])
                 continue

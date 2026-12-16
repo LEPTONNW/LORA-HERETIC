@@ -114,6 +114,13 @@ class ScoreGuards(unittest.TestCase):
 
 class MeasurementGuards(unittest.TestCase):
     def test_fast_can_win_and_resume_at_kl_without_reencoding(self):
+        self._resume_at_kl(False)
+
+    def test_aligned_kl_resume_rejects_lower_score_with_regression(self):
+        with patch.dict("os.environ", HERETIC_GSQ_ALIGNED="1"):
+            self._resume_at_kl(True)
+
+    def _resume_at_kl(self, modern):
         from heretic import quant_resume, quant_selection
         key = "model.language_model.layers.0.self_attn.o_proj.weight"
         layout = dict(plan={key:"IQ3_S"},objective=.1,bytes=4,payload_bpw=2.75)
@@ -129,6 +136,11 @@ class MeasurementGuards(unittest.TestCase):
             return dict(plan=layout["plan"],actual_bpw=2.75,target_bpw=2.75,types={})
         def evaluate(handle,*,label,reference):
             q = quality(kl=.5 if label=="fast_reference" else .6)
+            if modern:
+                if label != "fast_reference":
+                    q = quality(kl=.4, hits=257)
+                q["by_group"] = {"ko": q["metrics"].copy()}
+                q["selection"]["by_group"] = {"ko": q["selection"]["metrics"].copy()}
             q["selection"]["token_ids_sha256"] = "123"
             return q
         with TemporaryDirectory() as tmp:
@@ -164,6 +176,13 @@ class MeasurementGuards(unittest.TestCase):
                 self.assertEqual(result["projection_floors"],{key:"IQ3_S"})
                 self.assertEqual(target.read_bytes(),b"fast")
                 self.assertEqual(encodings,[(True,False),(False,True)])
+                if modern:
+                    rows = result["plan_selection"]["candidates"]
+                    self.assertTrue(rows[0]["promoted"])
+                    self.assertFalse(rows[1]["promoted"])
+                    self.assertEqual(rows[1]["regressions"], ["disagreement"])
+                    self.assertIn("ko", rows[1]["report_by_group"])
+                    self.assertIn("ko", rows[1]["by_group"])
 
     def test_matrix_native_columns_preserved_and_guarded_columns_remeasured(self):
         kinds = [SimpleNamespace(name=k) for k in (*measure.IQ,"Q4_0")]

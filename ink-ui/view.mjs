@@ -666,7 +666,7 @@ function toolRows(ui,w,space){
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
       const mode=tool.quality
-      const goal={fast:t('qFastTime'),balanced:'4–5 h',high:'10 h+'}[mode]
+      const goal={fast:t('qFastTime'),balanced:t('qBalanceTime'),high:t('qHighTime')}[mode]
       line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
     if(space>=15 && !tool.repair){

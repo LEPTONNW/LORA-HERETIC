@@ -216,7 +216,8 @@ def retain_tokenizer(source):
 
 def work_dir(signature):
     h = hashlib.sha256(signature.encode())
-    h.update(b"gsq31/public-1024/iq2-wide-v1")
+    from .quant_policy import FAST_VERSION
+    h.update(("gsq31/public-1024/" + FAST_VERSION).encode())
     for path in sorted(TOOLS.iterdir()):
         # Allocation and serialization do not change GSQ measurements.
         if path.name not in {"allocate31.py", "export31.py"} and path.suffix in {".py", ".cu", ".jsonl", ".txt"}:
@@ -233,26 +234,32 @@ def work_dir(signature):
             if capture.is_file() and capture.resolve() == capture and plain(capture):
                 info = json.loads(capture.read_bytes())
                 if (info.get("signature") == signature and info.get("sampled_train") == 4096
-                        and info.get("train_tokens") == 1048576 and "esc_can" not in info):
+                        and info.get("train_tokens") == 1048576 and "esc_can" not in info
+                        and info.get("fast_version") == FAST_VERSION):
                     return folder
     return CACHE / key
 
 
 def _capture_work(signature, job):
-    """Pin older 64/65-window captures to their original model-bound job."""
+    """Keep existing 64/65/1024-window jobs on the recipe and cache they started with."""
+    from .quant_policy import FAST_VERSION, FIRST_ADAPTIVE
     current = work_dir(signature)
     state = job.state if job else {}
     saved = state.get("identity")
     if not saved:
         if job:
             state["capture_windows"] = 1024
+            state["fast_version"] = FAST_VERSION
         return current, False
-    if state.get("capture_windows") == 1024:
-        return current, False
+    if "fast_version" in state:
+        if state["fast_version"] not in (FIRST_ADAPTIVE, FAST_VERSION) or state.get("capture_windows") != 1024:
+            raise ValueError("Unknown Fast checkpoint recipe.")
+        if state["fast_version"] == FAST_VERSION:
+            return current, False
     count = state.get("capture_windows",65)
     key = saved["work"]
     if (saved.get("signature") != signature or not re.fullmatch("[0-9a-f]{64}", key)
-            or key == current.name or count not in (64,65)):
+            or key == current.name or count not in (64,65,1024)):
         raise ValueError("Invalid legacy sensitivity checkpoint.")
     prior = CACHE / key
     manifest = prior / "capture.json"
@@ -263,7 +270,9 @@ def _capture_work(signature, job):
             raise ValueError("Invalid legacy capture path.")
         info = json.loads(manifest.read_bytes())
         if (info.get("signature") != signature or info.get("train_tokens") != count*1024
-                or info.get("sampled_train") != count*64 or bool(info.get("esc_can")) != (count==65)):
+                or info.get("sampled_train") != (4096 if count == 1024 else count*64)
+                or info.get("fast_version") != state.get("fast_version")
+                or bool(info.get("esc_can")) != (count==65)):
             raise ValueError("Legacy sensitivity data differs from the checkpoint.")
     elif state.get("stage") != "setup":
         raise ValueError("Missing legacy sensitivity manifest.")
@@ -285,7 +294,9 @@ _OLD_SINGLE = "3418e4fc27bac46ddb4a3c9bdc65d920e88c4a4d4ee0be585fd2c9540d1ebae1"
 _FIRST_GROUPED = "d79a9684c0b039ab77b2501d48eb474263eeabb45e117a0324023b9475b35832"
 _GUARDED = "14460b343b4e024a0982eb550fee650877f95c7dbf349f587ef816a1f04c4080"
 _WIDE = "d3649bf57b8a80a5cf9b69480bcb13a397988c81b8d9ede47f680f1bf170a878"
-_TIED = "3c9f4a867eceda28cab14e366a8fb2df5344c511deaccaa1953728f5f41a0d6b"
+_PREVIOUS_TIED = "3c9f4a867eceda28cab14e366a8fb2df5344c511deaccaa1953728f5f41a0d6b"
+_ALIGNED_TIED = "52457f8e6e2cca1f807d2203aa6de8cf9c5a641992c5191a86e4ec9d4e33026d"
+_TIED = "638d75ccceb76f5fb1224d8eb33cac19b60e9d46c0d3ace809a435c57412098e"
 
 
 def _legacy_allocator(saved, current):
@@ -297,7 +308,7 @@ def _compatible_allocator(saved, current):
     return (saved == current or _legacy_allocator(saved, current)
             or (saved == _FIRST_GROUPED and current in (_GUARDED, _WIDE, _TIED))
             or (saved == _GUARDED and current in (_WIDE, _TIED))
-            or (saved == _WIDE and current == _TIED))
+            or (saved in (_WIDE, _PREVIOUS_TIED, _ALIGNED_TIED) and current == _TIED))
 
 
 def current_plan(path, profile, *, target_bpw=None):
@@ -329,7 +340,7 @@ def current_plan(path, profile, *, target_bpw=None):
             if len(layout["plan"]) != 411 or not 0 <= expected - layout["payload_bpw"] < .001:
                 return False
             if dual:
-                if (layout.get("embedding_policy") != gemma.POLICY
+                if (layout.get("embedding_policy") != gemma.policy()
                         or layout["iq_formats"] != list(gemma.grid(profile))
                         or layout["matrix_bytes"].keys() != layout["plan"].keys()
                         or sum(layout["matrix_bytes"].values())+layout["fixed_f32_bytes"] != layout["bytes"]):
@@ -481,6 +492,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     if work.resolve() != work:
         raise ValueError("Invalid calibration cache directory")
     legacy = False
+    from .quant_policy import VERSION as evaluation_version, FAST_VERSION
     if job:
         from .quant_calibration import enable_for_new_job
         enable_for_new_job(job, quality_mode, gsq_percent)
@@ -490,6 +502,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         if previous is None:
             from .quant_guard import VERSION
             job.state["quality_policy"] = VERSION
+            job.state["evaluation_policy"] = evaluation_version
         job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
                  previous if _compatible_allocator(previous, allocator) else allocator, prior["id"] if prior else None)
         if legacy:
@@ -514,7 +527,10 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
                       HERETIC_GSQ_WIDE="1" if not job or job.state["capture_windows"]==1024 else "0",
-                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous != allocator else "0",
+                      HERETIC_GSQ_ALIGNED="1" if not job or job.state.get("evaluation_policy") == evaluation_version else "0",
+                      HERETIC_GSQ_ADAPTIVE="1" if not job or "fast_version" in job.state else "0",
+                      HERETIC_GSQ_FAST_COMPARE="1" if not job or job.state.get("fast_version") == FAST_VERSION else "0",
+                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous not in (allocator, _PREVIOUS_TIED, _ALIGNED_TIED) else "0",
                       HERETIC_GSQ_LEGACY_65="1" if legacy_window else "0",
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))
@@ -534,6 +550,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         # dense31 owns its own Checkpoint in this worker. Keep an independent
         # BF16 reader for the quality report and unchanged cache signatures.
         shared, pair_info = paired_source(store, library)
+        d.pair_info = pair_info
         d.reference_store = store
         d.store.entries.update(shared)
     repair = baseline = None

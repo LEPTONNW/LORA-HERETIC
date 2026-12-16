@@ -17,13 +17,21 @@ def main():
     fixed_samples = {}
     extra = {}
     if TRAIN_WINDOWS == 1024:
-        from heretic.quant_calibration import build, SENSITIVITY
-        (tokens, pos, seg), info = build(cfg, "high", recipe=SENSITIVITY)
+        from heretic.quant_calibration import build, SENSITIVITY, FAST_MIX, fast_samples
+        from heretic.quant_policy import FAST_VERSION, FIRST_ADAPTIVE, adaptive, compare_fast
+        (tokens, pos, seg), info = build(cfg, "high", recipe=FAST_MIX if adaptive() else SENSITIVITY)
         if tokens.shape != (TRAIN_WINDOWS, LENGTH) or info["tokens"] != 1048576:
             raise ValueError("Incomplete sensitivity calibration.")
         train = tuple(torch.from_numpy(a).long() for a in (tokens, seg, pos))
         extra.update(recipe=info["recipe"], windows=info["windows"],
                      token_sha256=info["sha256"], samples_per_window=SAMPLES//TRAIN_WINDOWS)
+        if adaptive():
+            fixed_samples = fast_samples(seg)
+            extra.update(fast_version=FAST_VERSION if compare_fast() else FIRST_ADAPTIVE,
+                         context_windows=info["context_windows"],
+                         chat_windows=info["chat_windows"], importance_mass_floor=.95)
+            print(f"GSQ · Fast · 한국어 {info['windows']['kor_Hang']} · 코드 {info['windows']['code']} · "
+                  f"대화 {len(fixed_samples)}/{TRAIN_WINDOWS}구간", flush=True)
     else:
         train = _batch(tokenizer, False, fixed_samples=fixed_samples)
     validation = _batch(tokenizer, True)
@@ -43,7 +51,7 @@ def main():
                 keep.append(torch.tensor(fixed[window], dtype=torch.long))
             else:
                 keep.append(torch.randperm(LENGTH, generator=rng)[:samples//n].sort().values)
-    if BASE_TRAIN_WINDOWS in fixed_samples:
+    if TRAIN_WINDOWS != 1024 and BASE_TRAIN_WINDOWS in fixed_samples:
         turns = len(ESC_CAN_DIALOGUE)
         extra["esc_can"] = dict(turns=turns, samples_per_answer=len(fixed_samples[BASE_TRAIN_WINDOWS]) // turns)
     save_file({'train':train[0], 'validation':validation[0],
@@ -61,11 +69,14 @@ def main():
     x.mul_(torch.tensor(tc.hidden_size**0.5, dtype=bf))
     causal = torch.ones((LENGTH,LENGTH), device=dev, dtype=torch.bool).triu(1)
     masks, angles = [], []
+    contexts = {}
     for i, (row, pos) in enumerate(zip(segments, positions)):
-        if i and torch.equal(row, segments[0]) and torch.equal(pos, positions[0]):
-            masks.append(masks[0])
-            angles.append(angles[0])
+        key = (row.numpy().tobytes(), pos.numpy().tobytes())
+        if key in contexts:
+            masks.append(masks[contexts[key]])
+            angles.append(angles[contexts[key]])
             continue
+        contexts[key] = i
         row, pos = row.to(dev), pos[None].to(dev)
         blocked = causal | (row[:,None] != row[None,:])
         masks.append(torch.zeros_like(blocked, dtype=bf).masked_fill_(blocked,torch.finfo(bf).min)[None,None])

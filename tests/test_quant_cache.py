@@ -34,6 +34,28 @@ class CaptureRetentionTests(TestCase):
         (folder / "capture.json").write_text(json.dumps(
             dict(schema=2, signature=self.signature, layers=60)))
 
+    def test_previous_1024_work_remains_resumable_separate_from_adaptive_work(self):
+        manifest = self.old / "capture.json"
+        data = json.loads(manifest.read_bytes())
+        data.update(train_tokens=1048576, sampled_train=4096, recipe="fineweb-stack-sensitivity-1024-v1")
+        manifest.write_text(json.dumps(data))
+        saved = dict(signature=self.signature, work=self.old.name)
+        old = SimpleNamespace(state=dict(identity=saved, stage="joint", capture_windows=1024))
+        with patch.object(q, "CACHE", self.old.parent):
+            self.assertEqual(q._capture_work(self.signature, old), (self.old, False))
+            fresh = SimpleNamespace(state={})
+            self.assertNotEqual(q._capture_work(self.signature, fresh)[0], self.old)
+            self.assertIn("fast_version", fresh.state)
+            self.assertNotIn("fast_version", old.state)
+            data["fast_version"] = fresh.state["fast_version"]
+            manifest.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                q._capture_work(self.signature, old)
+            from heretic.quant_policy import FIRST_ADAPTIVE
+            old.state["fast_version"] = data["fast_version"] = FIRST_ADAPTIVE
+            manifest.write_text(json.dumps(data))
+            self.assertEqual(q._capture_work(self.signature,old), (self.old,False))
+
     def test_new_capture_ignores_legacy_sensitivity_but_resume_preserves_it(self):
         manifest = self.old / "capture.json"
         report = self.old / "sensitivity.json"

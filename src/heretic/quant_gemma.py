@@ -6,6 +6,7 @@ import math
 import os
 
 from .quant_budget import WIDE_ORDER, _PROJECTIONS, iq2_floors
+from .quant_policy import adaptive, aligned
 
 POLICY = "gemma4-31b-tied-v1"
 HEAD = "model.language_model.embed_tokens.weight"
@@ -15,6 +16,25 @@ MINIMUM = {"IQ2_XS": "IQ2_XXS", "IQ2_S": "IQ2_XS", "IQ2_S_M": "IQ2_XS",
 # Zero-based layer indices used by the projection-specific precision floors.
 CRITICAL = (1, 52, 53, 57, 58, 59)
 VALUE = (1, 52, 57, 58)
+LATE_QK = {"IQ2_XS": "IQ2_S", "IQ2_S": "IQ2_S", "IQ2_S_M": "IQ2_S",
+           "IQ3_XS": "IQ3_XXS", "IQ3_S": "IQ3_S"}
+
+
+def policy():
+    if adaptive():
+        return "gemma4-31b-tied-v3"
+    return "gemma4-31b-tied-v2" if aligned() else POLICY
+
+
+def fast_plans(plan, winning_head):
+    """Compare equal budgets first. Isolate importance weighting on the better head."""
+    heads = (plan, plan["alternative"])
+    for layout in heads:
+        yield "fast_" + layout["embedding_type"].lower(), layout
+    if adaptive():
+        head = winning_head()
+        layout = next(item for item in heads if item["embedding_type"] == head)
+        yield "fast_" + head.lower() + "_plain", dict(layout, embedding_imatrix=False)
 
 
 def enabled(profile, target):
@@ -70,10 +90,70 @@ def required(profile, *, gguf=False):
                         minimum = "Q4_K" if higher else "IQ4_XS"
                     elif higher:
                         minimum = "IQ3_S"
+            if i >= 50 and role in ("attn_q", "attn_k") and aligned():
+                minimum = max(minimum, LATE_QK[profile], key=WIDE_ORDER.index)
             minimum = max(minimum, floors.get(key, minimum), key=WIDE_ORDER.index)
             if minimum != MINIMUM[profile]:
                 floors[key] = minimum
     return floors
+
+
+def rebalance(profile, rows, cost, original, edited):
+    """Trade optional Down floors for attention and MLP precision in sensitive layers.
+
+    Start from the old feasible set. Retain ARA and O/V upgrades and all static
+    minima. The exact two-head feasibility check runs again after ranking.
+    """
+    mandatory = required(profile)
+    levels = {name: WIDE_ORDER.index(fmt) for name, fmt in mandatory.items()}
+    base = WIDE_ORDER.index(MINIMUM[profile])
+    keep, down, focus = {}, [], []
+    for i, row in enumerate(rows[:-1]):
+        name, layer = row["name"], row["layer"]
+        low = levels.get(name, base)
+        old = original.get(name, MINIMUM[profile])
+        if (name in edited or name.endswith((".o_proj.weight", ".v_proj.weight"))
+                or (name.endswith(".down_proj.weight") and (layer == 0 or layer >= 50))):
+            keep[name] = old
+            continue
+        def benefit(fmt, start=low):
+            index = WIDE_ORDER.index(fmt)
+            a, b = (row["types"][kind] for kind in (WIDE_ORDER[start], fmt))
+            gain = .65*(a["validation"]-b["validation"]) + .35*(a["nmse"]-b["nmse"])
+            return gain * row["influence"] * row["n"]**.7 / int(cost[i, index]-cost[i, start])
+
+        if name.endswith(".down_proj.weight") and WIDE_ORDER.index(old) > low:
+            down.append((benefit(old, WIDE_ORDER.index(old)-1), name, old, low))
+        elif layer in CRITICAL and name.endswith((".q_proj.weight", ".k_proj.weight",
+                                                ".gate_proj.weight", ".up_proj.weight")):
+            qk = name.endswith((".q_proj.weight", ".k_proj.weight"))
+            hotspot = qk and layer in (52, 57)
+            options = ("IQ3_XXS", "IQ3_S") if profile.startswith("IQ2") else ("IQ3_S", "Q4_K")
+            start = row["types"][WIDE_ORDER[low]]
+            for fmt in (options[-1:] if hotspot else options):
+                estimate = row["types"][fmt]
+                if (WIDE_ORDER.index(fmt) > low and estimate["validation"] < start["validation"]
+                        and estimate["nmse"] < start["nmse"]):
+                    focus.append((0 if hotspot else 1, -benefit(fmt), name, fmt))
+    # Retain the strongest non-ARA Down protections. Allow a one-level
+    # reduction on up to ten others. DP may buy their original level back.
+    down.sort(reverse=True)
+    flexible = min(10, len(down))
+    split = len(down) - flexible
+    for _, name, old, _ in down[:split]:
+        keep[name] = old
+    for _, name, old, low in down[split:]:
+        keep[name] = WIDE_ORDER[max(low, WIDE_ORDER.index(old)-1)]
+    # Avoid pinning all 24 critical tensors. Protect the Q/K hotspots first,
+    # then buy one efficient upgrade per remaining projection family.
+    bought = set()
+    for priority, _, name, fmt in sorted(focus):
+        family = name.split(".")[-2]
+        if priority and family in bought:
+            continue
+        keep[name] = fmt
+        bought.add(family)
+    return keep
 
 
 def protect(profile, names, cost, heads, dynamic, limit):

@@ -5,11 +5,11 @@ if SAMPLES == 4096 and SAMPLES_PER_WINDOW == 4:
     # 4,096 activation samples without multiplying the optimizer's memory by 16.
     SAMPLES_PER_WINDOW = 64
 from native31 import EXTRA, candidate
+from heretic.quant_policy import channel_weights, compare_fast
 Q=gguf.GGMLQuantizationType
 def imp_x(a,g):
     x=a[g].float()
-    h=a[g+'_ms'].float().clamp_min(1e-14)
-    h=(h/h.mean()).clamp(0.025,64)
+    h=channel_weights(a[g+'_ms'])
     if len(x) != SAMPLES + DEV_SAMPLES:
         raise ValueError('Incompatible GSQ activation cache')
     z=x[:SAMPLES]
@@ -118,9 +118,14 @@ def sample_w(k,rows=192):
             assert f.readinto(v)==len(v)
             chunks.append(torch.frombuffer(v,dtype=bf).reshape(span,cols))
     return torch.cat(chunks).to(dev).float()
-def cand(w,h,z,kind,pack=True,steps=GSQ_STEPS):
+def cand(w,h,z,kind,pack=True,steps=GSQ_STEPS,*,validation=None):
     if kind in EXTRA:return candidate(w,h,kind,pack)
-    if kind in (Q.IQ2_S,Q.IQ3_S):return iq(w,h,z,2 if kind==Q.IQ2_S else 3,steps=steps,pack=pack)
+    if kind in (Q.IQ2_S,Q.IQ3_S):
+        custom=iq(w,h,z,2 if kind==Q.IQ2_S else 3,steps=steps,pack=pack)
+        if validation is not None and compare_fast():
+            from heretic.quant_fast import compete
+            return compete(w,h,z,validation,kind,custom,pack=pack)
+        return custom
     q,b=linear(w,{Q.Q4_0:4,Q.Q5_0:5,Q.Q8_0:8}[kind],pack)
     return q,b,None
 types=[Q.IQ2_S,Q.IQ3_S,Q.Q4_0,Q.Q5_0,Q.Q8_0,*EXTRA]
@@ -133,7 +138,7 @@ def sensitive(k,w,ax,check=False):
     record={}
     sketch=[]
     for qt in types:
-        q,packed,stats=cand(w,h,z,qt,pack=check)
+        q,packed,stats=cand(w,h,z,qt,pack=check,validation=x[SAMPLES:])
         if check:unpack_check(packed,q,qt)
         err=(x@(q-w).to(bf).T).float()
         mse=err.square().mean(1)
@@ -143,6 +148,8 @@ def sensitive(k,w,ax,check=False):
         assert torch.isfinite(tr) and torch.isfinite(val)
         record[qt.name]={'train':float(tr),'validation':float(val),'nmse':float(mse[:SAMPLES].mean()/scale)}
         if stats is not None:record[qt.name]['gsq_loss_ratio']=float(stats[1]/stats[0].clamp_min(1e-26))
+        if stats is not None and len(stats)>4:
+            record[qt.name]['native_rows']=int(stats[4])
         sketch.append((err_norm[:SAMPLES].view(-1,SAMPLES_PER_WINDOW).mean(1)).cpu().tolist())
     n=math.prod(hdr[k]['shape'])
     return dict(name=k,n=n,rows=len(w),types=record,train_batches=sketch)

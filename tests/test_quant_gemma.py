@@ -132,25 +132,46 @@ class GemmaEmbeddingTests(TestCase):
             self.assertEqual(result["plan_selection"]["selected"], "fast_q4_k")
 
     def test_resume_inside_second_head_and_before_kl(self):
+        self._check_head_resume(False)
+
+    @patch.dict(os.environ, HERETIC_GSQ_ADAPTIVE="1", HERETIC_GSQ_ALIGNED="1")
+    def test_resume_inside_plain_head_and_before_kl(self):
+        self._check_head_resume(True)
+
+    @patch.dict(os.environ, HERETIC_GSQ_ADAPTIVE="1", HERETIC_GSQ_ALIGNED="1",
+                HERETIC_GSQ_FAST_COMPARE="1")
+    def test_resume_during_decoder_comparison_before_kl(self):
+        self._check_head_resume(True, True)
+
+    def _check_head_resume(self, adaptive, extra=False):
         from heretic import quant_guard, quant_resume
         from heretic.quant_search import MODES
         encoded = []
         def encode(handle, profile, name, *, plan, tuning, **kw):
             head = plan["embedding_type"]
             encoded.append((head, tuning.raw, bool(tuning.reencode)))
-            if len(encoded) == 2:
+            if adaptive and len(encoded) in (3, 4):
+                self.assertIs(plan["embedding_imatrix"], False)
+                self.assertIsNotNone(kw["reuse"])
+            if len(encoded) == (4 if extra else 3 if adaptive else 2):
                 raise KeyboardInterrupt()
             handle.write(head.encode())
             return dict(plan={"token_embd.weight":head}, target_bpw=2.75,
                         actual_bpw=plan["payload_bpw"], types=plan["counts"])
         def evaluate(handle, *, label, reference):
-            dev = quality(.1 if label == "fast_q4_k" else .3)
+            dev = quality({"fast_q4_k": .1, "fast_q4_k_plain": .08, "fast_drift": .07}.get(label, .3))
             dev["metrics"]["kl_p95"] = .5
-            return dict(selection=dev, metrics=dev["metrics"],
-                        layers=[dict(selection_hidden_state_nmse=.02)]*60)
+            return dict(selection=dev, metrics=dev["metrics"], by_group={},
+                        layers=[dict(selection_hidden_state_nmse=.02+(i%7)*.01, hidden_state_nmse=.03)
+                                for i in range(60)])
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
             root = Path(tmp).resolve()
             rows = widen(solve)
+            if extra:
+                for i, row in enumerate(rows):
+                    for bins in row["train_batches"]:
+                        bins[1] *= .05 if i % 3 else 1.
+                (root/"sensitivity.json").write_text(json.dumps(rows))
             solve("IQ2_S", 2.75)
             (root/"capture.json").write_text("{}")
             with (patch.dict(sys.modules, export31=SimpleNamespace(write_candidate=encode),
@@ -177,9 +198,14 @@ class GemmaEmbeddingTests(TestCase):
                 with patch.object(quant_resume, "active", job):
                     result = choose(*args, quality_mode="high")
                 self.assertEqual(len(encoded), count)
-                self.assertEqual(encoded[:4], [("Q3_K",True,False), ("Q4_K",True,False),
-                                               ("Q4_K",True,False), ("Q4_K",False,True)])
-                self.assertEqual(result["plan_selection"]["selected"], "fast_q4_k")
+                expected = [("Q3_K",True,False)] + [("Q4_K",True,False)]*(5 if extra else 3 if adaptive else 2)
+                expected.append(("Q4_K",False,True))
+                self.assertEqual(encoded[:len(expected)], expected)
+                tag = "fast_drift" if extra else "fast_q4_k_plain" if adaptive else "fast_q4_k"
+                self.assertEqual(result["plan_selection"]["selected"], tag)
+                self.assertEqual(result["plan_selection"]["fast_winner"], tag)
+                if adaptive:
+                    self.assertIs(result["embedding_imatrix"], False)
                 self.assertEqual(result["embedding_type"], "Q4_K")
 
     def test_manual_and_legacy_cache_isolation(self):

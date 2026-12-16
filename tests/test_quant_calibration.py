@@ -29,7 +29,7 @@ class CalibrationTests(TestCase):
                 self.assertNotIn("search_seconds", job.state)
             else:
                 self.assertEqual(job.state["search_seconds"], 18000 if mode == "balanced" else 36000)
-                self.assertEqual(job.state.get("joint_recipe",job.state.get("kl_recipe")), cal.PUBLIC)
+                self.assertEqual(job.state.get("joint_recipe",job.state.get("kl_recipe")), cal.ALIGNED)
 
     def test_preserve_old_joint_only_checkpoint_and_separate_plus(self):
         for percent, resumed in ((None, True), (None, False), (10, False)):
@@ -40,7 +40,7 @@ class CalibrationTests(TestCase):
             with patch.object(cal, "build", return_value=(("data",), info)) as build:
                 cal.prepare(job, Path("."), "high")
                 build.assert_called_once()
-                self.assertEqual(build.call_args.kwargs["recipe"],cal.RECIPE if resumed else cal.PUBLIC)
+                self.assertEqual(build.call_args.kwargs["recipe"],cal.RECIPE if resumed else cal.ALIGNED)
                 self.assertEqual(hasattr(job, "kl_data"), not resumed)
                 self.assertEqual(hasattr(job, "joint_data"), percent is None)
                 if not resumed:

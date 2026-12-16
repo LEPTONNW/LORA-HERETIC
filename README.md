@@ -149,11 +149,11 @@ For new exports, Balanced trains six selected layers for **262,144 tokens in 64 
 
 LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. It adapts [GSQ](https://arxiv.org/html/2604.18556v3) to legal IQ code groups and [RCO](https://arxiv.org/html/2605.00649v3) to GGML block sizes. The table gives planning targets for a single Gemma 4 31B export on an RTX 5090 Laptop. The two new presets still need full-model timing and quality benchmarks.
 
-| Quality | Time target | IQ refinement | Allocation and evaluation |
+| Quality | Estimated runtime | IQ refinement | Allocation and evaluation |
 | --- | --- | --- | --- |
-| **Fast** (default) | ~1 h 30 min | 2 choices, 32 updates, then scale correction | Compare two tied embedding formats at the default IQ2 and IQ3 budgets |
-| **Balanced** | 5 h target | 4–6 choices, 16–96 joint updates | Up to 7 allocations and 1 block refinement |
-| **High Quality** | 10 h target, may run longer | 8 choices, 32–256 joint updates | Up to 16 eligible candidates |
+| **Fast** (default) | 2 h+ | 2 choices, 32 updates, then scale correction | Compare up to 5 candidates at the default IQ2 and IQ3 budgets |
+| **Balanced** | 7 h+ | 4–6 choices, 16–96 joint updates | Up to 10 eligible candidates |
+| **High Quality** | 16 h+ | 8 choices, 32–256 joint updates | Up to 18 eligible candidates |
 | **High Quality+** | Depends on selected percentage | High Quality allocation with a larger block training budget | 1–100% of 335,544,320 tokens per block |
 
 The Fast estimate includes the initial sensitivity pass. A compatible cache can shorten the run.
@@ -163,9 +163,9 @@ The Fast estimate includes the initial sensitivity pass. A compatible cache can 
 
 The quality selector appears for IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S and Q4_K_M. Joint IQ code and scale refinement runs only on **IQ2_S and IQ3_S tensors**. Q4_K_M allocates Q4_K and Q6_K blocks. Fixed profiles retain their existing encoder. Sensitivity-only runs prepare the common measurements. The extra work starts on export or approved requantization.
 
-**Balanced** ranks IQ matrices by the sensitivity measured for their assigned format. It runs up to 96 initial RCO updates and 24 per feedback round. Candidates are ranked by 95% mean KL plus 5% 95th-percentile KL on the selection set. Six layers with high sensitivity or growing residual error each receive 64 joint Attention and MLP updates. Intervening layers carry the residuals forward. The final comparison keeps the better candidate. The time target is an estimate.
+**Balanced** ranks IQ matrices by the sensitivity measured for their assigned format. It runs up to 96 initial RCO updates and 24 per feedback round. Six layers with high sensitivity or growing residual error each receive 64 joint Attention and MLP updates. Intervening layers carry the residuals forward. The final comparison keeps the better candidate.
 
-**Calibration for new exports.** [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) supplies 75% of the training tokens, [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) supplies 12.5% in Korean, Japanese and Chinese, and [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu) supplies 12.5% in code. The first run downloads samples and caches token IDs in `cache/calibration` for reuse across formats. High Quality+ uses the HQ mix for KL gradients and its own percentage-based FineWeb-Edu schedule for block training.
+**Calibration for new exports.** [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) supplies 500 of the 1,024 sensitivity windows, [FineWeb2](https://huggingface.co/datasets/HuggingFaceFW/fineweb-2) supplies 204 in Korean and 32 each in Japanese and Chinese, and [Stack-Edu](https://huggingface.co/datasets/HuggingFaceTB/stack-edu) supplies 256 code windows. Half the windows use a conversation template. The first run downloads samples and caches token IDs in `cache/calibration` for reuse across formats. High Quality+ uses the HQ mix for KL gradients and its own percentage-based FineWeb-Edu schedule for block training.
 
 All mixed profiles start with the same Fast sensitivity pass over **1,048,576 tokens** (1,024 windows of 1,024 tokens). It measures channel statistics over the full input and samples four positions per window for 4,096 activation samples. RCO reuses the measured errors. Joint block training uses 262,144 tokens in Balanced and 524,288 in High Quality. New runs exclude the dedicated ESC/CAN examples from both sensitivity measurement and the mixed training data. The first run without a compatible cache measures sensitivity automatically. Older results remain available. The time targets are estimates.
 
@@ -177,7 +177,7 @@ To pause a Balanced, High Quality or High Quality+ job, press **C** on tab 5 and
 
 Balanced and High Quality learn the code probabilities and block scales together. The allocator projects the update, restores the byte budget, transports momentum and solves a discrete assignment on every enhanced step. It optimizes a reconstruction proxy. Measured **selection KL** and layer drift then guide subsequent allocations. High Quality and High Quality+ then process 524,288 tokens in 32 KL updates. Each update uses 16 windows of 1,024 tokens and evaluates full-vocabulary KL at 64 positions per window, for 32,768 positions in total. Every eligible decoder matrix (up to 410) compares its current format with one adjacent precision under the same byte budget. When both directions are feasible, the search switches every eight steps and keeps separate optimizer states. Embeddings and protected matrices stay fixed. Two Gumbel samples per update use exact DP, bias-corrected Adam, retraction and momentum transport. The final noise-free assignment competes against the incumbent before joint block refinement. Duplicate layouts, stalled improvement or limited time can shorten the allocation search. Once the KL stage begins, it completes all 32 steps even if the job exceeds its time target. A running export and its integrity checks can extend past the time target.
 
-Check `plan_selection.candidates` for per-stage scores, `plan_selection.search` for iterations and stopping reason, and `iq_refinement` for the chosen IQ tensors. The raw IQ control is diagnostic only. The final report uses separate answers. For the exact procedure, see the [quantization guide (Korean)](QUANTIZATION.md).
+Check `plan_selection.candidates` for per-stage scores, `plan_selection.search` for iterations and stopping reason, and `iq_refinement` for the chosen IQ tensors. The final report uses separate answers. For the exact procedure, see the [quantization guide (Korean)](QUANTIZATION.md).
 
 The tool keeps one reusable set of calibration tensors in `cache\gsq31` (about 24 GiB for Gemma 4 31B). It automatically removes older temporary tensors and preserves your models, sensitivity measurements, allocation plans and comparison reports. Candidate GGUFs need additional disk space during export.
 
@@ -189,9 +189,11 @@ The tool keeps one reusable set of calibration tensors in `cache\gsq31` (about 2
 | IQ3_XS | 3.30 | Q8_0 | 8.50 |
 | IQ3_S | 3.50 | NVFP4 | 4.50 |
 
-**Mixed precision for IQ2 and IQ3.** At the default bpw, Fast encodes two GGUF candidates with the same total tensor size. One uses `Q3_K` for the shared input embedding and output head, the other uses `Q4_K`. Each candidate allocates the remaining bytes to the decoder using measured sensitivity and [per-profile precision floors](QUANTIZATION.md#gemma-4-31b의-공유-임베딩-비교). Fast compares mean KL, KL P95, Top-1 disagreement and layer output NMSE on a separate selection set. Balanced, High and High+ start from the winning allocation.
+**Mixed precision for IQ2 and IQ3.** At the default bpw, Fast starts with two GGUF candidates with the same total tensor size. One uses `Q3_K` for the shared input embedding and output head, the other uses `Q4_K`. Each candidate allocates the remaining bytes to the decoder using measured sensitivity and [per-profile precision floors](QUANTIZATION.md#gemma-4-31b의-공유-임베딩-비교). Fast tests the winning embedding without channel weighting, then tries up to two more decoder allocations. It reuses two temporary GGUF files. For IQ2_S and IQ3_S tensors, a native GGML row replaces the custom encoding only when both training loss and validation NMSE decrease.
 
-The GGUF sidecar records both measurements in `plan_selection.candidates`, the Fast winner in `plan_selection.fast_winner` and the final weight distribution in `weight_share_pct`. A custom bpw that differs from the profile default keeps the 11-format search and a `Q8_0` tied embedding. Resumed jobs keep their original allocation policy.
+The selection score combines mean KL (45%), KL P95 (15%), Top-1 disagreement (30%) and layer output NMSE (10%). Balanced, High and High+ start from the winning allocation.
+
+The GGUF sidecar records each candidate’s measurements in `plan_selection.candidates`, the Fast winner in `plan_selection.fast_winner` and the final weight distribution in `weight_share_pct`. A custom bpw that differs from the profile default keeps the 11-format search and a `Q8_0` tied embedding. Resumed jobs keep their original allocation policy.
 
 **Choosing an IQ2 preset.** `IQ2_S` targets 2.75 bpw. `IQ2_S_M` uses Q8_0 for 12 matrices and at least IQ3_S for 41 more in layers 52–59. Both use the standard IQ2_S GGUF file type. `IQ2_S_M` is a LORA HERETIC preset recorded in `rco.profile` and the JSON report. To keep both files, select the same source safetensors in tab 5 and export each preset to its own folder under `quantization/`. The 2.75 bpw results below were measured with an earlier `IQ2_S` allocation.
 

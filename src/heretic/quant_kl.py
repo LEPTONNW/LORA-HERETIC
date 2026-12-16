@@ -193,6 +193,7 @@ class ModelKL:
     alternatives: dict
     training: tuple | None = None
     stride: int = 16
+    chat_positions: list | None = None
 
     @torch.no_grad()
     def __post_init__(self):
@@ -240,6 +241,10 @@ class ModelKL:
         self.angles = {kind:self.rope(self.mask, pos, kind) for kind in set(cfg.layer_types)}
         self.used = torch.zeros_like(ids, dtype=torch.bool)
         self.used[:, self.stride-1::self.stride] = True
+        if self.chat_positions is not None:
+            chat = torch.zeros_like(self.used[0])
+            chat[self.chat_positions] = True
+            self.used = torch.where(seg[:, -1:] != 0, chat, self.used)
         scale = torch.tensor(cfg.hidden_size**.5, dtype=self.dtype)
         cpu_ids = ids.cpu()
         self.x = (self.head[cpu_ids]*scale).to(self.device)
@@ -507,7 +512,8 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
         finally:
             layer_cache.clear()
         if model is None:
-            model = (ModelKL(reader, options, job.kl_data, schedule["position_stride"])
+            model = (ModelKL(reader, options, job.kl_data, schedule["position_stride"],
+                             schedule.get("chat_positions"))
                      if schedule else ModelKL(reader, options))
         else:
             if list(options) != list(model.keys):
@@ -576,7 +582,7 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
             raise ValueError("Incomplete KL training coverage.")
         if len(choices) > 1:
             # On a resumed selection there is no last batch in memory.
-            # Always rebuild the exact same reference, one window per topic.
+            # Always rebuild the same reference. v4 includes each topic in both formats.
             comparison = activate(next(iter(choices))).prepare_batch(schedule["comparison"])
     for i in choices:
         score = activate(i).score(choices[i]) if len(choices)>1 else None

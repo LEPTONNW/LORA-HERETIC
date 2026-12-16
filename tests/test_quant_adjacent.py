@@ -63,6 +63,7 @@ class AdjacentTests(TestCase):
     def test_doubled_kl_mix_including_resume(self):
         self._check_switch(None, full=True, recipe=cal.PUBLIC)
         self._check_switch(None, full=True, recipe=cal.LEGACY_STACK)
+        self._check_switch(None, full=True, recipe=cal.ALIGNED)
 
     def test_streamed_head_kl_multiple_rows_and_vocabulary_tiles(self):
         torch.manual_seed(42)
@@ -86,9 +87,14 @@ class AdjacentTests(TestCase):
         calls = []
         encodes = []
         inputs = []
-        count = {cal.RECIPE:260, cal.LEGACY_STACK:520, cal.PUBLIC:512}[recipe]
+        count = sum(cal.LAYOUTS[recipe].values())
         info = dict(recipe=recipe, mode="high", seed=cal.SEED, tokens_per_window=1024,
                     windows=cal.LAYOUTS[recipe], tokens=count*1024, sha256="digest")
+        if recipe == cal.ALIGNED:
+            chats = [i % 2 for i in range(count)]
+            cal._shuffle(chats)
+            info.update(chat_windows=[i for i, v in enumerate(chats) if v],
+                        chat_positions=cal.chat_positions())
         schedule = cal.kl_schedule(info, kl.STEPS)
         def spec(k, fmt):
             return NS(name=fmt), (1,256), 256, sizes[fmt], sizes[fmt]
@@ -98,7 +104,9 @@ class AdjacentTests(TestCase):
             return kl.Packed(np.zeros((1,1,sizes[fmt]), np.uint8), NS(name=fmt), (1,256), 256)
 
         class Model:
-            def __init__(self, reader, options, training=None, stride=16):
+            def __init__(self, reader, options, training=None, stride=16, chat_positions=None):
+                if chat_positions != (info.get("chat_positions") if training else None):
+                    raise AssertionError("incorrect answer mask")
                 self.info, self.keys, self.alternatives = {}, list(options), options
                 self.training, self.stride = training, stride
             def prepare_batch(self, indices):
@@ -170,7 +178,7 @@ class AdjacentTests(TestCase):
                 self.assertEqual(report["unique_train_tokens"],info["tokens"])
                 self.assertEqual(report["sampled_train_tokens"],info["tokens"]*2)
                 self.assertEqual(report["positions"],count*64)
-                self.assertEqual(report["comparison"]["positions"],len(cal.LAYOUTS[recipe])*64)
+                self.assertEqual(report["comparison"]["positions"],len(schedule["comparison"])*64)
                 self.assertEqual(sorted(report["windows"]),list(range(count)))
                 inputs.clear()
                 _, again, resumed_report = run(resume.Job(job.key))
@@ -239,6 +247,12 @@ class AdjacentTests(TestCase):
             model.prepare_batch([3,4])
             self.assertEqual(model.ref.shape, (8,41))
             self.assertFalse(torch.equal(model.ref, ref[0:2].reshape(8,41)))
+            self.assertLess(abs(model.score([0])), 1.e-6)
+            model.chat_positions = [2, 5, 10, 13]
+            seg[0] = 0
+            model.prepare_batch([0, 1])
+            self.assertEqual(model.used[0].nonzero().flatten().tolist(), [3, 7, 11, 15])
+            self.assertEqual(model.used[1].nonzero().flatten().tolist(), model.chat_positions)
             self.assertLess(abs(model.score([0])), 1.e-6)
 
     def _check_gradients(self, batch):

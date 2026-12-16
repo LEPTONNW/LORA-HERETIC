@@ -23,7 +23,7 @@ def prepare(profile, name, target, plan=None, *, target_bpw=None):
     expected = TARGETS[profile] if target_bpw is None else target_bpw
     if plan['profile'] != profile or plan['target'] != expected:
         raise ValueError("잘못된 배분 계획입니다.")
-    if plan.get("embedding_policy") == gemma.POLICY:
+    if plan.get("embedding_policy") == gemma.policy():
         gemma.validate(profile, plan["plan"], head=plan["embedding_type"],
                        floors=plan["projection_floors"])
     model = Gemma4Model(cfg, gguf.LlamaFileType.MOSTLY_BF16, target, model_name=name,
@@ -45,8 +45,8 @@ def prepare(profile, name, target, plan=None, *, target_bpw=None):
         raise ValueError("Unexpected Gemma 4 tensor mapping.")
     writer.kv_data[0]['general.file_type'].value = int(getattr(gguf.LlamaFileType,'MOSTLY_'+gguf_profile(profile)))
     writer.add_string('rco.profile',profile)
-    if plan.get("embedding_policy") == gemma.POLICY:
-        writer.add_string('rco.embedding_policy', gemma.POLICY)
+    if plan.get("embedding_policy") == gemma.policy():
+        writer.add_string('rco.embedding_policy', gemma.policy())
         writer.add_string('rco.embedding_type', plan['embedding_type'])
     writer.add_string('gsq.source_signature',store.signature)
     writer.add_string('gsq.method','Activation-weighted lattice refinement and projection sensitivity')
@@ -72,7 +72,7 @@ def prepare(profile, name, target, plan=None, *, target_bpw=None):
 
 
 def write_native(file, pool, reader, rows, cols, kind, h):
-    weights = importance(h)
+    weights = None if h is None else importance(h)
     if kind in ISOLATED:
         for start in range(0, rows, 1024):
             count = min(1024, rows-start)
@@ -98,11 +98,12 @@ def write_native(file, pool, reader, rows, cols, kind, h):
 def write_lattice(file, reader, entry, kind, axes, policy=None):
     x,h,z = axes
     rows,cols = entry.shape
-    totals = torch.zeros(6,device=dev,dtype=torch.float64)
+    totals = torch.zeros(8,device=dev,dtype=torch.float64)
     joint = policy is not None and kind in (Q.IQ2_S, Q.IQ3_S)
+    duel = not joint and compare_fast() and kind in (Q.IQ2_S,Q.IQ3_S)
     # Bound the expanded codebook by tile size even on wide MLP projections.
     from heretic.quant_measure import tile_size
-    tile = tile_size(cols) if joint else 1024
+    tile = tile_size(cols) if joint or duel else 1024
     iterations = []
     for start in range(0,rows,tile):
         count = min(tile,rows-start)
@@ -115,18 +116,22 @@ def write_lattice(file, reader, entry, kind, axes, policy=None):
                                        validation=x[SAMPLES:])
             iterations.append(steps)
         else:
-            y,raw,stats = cand(w,h,z,kind)
+            y,raw,stats = cand(w,h,z,kind,validation=x[SAMPLES:] if duel else None)
         if start == 0:
             unpack_check(raw,y,kind)
         file.write(raw.cpu().numpy())
         if stats is not None:
-            totals[:4] += stats
+            totals[:4] += stats[:4]
+            if duel:
+                totals[6:] += stats[4:]
         totals[4] += (x[SAMPLES:]@(y-w).to(bf).T).float().square().sum()
         totals[5] += (x[SAMPLES:]@chunk.T).float().square().sum()
-    before,after,nrows,ncodes,numer,denom = totals.tolist()
+    before,after,nrows,ncodes,numer,denom,native,custom_loss = totals.tolist()
     if not math.isfinite(after+numer+denom) or denom <= 0 or after > before*1.000001:
         raise ValueError("GSQ reconstruction error check failed.")
     result = dict(initial=before,final=after,rows=int(nrows),codes=int(ncodes),validation_nmse=numer/denom)
+    if duel:
+        result.update(native_rows=int(native),custom_rows=rows-int(native),custom_loss=custom_loss)
     if joint:
         result.update(choices=policy["choices"], requested_steps=policy["steps"],
                       tile_steps=iterations)
@@ -167,6 +172,10 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
             # The second assignment only needs new codes for changed formats.
             # Copy after row refinement, so all common tensors are byte-identical.
             previous = shared.get(key)
+            plain_head = key == "token_embd.weight" and plan.get("embedding_imatrix") is False
+            if plain_head and "fast_variant" not in plan:
+                # The type and byte count are unchanged. Never copy the weighted head.
+                previous = None
             if previous is not None and source.get(key) in getattr(tuning, "reencode", ()):
                 previous = None
             override = getattr(tuning, "overrides", {}).get(key)
@@ -199,10 +208,10 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
                     with entry.reader() as reader:
                         reader.seek(entry.offset)
                         if t.dtype in EXTRA or t.dtype == Q.Q3_K:
-                            write_native(file,pool,reader,*entry.shape,t.dtype,cache[tag][1])
+                            write_native(file,pool,reader,*entry.shape,t.dtype,None if plain_head else cache[tag][1])
                         else:
                             policy = (tuning.policy(orig, t.dtype.name) if tuning is not None
-                                      and not (tuning.raw and plan.get("embedding_policy") == gemma.POLICY)
+                                      and not (tuning.raw and plan.get("embedding_policy") == gemma.policy())
                                       and t.dtype in (Q.IQ2_S, Q.IQ3_S) else None)
                             audit[key] = write_lattice(file,reader,entry,t.dtype,cache[tag],policy)
             if file.tell()-pos != t.nbytes:
@@ -220,6 +229,7 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
     else:
         tuning.audit = audit
     report(plan['bytes'],plan['bytes'])
+    return audit
 
 
 def inspect(path, profile, *, target_bpw=None):
@@ -281,11 +291,15 @@ def inspect(path, profile, *, target_bpw=None):
 
 
 def write_candidate(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tuning=None):
+    audit = {}
     if profile in RCO:
-        write_mix(file,profile,name,plan=plan,reuse=reuse,target_bpw=target_bpw,tuning=tuning)
+        audit = write_mix(file,profile,name,plan=plan,reuse=reuse,target_bpw=target_bpw,tuning=tuning)
     else:
         stream = SimpleNamespace(store=store,layers=range(60),cache=SimpleNamespace(safe_mode=False))
         write_base(stream,library(),file,profile,progress=report,export_name=name)
     file.flush()
     os.fsync(file.fileno())
-    return inspect(file,profile,target_bpw=target_bpw)
+    result = inspect(file,profile,target_bpw=target_bpw)
+    if compare_fast() and (not tuning or tuning.raw):
+        result["fast_encoder"] = {k:v for k,v in audit.items() if "native_rows" in v}
+    return result

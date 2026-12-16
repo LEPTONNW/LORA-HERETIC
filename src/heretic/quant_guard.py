@@ -33,6 +33,19 @@ def rank(quality):
     return score, kl, tail, miss, drift
 
 
+def promotion(candidate, incumbent, *, strict):
+    """Compare only selection ranks. Both Fast heads seed the same search."""
+    if incumbent is None:
+        return True, []
+    if not strict:
+        return candidate < incumbent, []
+    if len(candidate) != 5 or len(incumbent) != 5:
+        raise ValueError("Expected a composite score and four selection metrics.")
+    regressions = [key for key, old, new in zip(WEIGHTS, incumbent[1:], candidate[1:], strict=True)
+                   if new > old + 1e-9]
+    return candidate[0] < incumbent[0] and not regressions, regressions
+
+
 def report_gate(before, after):
     # Never use the report set for search or to pick between intermediate steps.
     for key in ("schema", "source_dtype", "evaluation", "input_set", "token_ids_sha256"):
@@ -47,7 +60,7 @@ def report_gate(before, after):
                 regressions=regressions, passed=not regressions)
 
 
-def compare_files(result, identity, items):
+def compare_files(result, identity, items, *, remeasure=None):
     """Only compare cataloged GGUFs for the same merged weights and actual payload."""
     checks = []
     for item, path, meta in items:
@@ -58,23 +71,30 @@ def compare_files(result, identity, items):
                         or (meta.get("target_bpw") == result.get("target_bpw") is not None
                             and abs(meta.get("actual_bpw",-1) - result["actual_bpw"]) < .001))):
             continue
-        try:
-            check = report_gate(meta["quality"], result["quality"])
-        except (KeyError, TypeError, ValueError, ZeroDivisionError):
-            # Fail closed for replacement, but still allow an explicit separate copy.
-            check = dict(passed=False, regressions=[], reason="incompatible_evaluation")
         with path.open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() != meta["sha256"]:
                 raise ValueError(f"기존 GGUF 해시 불일치 · {path.name}")
+        previous = meta.get("quality") or {}
+        legacy = (remeasure is not None and previous.get("input_set") == "quality_data31.REPORT"
+                  and previous.get("sequences") == 24)
+        if legacy:
+            previous = remeasure(item, path)
+        try:
+            check = report_gate(previous, result["quality"])
+            if legacy:
+                check.update(remeasured=True, token_ids_sha256=previous["token_ids_sha256"])
+        except (KeyError, TypeError, ValueError, ZeroDivisionError):
+            # Fail closed for replacement, but still allow an explicit separate copy.
+            check = dict(passed=False, regressions=[], reason="incompatible_evaluation")
         checks.append(dict(id=item["id"], name=path.name, sha256=meta["sha256"], **check))
     return dict(checked=checks, passed=all(c["passed"] for c in checks))
 
 
-def publish_allowed(result, job, work, *, separate):
+def publish_allowed(result, job, work, *, separate, remeasure=None):
     from .quantization import models
     from .quant_resume import _json
 
-    gate = compare_files(result, job.state["identity"], models())
+    gate = compare_files(result, job.state["identity"], models(), remeasure=remeasure)
     gate["separate"] = separate
     result["same_bpw_comparison"] = gate
     if gate["checked"]:

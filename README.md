@@ -151,9 +151,9 @@ LORA HERETIC implements **GSQ/RCO-inspired mixed-precision GGUF quantization**. 
 
 | Quality | Estimated runtime | IQ refinement | Allocation and evaluation |
 | --- | --- | --- | --- |
-| **Fast** (default) | 2 h+ | 2 choices, 32 updates, then scale correction | Compare up to 5 candidates at the default IQ2 and IQ3 budgets |
-| **Balanced** | 7 h+ | 4–6 choices, 16–96 joint updates | Up to 10 eligible candidates |
-| **High Quality** | 16 h+ base plus scale tuning | 8 choices, 32–256 joint updates | Up to 19 eligible candidates |
+| **Fast** (default) | 4 h+ | 2 choices, 32 updates, then scale correction | Compare up to 5 candidates at the default IQ2 and IQ3 budgets |
+| **Balanced** | 9 h+ | 4–6 choices, 16–96 joint updates | Up to 10 eligible candidates |
+| **High Quality** | 18 h+ base plus scale tuning | 8 choices, 32–256 joint updates | Up to 19 eligible candidates |
 | **High Quality+** | Depends on selected percentage | High Quality allocation with a larger block training budget | 1–100% of 335,544,320 tokens per block |
 
 The Fast estimate includes the initial sensitivity pass. A compatible cache can shorten the run.

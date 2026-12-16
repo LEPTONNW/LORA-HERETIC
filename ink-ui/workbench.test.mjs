@@ -830,7 +830,7 @@ async function completedScan(quality='high',profile='Q4_K_M',code=0){
 test('quantization durations are estimates in all locales',()=>{
   for(const language of languages){
     const t=translator(language)
-    for(const [mode,hours] of [['Fast',2],['Balance',7],['High',16]]){
+    for(const [mode,hours] of [['Fast',4],['Balance',9],['High',18]]){
       const estimate=t('q'+mode+'Time')
       assert.ok(estimate.startsWith(String(hours)) && estimate.endsWith('+'))
       assert.ok(t('q'+mode+'Warning').includes(estimate))

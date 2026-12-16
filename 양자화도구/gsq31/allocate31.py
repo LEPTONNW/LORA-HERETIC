@@ -249,6 +249,10 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
     history = []
     novel, novel_loss = None, float("inf")
     samples = search.get("samples", 2) if advanced else 1
+    draw_limit = search.get("draw_limit") if advanced and grouped else None
+    draws_by_step, variation = [], 0.
+    if draw_limit:
+        from heretic.quant_sampling import disagreement, grouped_samples, proxy_count
     rng = torch.Generator().manual_seed(SEED + (search["round_no"] if advanced else 0))
     for i in range(steps):
         if advanced and i and search["expired"]():
@@ -256,16 +260,32 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
         phase = i / max(1, steps-1)
         leaf = logits.detach().requires_grad_(True)
         losses = []
-        for _ in range(samples):
-            choice, x = sample(leaf, .01**phase, dp, rng)
+        if draw_limit:
+            samples = proxy_count(grouped, draw_limit, samples, variation)
+            choices, decisions = grouped_samples(leaf, .01**phase, grouped, rng, samples)
+            variation = disagreement(choices)
+            draws_by_step.append(samples)
+            pairs = zip(choices, decisions.unbind(), strict=True)
+            gradients = []
+        else:
+            pairs = (sample(leaf, .01**phase, dp, rng) for _ in range(samples))
+        for choice, x in pairs:
             components = losses_by_group(x)
             loss = components.sum()
-            (loss/samples).backward()
+            if draw_limit:
+                gradients.append(loss)
+            else:
+                (loss/samples).backward()
             score = float(loss.detach())
             losses.append(score)
             improve(choice, components.detach().numpy(), "projected_step")
             if advanced and score < novel_loss and not np.array_equal(choice,picked):
                 novel, novel_loss = choice.copy(), score
+        if draw_limit:
+            torch.stack(gradients).mean().backward()
+            if i == 0 or draws_by_step[-2] != samples:
+                print(f"RCO · {qt} · {i+1}/{steps} · Gumbel {samples}/{draw_limit} · "
+                      f"DP disagreement {variation:.1%}", flush=True)
         if grouped:
             logits, moments = grouped.update(logits, leaf.grad, moments, i+1, .55-.38*phase)
         else:
@@ -323,11 +343,14 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
         extra = {}
         if grouped and not search["round_no"]:
             extra["development"] = describe(dp(risk))
+        if draw_limit:
+            extra.update(draws_by_step=draws_by_step, draw_limit=draw_limit)
         return dict(initial=dict(describe(picked), origin=initial_origin),
                     best=dict(describe(best_y), origin=origin),
                     checkpoint=(dict(describe(novel), origin="projected_step")
                                 if novel is not None else None),
-                    steps=len(history), objectives=history, samples=samples, dp_draws=samples*len(history),
+                    steps=len(history), objectives=history, samples=samples,
+                    dp_draws=sum(draws_by_step) if draw_limit else samples*len(history),
                     final=describe(final), **extra)
     data=describe(best_y)
     data.update(allocator_signature=allocator_signature(),

@@ -209,6 +209,11 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                         rows, plan, allocate31.solve, seconds=seconds)
         search.policies = policies
         search.fast_rows = fast_rows
+        if job and job.state.get("rco_sampling"):
+            from .quant_sampling import checkpoint_limit
+            search.draw_limit = checkpoint_limit(job.state)
+            preset = job.state["args"][1]
+            print(f"RCO · {preset} · adaptive Gumbel 2–{search.draw_limit}",flush=True)
         if group_source is not None:
             from .quant_groups import partition, verify_payload
 

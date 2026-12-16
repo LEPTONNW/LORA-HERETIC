@@ -296,7 +296,8 @@ _GUARDED = "14460b343b4e024a0982eb550fee650877f95c7dbf349f587ef816a1f04c4080"
 _WIDE = "d3649bf57b8a80a5cf9b69480bcb13a397988c81b8d9ede47f680f1bf170a878"
 _PREVIOUS_TIED = "3c9f4a867eceda28cab14e366a8fb2df5344c511deaccaa1953728f5f41a0d6b"
 _ALIGNED_TIED = "52457f8e6e2cca1f807d2203aa6de8cf9c5a641992c5191a86e4ec9d4e33026d"
-_TIED = "638d75ccceb76f5fb1224d8eb33cac19b60e9d46c0d3ace809a435c57412098e"
+_FAST_TIED = "638d75ccceb76f5fb1224d8eb33cac19b60e9d46c0d3ace809a435c57412098e"
+_TIED = "79e79d743cb9fe35c5d1d3bc0db8063b0321366c98c029c522df7a344e3c748c"
 
 
 def _legacy_allocator(saved, current):
@@ -308,7 +309,7 @@ def _compatible_allocator(saved, current):
     return (saved == current or _legacy_allocator(saved, current)
             or (saved == _FIRST_GROUPED and current in (_GUARDED, _WIDE, _TIED))
             or (saved == _GUARDED and current in (_WIDE, _TIED))
-            or (saved in (_WIDE, _PREVIOUS_TIED, _ALIGNED_TIED) and current == _TIED))
+            or (saved in (_WIDE, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED) and current == _TIED))
 
 
 def current_plan(path, profile, *, target_bpw=None):
@@ -501,6 +502,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         legacy = _legacy_allocator(previous, allocator)
         if previous is None:
             from .quant_guard import VERSION
+            from .quant_sampling import VERSION as sampling_version
+            job.state["rco_sampling"] = sampling_version
             job.state["quality_policy"] = VERSION
             job.state["evaluation_policy"] = evaluation_version
         job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
@@ -530,7 +533,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                       HERETIC_GSQ_ALIGNED="1" if not job or job.state.get("evaluation_policy") == evaluation_version else "0",
                       HERETIC_GSQ_ADAPTIVE="1" if not job or "fast_version" in job.state else "0",
                       HERETIC_GSQ_FAST_COMPARE="1" if not job or job.state.get("fast_version") == FAST_VERSION else "0",
-                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous not in (allocator, _PREVIOUS_TIED, _ALIGNED_TIED) else "0",
+                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous not in (allocator, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED) else "0",
                       HERETIC_GSQ_LEGACY_65="1" if legacy_window else "0",
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))

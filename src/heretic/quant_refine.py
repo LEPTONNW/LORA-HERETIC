@@ -323,6 +323,11 @@ def refine(job, prior, tmp):
         history.append(dict(tag=tag, accepted=accepted, selection=rank, steps=steps,
                             validation_seconds=seconds, codes=state.get("code_stats", []),
                             code_seconds=state.get("code_seconds", 0)))
+        if "benchmark" in quality:
+            history[-1].update(selection_metrics=quality["selection"]["metrics"],
+                               report_metrics=quality["metrics"],
+                               selection_hash=quality["selection"]["token_ids_sha256"],
+                               report_hash=quality["token_ids_sha256"])
         if accepted:
             parent = scratch
             state.update(slot=slot, digest=digest, refine_best=quality, refine_best_tag=tag)

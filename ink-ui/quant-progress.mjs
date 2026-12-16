@@ -109,12 +109,16 @@ export class QuantProgress {
     }else if((m=text.match(/^GGUF ([\d.]+)%/))){
       if(this.steps.includes('Encode'))this.move('Encode',+m[1]/100)
       else this.candidatePart(+m[1]/200)
-    }else if((m=text.match(/^(\S+) KL · layer (\d+)\/(\d+)/))){
+    }else if((m=text.match(/^(\S+) KL · layer (\d+)\/(\d+)/)) ||
+             (m=text.replaceAll(',','').match(/^Bench · (\S+) · logits (\d+)\/(\d+)/))){
       if(m[1]==='previous')return
+      const logits=text.startsWith('Bench · ')
+      const fraction=logits ? (60+m[2]/m[3])/61 : +m[2]/(+m[3]+Number(text.includes('128k + 128k')))
+      const count=logits?'logits '+Math.round(100*m[2]/m[3])+'%':m[2]+'/'+m[3]
       if(this.config.quality==='refine'){
-        if(m[1]==='baseline')this.units('Prep',+m[2],+m[3])
-      }else if(this.steps.includes('Verify'))this.units('Verify',+m[2],+m[3])
-      else if(m[1]===this.candidate?.tag)this.candidatePart(.5+.5*m[2]/m[3])
+        if(m[1]==='baseline')this.move('Prep',fraction,count)
+      }else if(this.steps.includes('Verify'))this.move('Verify',fraction,count)
+      else if(m[1]===this.candidate?.tag)this.candidatePart(.5+.5*fraction)
     }else if(/^GGUF · \S+ · selection KL /.test(text))this.candidatePart(1)
     else if((m=text.match(/^RCO · KL (saved |backward )?(\d+)\/(\d+)/))){
       this.units('Kl',+m[2]-(m[1]?0:1),+m[3])

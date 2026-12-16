@@ -135,6 +135,7 @@ class Search:
         self.fast_extras = 0
         self.draw_limit = None
         self.winning_drift = None
+        self.winning_floors = None
 
     def expired(self):
         return not self.replay and self.clock() >= self.cutoff
@@ -212,6 +213,8 @@ class Search:
                 yield tag, gemma.with_groups(plan, self.rows, self.groups)
             self.raw = False
             self.fast_seed = self.winning_layout
+            if self.winning_floors is not None:
+                self.floors = self.winning_floors
             print(f"RCO · Fast winner · {self.fast_seed[gemma.HEAD]} · "
                   f"selection KL {self.best[1]:.6f}", flush=True)
         base = self.allocate([1.]*len(self.rows), 0)
@@ -302,6 +305,8 @@ class Search:
                                  embedding_imatrix=weighted,
                                  mean_kl=rank[1] if self.mode == "balanced" or self.policies or self.dual else rank[0]))
         if promoted:
+            if self.raw and self.dual:
+                self.winning_floors = layout.get("projection_floors")
             self.embedding_imatrix = weighted
             self.winning_drift = drift
             self.no_gain, self.best = 0, rank

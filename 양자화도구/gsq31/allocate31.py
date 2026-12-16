@@ -154,7 +154,10 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
               f"({len(floors)}개 행렬)", flush=True)
     if head:
         floors = protected
-        allow[:-1, :T.index(gemma.MINIMUM[qt])] = False
+        from heretic import quant_depth
+        depth_grid = quant_depth.depth_grid(qt, floors)
+        if not depth_grid:
+            allow[:-1, :T.index(gemma.MINIMUM[qt])] = False
         for i, name in enumerate(names):
             if name in floors:
                 allow[i, :T.index(floors[name])] = False
@@ -201,7 +204,13 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
         return result
     def hard(arr):
         return torch.nn.functional.one_hot(torch.from_numpy(arr),len(T)).double()
-    picked=dp(D.mean(2))
+    depth_target = search.get("depth_target") if advanced else None
+    if depth_target is not None:
+        if not head or not depth_grid or steps or groups:
+            raise ValueError("Invalid depth proposal")
+        picked = dp(quant_depth.costs(rows, depth_target, cost, D))
+    else:
+        picked=dp(D.mean(2))
     if head and advanced and not search["round_no"]:
         seed = search["seed_plan"]
         if seed[names[-1]] != head:
@@ -298,7 +307,7 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
     if not improved and not np.array_equal(final,picked):
         novel = final
     # Refine each incumbent with its own exact-budget DP.
-    for _ in range(8):
+    for _ in range(0 if depth_target is not None else 8):
         if advanced and search["expired"]():
             break
         x=hard(best_y).requires_grad_(True)
@@ -330,7 +339,7 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
             weights[head] = weights.get(head, 0) + int(n[-1])
             weighted = float((development.numpy()[idxs,choice]*n).sum()/n[:-1].sum())
             details.update(embedding_policy=gemma.policy(), embedding_type=head,
-                           iq_formats=list(gemma.grid(qt)), proxy_scope="decoder",
+                           iq_formats=list(T if depth_grid else gemma.grid(qt)), proxy_scope="decoder",
                            matrix_bytes=dict(zip(names, cost[idxs,choice].tolist())))
         return dict(profile=qt,target=target,payload_bpw=actual,bytes=size,stored_elements=nt,
                     fixed_f32_bytes=fixed,unit_bytes=unit,quantized_matrices=len(R),

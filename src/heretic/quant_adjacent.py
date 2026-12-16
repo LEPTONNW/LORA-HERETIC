@@ -30,7 +30,8 @@ def neighborhoods(rows, current, excluded, profile, *, labels=None):
     from . import quant_gemma as gemma
     grid = WIDE_ORDER if wide_grid(profile, rows) else GRIDS[profile]
     if grid is WIDE_ORDER and current.get(gemma.HEAD) in gemma.HEADS:
-        grid = gemma.grid(profile)
+        if profile != "IQ2_S" or not set(current.values()).intersection(WIDE_ORDER[:3]):
+            grid = gemma.grid(profile)
     groups = defaultdict(list)
     for row in rows:
         key = row["name"]

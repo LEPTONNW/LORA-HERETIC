@@ -201,9 +201,12 @@ def protect(profile, names, cost, heads, dynamic, limit):
 
 
 def validate(profile, plan, *, gguf=False, head=None, floors=None):
+    from . import quant_depth
     key = "token_embd.weight" if gguf else HEAD
     if len(plan) != 411 or plan.get(key) not in HEADS or (head and plan[key] != head):
         raise ValueError("Unexpected tied embedding or matrix count")
+    if quant_depth.depth_grid(profile, floors):
+        return quant_depth.validate(plan, floors, gguf=gguf)
     formats = grid(profile)
     mandatory = required(profile, gguf=gguf)
     if not mandatory.keys() <= plan.keys() or (floors is not None and

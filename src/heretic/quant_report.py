@@ -233,6 +233,10 @@ def _examples():
 
 @torch.inference_mode()
 def quality_report(path, *, label="GGUF", reference=None):
+    from .quant_resume import active
+    if active is not None and "benchmark_recipe" in active.state:
+        from .quant_bench import score
+        return score(path, label, active)
     import dense31 as d
     selection_set, report_set = _sets()
     dataset = "quant_examples.aligned-v1" if aligned() else "quality_data31"

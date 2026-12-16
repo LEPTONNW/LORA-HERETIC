@@ -110,6 +110,13 @@ def selection_key(quality, *, balanced=False, guarded=False):
     return rank
 
 
+def _inspection_options(profile, layout):
+    """Use the same decoder mask after encoding, repair and final publication."""
+    from .quant_depth import depth_grid
+    floors = (layout or {}).get("projection_floors")
+    return {"decoder_floors": floors} if depth_grid(profile, floors) else {}
+
+
 def _publish_bytes(candidate, path, profile, result):
     import export31
     # Close-on-delete scratch handles are never renamed into the catalog.
@@ -128,7 +135,30 @@ def _publish_bytes(candidate, path, profile, result):
         completed += count
         if completed // interval != previous // interval or completed == total:
             progress(phase="Save", done=completed, total=total)
-    mode = "wb" if job and path == job.path("publish.part") else "xb"
+    verify = ({"existing_plan": result["plan"]} if "refinement" in result
+              else _inspection_options(profile, result))
+
+    def verify_layout():
+        if (path.stat().st_size != size or
+                export31.inspect(path, profile, target_bpw=result["target_bpw"], **verify)["plan"] != result["plan"]):
+            raise ValueError("GGUF publication mismatch")
+
+    staged = job is not None and path == job.path("publish.part")
+    # A failed final inspection may have left an exact copy of the sealed winner.
+    # Reuse it only after checking both files against the checkpoint.
+    if (staged and job.state.get("digest") and path.is_file() and path.stat().st_size == size):
+        with path.open("rb") as saved:
+            saved_hash = hashlib.file_digest(saved, "sha256").hexdigest()
+        if saved_hash == job.state["digest"]:
+            if job.seal(candidate) != saved_hash:
+                raise ValueError("GGUF winner checksum mismatch")
+            verify_layout()
+            result["sha256"] = saved_hash
+            advance(total)
+            print("GGUF · 저장본과 선택 후보의 SHA-256 일치 · 기존 저장본 사용", flush=True)
+            return
+        candidate.seek(0)
+    mode = "wb" if staged else "xb"
     with path.open(mode) as output:
         from .disk_guard import check
         while chunk := candidate.read(16*2**20):
@@ -138,10 +168,7 @@ def _publish_bytes(candidate, path, profile, result):
             advance(len(chunk))
         output.flush()
         os.fsync(output.fileno())
-    verify = {"existing_plan": result["plan"]} if "refinement" in result else {}
-    if (path.stat().st_size != size or
-            export31.inspect(path, profile, target_bpw=result["target_bpw"], **verify)["plan"] != result["plan"]):
-        raise ValueError("GGUF publication mismatch")
+    verify_layout()
     print("GGUF · 저장한 파일 SHA-256 대조 중",flush=True)
     check = hashlib.sha256()
     with path.open("rb") as saved:
@@ -436,7 +463,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                        reencoded=search.reencode if balanced or guarded else ())
                 handle.flush()
                 os.fsync(handle.fileno())
-                result = export31.inspect(handle,profile,target_bpw=target_bpw)
+                result = export31.inspect(handle, profile, target_bpw=target_bpw,
+                                          **_inspection_options(profile, layout))
                 details["changed_formats"] = {
                     k:[prior["plan"][k],v] for k,v in result["plan"].items() if prior["plan"][k]!=v}
                 result["repair"] = details

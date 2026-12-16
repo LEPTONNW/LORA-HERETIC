@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """CPU fixtures for the larger capture and the two optional IQ2_S plans."""
+import hashlib
 import os
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -111,6 +113,50 @@ class CaptureTests(TestCase):
 @patch.dict(os.environ,HERETIC_GSQ_WIDE="1",HERETIC_GSQ_LEGACY_IQ="0",
             HERETIC_GSQ_FAST_COMPARE="1",HERETIC_GSQ_ADAPTIVE="1",HERETIC_GSQ_ALIGNED="1")
 class DepthTests(TestCase):
+    def test_publish_and_resume_use_selected_depth_floors(self):
+        from heretic import quant_resume, quant_selection as selection
+        with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
+            root = Path(tmp).resolve()
+            rows = widen(solve)
+            base = solve("IQ2_S", 2.75)
+            variants = fast.plans(dict(base, depth_edited=[]), lambda: ("Q3_K", [.05]*60, True), rows, solve)
+            layout = next(plan for tag, plan in variants if tag == "fast_depth")
+            names = {f"blk.{r['layer']}.{depth.role(r['name'])}.weight": layout["plan"][r["name"]]
+                     for r in rows[:-1]}
+            names["token_embd.weight"] = layout["plan"][gemma.HEAD]
+            with self.assertRaises(ValueError):
+                gemma.validate("IQ2_S", names, gguf=True)
+
+            def inspect(path, profile, *, target_bpw, decoder_floors=None):
+                self.assertEqual(decoder_floors, layout["projection_floors"])
+                gemma.validate(profile, names, gguf=True, floors=decoder_floors)
+                return {"plan": names}
+
+            data = b"sealed fast candidate"
+            digest = hashlib.sha256(data).hexdigest()
+            result = dict(plan=names, projection_floors=layout["projection_floors"], target_bpw=2.75)
+            with (patch.object(quant_resume, "HOME", root),
+                  patch.dict(sys.modules, export31=NS(inspect=inspect))):
+                job = quant_resume.Job("a"*32, ["output", "IQ2_S", "sample"])
+                job.folder.mkdir()
+                job.state.update(slot="b", digest=digest, fast_finished=True)
+                target = job.path("publish.part")
+                with patch.object(quant_resume, "active", job), job.path("b.part").open("w+b") as winner:
+                    winner.write(data)
+                    winner.flush()
+                    selection._publish_bytes(winner, target, "IQ2_S", result)
+                    self.assertEqual(result.pop("sha256"), digest)
+                    # An unchanged staged file must not be opened for writing on resume.
+                    os.utime(target, (1000000000, 1000000000))
+                    selection._publish_bytes(winner, target, "IQ2_S", result)
+                    self.assertEqual(target.stat().st_mtime, 1000000000)
+                    self.assertEqual(result.pop("sha256"), digest)
+                    target.write_bytes(b"x" * len(data))
+                    selection._publish_bytes(winner, target, "IQ2_S", result)
+                    self.assertEqual(target.read_bytes(), data)
+                    with self.assertRaisesRegex(ValueError, "publication mismatch"):
+                        selection._publish_bytes(winner, target, "IQ2_S", dict(result, plan={}))
+
     def test_equal_size_guards_and_budget(self):
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
             rows = widen(solve)

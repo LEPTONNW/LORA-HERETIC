@@ -13,6 +13,20 @@ from .quant_budget import MANUAL_LIMITS, MODELSIZE
 from .tui_status import Hardware, Snapshot, in_use
 
 
+def _catalog():
+    for item, _, meta in models():
+        quality = meta.get("quality") or {}
+        metrics = quality.get("metrics", {})
+        if item["profile"] in RCO and str(item.get("source", "")).split("/")[0] == "output":
+            layers = quality.get("layers", [])
+            if (isinstance(layers, list) and len(layers) == 60
+                    and all(isinstance(row, dict) and isinstance(row.get("hidden_state_nmse"), (float,int))
+                            for row in layers)):
+                item["lastScores"] = dict(kl=metrics.get("kl_divergence"), top1=metrics.get("top1_agreement_pct"),
+                                          nmse=sum(row["hidden_state_nmse"] for row in layers)/60)
+        yield item
+
+
 def monitor():
     from .quant_resume import pending
     with (ROOT / "config.layerwise.toml").open("rb") as config:
@@ -30,7 +44,7 @@ def monitor():
             event = dict(
                 project=PROJECT_ID, formats=formats, quantResume=pending(), missingModel=missing,
                 sources=[s for s in sources() if not missing or s["folder"] != "models"],
-                ggufs=[item for item, _, _ in models()],
+                ggufs=list(_catalog()),
                 gpu=hardware.gpu, vram=hardware.vram, ram=hardware.ram, busy=in_use(),
                 model=str(MODEL), journal=str(STAGED), fresh=str(STAGED),
                 legacy=False, total=settings["n_trials"],

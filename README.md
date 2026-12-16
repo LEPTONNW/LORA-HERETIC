@@ -228,7 +228,9 @@ Web chat supports completed trials from quantized four-stage searches and GGUFs 
 Web chat detects repetitive answer fragments, removes the loop and tries once to continue from the last good text. If the retry fails, chat excludes that turn from the next request. If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_S_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another quantization pass over the linked source safetensors. Keep the merged model and report for this step.
 
 > [!WARNING]
-> **To keep the existing GGUF, press `S` to save a separate candidate.** Pressing `Y` authorizes replacement. If the candidate passes the [quality checks](QUANTIZATION.md), the program permanently deletes the old GGUF and its matching JSON. To export a different format, choose the same source safetensors again.
+> **Before requantizing**, press `S` to keep the existing GGUF. With the same quality preset, `Y` authorizes replacement if the new candidate passes the [quality checks](QUANTIZATION.md). Replacement permanently deletes the previous GGUF and its matching JSON. To export a different format, choose the same source safetensors again.
+
+**If a candidate misses the quality target**, the save dialog shows the filename, KL and Top-1 results. Press `Y` to save a separate GGUF and JSON, `N` to discard just this candidate, or `Esc` to keep it pending and decide later in **5 Quantize → Resume export**. Pending candidates use disk space.
 
 ## Quick start
 

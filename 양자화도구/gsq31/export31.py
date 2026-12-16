@@ -232,11 +232,15 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
     return audit
 
 
-def inspect(path, profile, *, target_bpw=None):
+def inspect(path, profile, *, target_bpw=None, existing_plan=None):
     reader = gguf.GGUFReader(path)
     if profile in ("IQ2_S", "IQ2_S_M"):
+        # Older IQ2_S exports predate the IQ2_S_M split. Only admit a missing
+        # tag when preserving the complete tensor plan of a verified parent.
+        tag = reader.fields.get("rco.profile")
+        legacy = tag is None and profile == "IQ2_S" and existing_plan is not None
         if (reader.fields["general.file_type"].contents() != int(gguf.LlamaFileType.MOSTLY_IQ2_S)
-                or reader.fields["rco.profile"].contents() != profile):
+                or (not legacy and (tag is None or tag.contents() != profile))):
             raise ValueError(f"{profile} GGUF profile mismatch")
     types = Counter()
     weights = Counter()
@@ -268,7 +272,10 @@ def inspect(path, profile, *, target_bpw=None):
         if (types['NVFP4'] != 411 or scales.get('token_embd.scale')!=1 or
                 set(scales)!={n.removesuffix('.weight')+'.scale' for n in names}):
             raise ValueError("Invalid NVFP4 tied embedding or scale table.")
-    if profile in WIDE_PROFILES and os.environ.get("HERETIC_GSQ_WIDE") == "1":
+    if existing_plan is not None:
+        if names != existing_plan:
+            raise ValueError("Refined tensor format differs from the verified GGUF")
+    elif profile in WIDE_PROFILES and os.environ.get("HERETIC_GSQ_WIDE") == "1":
         expected = TARGETS[profile] if target_bpw is None else target_bpw
         if gemma.enabled(profile, expected):
             gemma.validate(profile, names, gguf=True)

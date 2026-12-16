@@ -85,6 +85,34 @@ class ScoreGuards(unittest.TestCase):
                               (quality(hits=257),"disagreement"),(quality(drift=.06),"hidden_nmse")):
             self.assertEqual(guard.report_gate(quality(),worse)["regressions"],[metric])
 
+    def test_hq_ignores_unrelated_presets_even_if_their_nmse_is_better(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            path = work/"existing.gguf"
+            path.write_bytes(b"same input and bpw")
+            identity = dict(signature="s", tokenizer="t", source="output")
+            job = SimpleNamespace(state=dict(identity=identity), key="mode")
+            old = dict(identity, quality=quality(.39252, 2.30208, 258, .04036),
+                       actual_bpw=2.75, target_bpw=2.75, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            result = dict(quality=quality(.33153, 1.89411, 259, .04645), actual_bpw=2.75,
+                          target_bpw=2.75, plan_selection={}, plan={"x":"IQ2_S"}, types={"IQ2_S":1})
+            for mode in ("fast","balanced","high","high_plus"):
+                result["quality_mode"] = mode
+                other = [({"id":key},path,dict(old,quality_mode=key))
+                         for key in ("fast","balanced","high","high_plus","refine") if key != mode]
+                other.append(({"id":"legacy"},path,old))
+                with patch("heretic.quantization.models", return_value=other):
+                    self.assertTrue(guard.publish_allowed(result,job,work,separate=False))
+                    self.assertEqual(result["same_bpw_comparison"]["checked"],[])
+                    other.append(({"id":"same"},path,dict(old,quality_mode=mode)))
+                    self.assertFalse(guard.publish_allowed(result,job,work,separate=False))
+                    self.assertTrue(guard.publish_allowed(result,job,work,separate=True))
+                    saved = json.loads((work/"quality-mode.json").read_bytes())
+                    self.assertEqual(saved["quality"]["quality_mode"],mode)
+                    self.assertEqual(saved["final_plan"],result["plan"])
+                    self.assertEqual(saved["quality"]["checked"][0]["regressions"],["hidden_nmse"])
+                    self.assertEqual(path.read_bytes(),b"same input and bpw")
+
     def test_reject_or_save_separately_only_same_bpw_and_source(self):
         with TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
@@ -206,8 +234,18 @@ class MeasurementGuards(unittest.TestCase):
                 with patch.object(quant_resume,"active",job), self.assertRaises(KeyboardInterrupt):
                     quant_selection.choose(*args,quality_mode="high")
                 restored = quant_resume.Job(job.key)
-                with patch.object(quant_resume,"active",restored):
+                restored.export_context = dict(model="gemma4-31b",quality_mode="high",
+                    profile="IQ2_S",source="output",tokenizer="tok",signature="sig")
+                with (patch.object(quant_resume,"active",restored),
+                      patch("heretic.quant_decision._ask",return_value="no") as ask):
                     result = quant_selection.choose(*args,quality_mode="high")
+                if scale_case and not scale_case[2]:
+                    ask.assert_called_once()
+                    self.assertEqual(ask.call_args.args[0]["stage"], "scale_kl")
+                else:
+                    ask.assert_not_called()
+                self.assertTrue(result["same_bpw_comparison"]["separate"])
+                self.assertEqual(result["quality_mode"],"high")
                 if scale_case:
                     tuning.assert_called_once()
                     if bounded:

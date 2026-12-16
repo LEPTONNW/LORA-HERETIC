@@ -30,8 +30,8 @@ TARGETS = {"IQ2_XS": 2.50, "IQ2_S": IQ2_TARGET, "IQ2_S_M": IQ2_S_M_TARGET,
            "Q4_K_M": 4.85, "NVFP4": 4.50, "Q6_K": 6.5625, "Q8_0": 8.50}
 RCO = ("IQ2_XS", "IQ2_S", "IQ2_S_M", "IQ3_XS", "IQ3_S", "Q4_K_M")
 CALIBRATED = RCO
-QUALITY_SUFFIX = {"fast": "Fast", "balanced": "Balance", "high": "HQ", "high_plus": "Ultra"}
-_QUALITY_END = re.compile(r"(?:-(?:Fast|Balance|HQ|Ultra))+\Z", re.ASCII | re.IGNORECASE)
+QUALITY_SUFFIX = {"fast": "Fast", "balanced": "Balance", "high": "HQ", "high_plus": "Ultra", "refine": "Refine"}
+_QUALITY_END = re.compile(r"(?:-(?:Fast|Balance|HQ|Ultra|Refine))+\Z", re.ASCII | re.IGNORECASE)
 TOKEN_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json",
                "chat_template.jinja", "generation_config.json")
 
@@ -155,7 +155,8 @@ def models():
                         or meta["id"] != file_key(path) or meta["model"] != "gemma4-31b"):
                     continue
                 yield dict(id=meta["id"], name=path.stem, profile=profile, size=meta["size"],
-                           bpw=meta.get("actual_bpw"),
+                           bpw=meta.get("actual_bpw"), source=meta.get("source"),
+                           quality_mode=meta.get("quality_mode") or "legacy",
                            loops=loop_count(meta["id"]), receipt=hashlib.sha256(raw).hexdigest(),
                            folder=path.relative_to(ROOT).as_posix()), path, meta
             except (OSError, ValueError, TypeError, KeyError):
@@ -446,7 +447,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         quality_mode = "high"
     elif gsq_percent is not None:
         raise ValueError("--gsq-percent requires --quality high_plus")
-    if quality_mode not in ("fast", "balanced", "high") or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
+    refining = quality_mode == "refine"
+    if quality_mode not in ("fast", "balanced", "high", "refine") or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
         raise ValueError("Choose Fast for fixed formats.")
     if fresh and not prior and profile != "GSQ":
         raise ValueError("새로 하기는 민감도 측정 또는 재측정에서만 선택할 수 있습니다.")
@@ -477,6 +479,9 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         if not recover and (os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json"))):
             raise FileExistsError(f"같은 이름의 결과물이 있습니다. 다른 이름을 입력하세요. {target}")
         print(f"GGUF · {target.name}", flush=True)
+    if refining and (not prior or save_mode != "separate" or fresh or target_bpw is not None
+                     or profile not in RCO or source == "models"):
+        raise ValueError("반복 품질개선에는 ARA 병합 BF16과 이에 대응하는 기존 GGUF가 필요합니다.")
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     os.environ["HERETIC_CHAT_SOURCE"] = str(QUANT_TOOLS / "llama.cpp-b12977")
@@ -500,7 +505,13 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     from .quant_policy import VERSION as evaluation_version, FAST_VERSION
     if job:
         from .quant_calibration import enable_for_new_job
-        if profile != "GSQ":
+        if refining:
+            from .quant_calibration import ALIGNED
+            if not (folder / "layerwise-ara.json").is_file():
+                raise ValueError("ARA 병합 기록이 없습니다.")
+            job.state.setdefault("kl_recipe", ALIGNED)
+            job.state.setdefault("scale_kl_recipe", "ggml-scale-v1")
+        elif profile != "GSQ":
             enable_for_new_job(job, quality_mode, gsq_percent)
         allocator = allocator_signature()
         previous = job.state.get("identity", {}).get("allocator")
@@ -550,10 +561,10 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     if job and any(job.state.get(stage + "_recipe") and not job.state.get(stage + "_finished")
                    for stage in ("joint", "kl", "scale_kl")):
         from .quant_calibration import prepare as prepare_calibration
-        prepare_calibration(job, folder, quality_mode)
+        prepare_calibration(job, folder, "high" if refining else quality_mode)
     print(f"{source} · {profile} · {store.signature[:12]}")
     pair_info = None
-    if (profile == "GSQ" or profile in RCO) and (folder/"ara-weights.json").is_file():
+    if not refining and (profile == "GSQ" or profile in RCO) and (folder/"ara-weights.json").is_file():
         from .trial_pair import paired_source
         import dense31 as d
         from native31 import library
@@ -569,8 +580,14 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     repair = baseline = None
     reference = {} if quality_mode != "fast" else None
     plan_work = work
-    if prior and job and "repair" in job.state:
+    if refining:
+        if not job:
+            raise RuntimeError("반복 품질개선은 체크포인트 세션이 필요합니다.")
+    elif prior and job and "repair" in job.state:
         repair, baseline = job.state["repair"], job.state["baseline"]
+        # A resumed pre-isolation repair may only be downgraded to keeping both.
+        if save_mode == "separate":
+            repair["save_mode"] = "separate"
         if not re.fullmatch("[0-9a-f]{32}", repair["cache_id"]):
             raise ValueError("Invalid repair checkpoint")
         plan_work = work/"repairs"/repair["cache_id"]
@@ -605,7 +622,17 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = job.path("publish.part") if job else target.with_suffix(f".{uuid4().hex}.partial")
     try:
-        if profile in RCO or repair:
+        if refining:
+            from .quant_refine import refine
+            result = refine(job, prior, tmp)
+            if result is None:
+                return None
+        elif profile in RCO or repair:
+            if job:
+                job.export_context = dict(model="gemma4-31b", profile=profile, source=source,
+                    manual_bpw=target_bpw is not None, default_bpw=TARGETS.get(profile),
+                    signature=store.signature, tokenizer=job.state["identity"]["tokenizer"],
+                    quality_mode="high_plus" if plus is not None else quality_mode)
             from .quant_selection import choose
             result = choose(tmp,profile,name,plan_work,prior=prior,repair=repair,baseline=baseline,
                             group_source=(folder, pair_info) if quality_mode in ("balanced", "high") and not legacy else None,
@@ -641,13 +668,17 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
             quality_mode = "high_plus"
         result.update(quality_mode=quality_mode, elapsed_seconds=round(monotonic()-started,3),
                       model="gemma4-31b", profile=profile, source=source,
-                      manual_bpw=target_bpw is not None, default_bpw=TARGETS.get(profile),
+                      manual_bpw=prior.get("manual_bpw", False) if refining else target_bpw is not None,
+                      default_bpw=TARGETS.get(profile),
                       signature=store.signature, tokenizer=retain_tokenizer(folder),
                       size=tmp.stat().st_size)
         # Publish the catalog record last so incomplete artifacts cannot be served.
         with tmp.open("r+b") as file:
             os.fsync(file.fileno())
         if job:
+            from .quant_decision import final, needs_decision
+            if needs_decision(result):
+                return final(job, result)
             job.save("manifest", publication=result)
         tmp.rename(target)
         manifest = job.path("publish.partial.json") if job else tmp.with_suffix(".partial.json")
@@ -700,7 +731,10 @@ def listen_for_cancel():
         pending += data
         while b"\n" in pending:
             command, pending = pending.split(b"\n", 1)
-            if command.startswith(b"checkpoint "):
+            if command.startswith(b"save-answer "):
+                from .quant_decision import receive
+                receive(command.decode("ascii", errors="ignore"))
+            elif command.startswith(b"checkpoint "):
                 from .disk_guard import reply
                 reply(json.loads(command[11:]))
             elif command.strip() == b"cancel":
@@ -722,13 +756,24 @@ def main():
         try:
             listen_for_cancel()
         finally:
-            reply(None)
+            if os.environ.get("HERETIC_INK_SAVE") == "1":
+                from .quant_decision import disconnected
+                disconnected()
+            if os.environ.get("HERETIC_INK_DISK") == "1":
+                reply(None)
     Thread(target=commands, daemon=True, name="quant-cancel").start()
     from .quant_resume import session
     def request(data):
         print("HERETIC-DISK-PATH", json.dumps(data), flush=True)
     picker = request if os.environ.get("HERETIC_INK_DISK") == "1" else None
     with lease(), watch(lambda drive: print("HERETIC-DISK-LOW", drive, flush=True), picker), session(sys.argv[1:]) as args:
+        from .quant_resume import active
+        if active and active.state.get("save_declined"):
+            raise SystemExit(3)
+        if active and active.state.get("save_offer"):
+            from .quant_decision import resolve
+            if resolve(active) is not None:
+                return
         _dispatch(args)
 
 
@@ -740,9 +785,20 @@ def _dispatch(args):
             raise ValueError("Invalid measurement arguments")
         quality_mode, args = args[1], args[2:]
     if args[:1] == ["--quality"]:
-        if len(args) < 2 or args[1] not in ("fast", "balanced", "high", "high_plus"):
-            raise ValueError("--quality fast | balanced | high | high_plus")
+        if len(args) < 2 or args[1] not in ("fast", "balanced", "high", "high_plus", "refine"):
+            raise ValueError("--quality fast | balanced | high | high_plus | refine")
         quality_mode, args = args[1], args[2:]
+    if quality_mode == "refine":
+        from .quant_repair import _approved_pair, _idle
+        if len(args) != 3:
+            raise ValueError("Expected GGUF id, receipt and a separate output name")
+        key, receipt, name = args
+        _, _, prior = _approved_pair(key, receipt)
+        _idle(key)
+        if not run(prior["source"], prior["profile"], name, prior=prior,
+                   save_mode="separate", quality_mode="refine"):
+            raise SystemExit(3)
+        return
     options = {}
     if quality_mode == "high_plus":
         from .quant_plus import parse_percent

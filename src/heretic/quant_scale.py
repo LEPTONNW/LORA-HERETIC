@@ -58,6 +58,31 @@ def _backward(model, i, x, weights, gains, width, adjoint):
     return previous, totals
 
 
+class ResidualSpill:
+    """A single, disposable backward-pass buffer. Only one residual is read at a time."""
+    def __init__(self, path):
+        self.path = path
+        self.metadata = {}
+
+    def __setitem__(self, index, tensor):
+        from .disk_guard import check
+        check()
+        raw = memoryview(tensor.contiguous().view(torch.uint8).numpy()).cast("B")
+        with self.path.open("wb" if not self.metadata else "ab") as f:
+            self.metadata[index] = f.tell(), tensor.shape, tensor.dtype
+            if f.write(raw) != len(raw):
+                raise OSError("Short SSD residual write")
+
+    def pop(self, index):
+        offset, shape, dtype = self.metadata.pop(index)
+        out = torch.empty(shape, dtype=dtype)
+        with self.path.open("rb") as f:
+            f.seek(offset)
+            if f.readinto(memoryview(out.view(torch.uint8).numpy()).cast("B")) != out.nbytes:
+                raise EOFError("Short SSD residual read")
+        return out
+
+
 @torch.no_grad()
 def gradients(model, indices, teacher, params, *, prefetch, width):
     """Offload residuals to RAM, stage one layer ahead in both directions."""
@@ -66,13 +91,13 @@ def gradients(model, indices, teacher, params, *, prefetch, width):
     if int(model.used.sum()) != len(teacher):
         raise ValueError("Scale KL positions differ from RCO")
     layers = range(model.cfg.num_hidden_layers)
-    incoming = {}
+    incoming = ResidualSpill(model.spill_path) if getattr(model, "spill_path", None) else {}
     pipeline = Transfers(model.device, 1)
 
     def load(i, upload, *, reverse=False):
         if not prefetch:
             upload = lambda x: x.to(model.device)
-        weights = model.read_layer(i, (), upload=upload)
+        weights = model.read_layer(i, (), upload=upload if prefetch else None)
         gains = {name: upload(p.detach()) for name, p in params[i].items()}
         saved = upload(incoming.pop(i)) if reverse else None
         return weights, gains, saved
@@ -116,9 +141,19 @@ def train_step(model, indices, teacher, params, rows):
                   model.training[0].shape[1] * torch.empty((), dtype=model.dtype).element_size())
     reserve = sum(p.numel()*p.element_size() for layer in params.values() for p in layer.values())
     available = host_room(85 if model.safe else 90) - 2*reserve - GIB
+    spill = getattr(model, "spill_file", None)
+    model.spill_path = spill if spill and available < min(len(indices), 4)*per_window else None
     chunk = min(len(indices), max(1, available // per_window))
+    if model.spill_path:
+        chunk = min(len(indices), 1 if model.safe else 4)
+        print(f"GGUF · RAM 부족 · SSD residuals · {chunk} window(s)", flush=True)
     width = 1 if model.safe else WINDOWS_PER_PASS
     prefetch = model.prefetch_ok()
+    if spill and model.device.type == "cuda":
+        free = device_room(model.device, 85 if model.safe else 90)
+        chunk = min(chunk, 2 if free < 8*GIB else 8 if free < 16*GIB else len(indices))
+        if free < 8*GIB:
+            prefetch, width = False, 1
     if prefetch and device_room(model.device) >= 16*GIB:
         width = min(4, chunk)
     total, start, retries = 0., 0, 0
@@ -128,7 +163,7 @@ def train_step(model, indices, teacher, params, rows):
             loss, partial = gradients(model, indices[start:stop], teacher[start*rows:stop*rows],
                                       params, prefetch=prefetch, width=width)
         except (MemoryError, RuntimeError) as exc:
-            if not recoverable(exc) or (not prefetch and width == 1 and chunk == 1):
+            if not recoverable(exc) or (not prefetch and width == 1 and chunk == 1 and (not spill or model.spill_path)):
                 raise
         else:
             # Every window has LEN/stride scored positions, even in chat mode.
@@ -146,24 +181,30 @@ def train_step(model, indices, teacher, params, rows):
             continue
         # Outside the exception handler so the failed graph has been released.
         release(model)
+        if spill:
+            model.spill_path = spill
         prefetch, width, chunk = False, 1, max(1, chunk//2)
         retries += 1
         print(f"GGUF · scale KL · memory pressure · retry {start+1} with {chunk} window(s)", flush=True)
-    return dict(kl=total, windows_per_chunk=chunk, microbatch=width, prefetch=prefetch, retries=retries)
+    if model.spill_path:
+        with model.spill_path.open("wb"):
+            pass
+    return dict(kl=total, windows_per_chunk=chunk, microbatch=width, prefetch=prefetch,
+                residuals="ssd" if model.spill_path else "ram", retries=retries)
 
 
 def _state_path(job, step):
     return job.path(f"scale{step%2}.bin")
 
 
-def _checkpoint(job, params, moments, history, signature):
+def _checkpoint(job, params, moments, history, signature, stage=None):
     from .disk_guard import save_tensors
     step = len(history)
     path = _state_path(job, step)
     tensors = {f"{label}.{i}.{name}": p for label, state in (("gain",params), ("moment",moments))
                for i, layer in state.items() for name, p in layer.items()}
     checksum = save_tensors(job, path, tensors)
-    job.save(f"scale KL {step}/{STEPS}", scale_progress=dict(history=history, signature=signature,
+    job.save(stage or f"scale KL {step}/{STEPS}", scale_progress=dict(history=history, signature=signature,
                                                               sha256=checksum))
 
 
@@ -199,42 +240,85 @@ def _restore(job, shapes, signature):
     return params, moments, history
 
 
-def _train(model, cache, job, schedule, shapes):
-    signature = [job.state["digest"], cache.signature, LR, STEPS]
+def _build_reference(model, cache, indices):
+    """Reduce teacher batch on memory pressure, preserving the scheduled token order."""
+    from types import SimpleNamespace
+
+    width = len(indices)
+    if model.device.type == "cuda":
+        free = device_room(model.device)
+        width = min(width, 2 if free < 8*GIB else 8 if free < 16*GIB else 16)
+    while True:
+        write = cache.writer(indices, pieces=True)
+        model.teacher_cache = SimpleNamespace(writer=lambda _: write)
+        try:
+            for offset in range(0, len(indices), width):
+                model.prepare_batch(indices[offset:offset+width])
+                model.ref = None
+            return
+        except (MemoryError, RuntimeError) as exc:
+            if not recoverable(exc) or width == 1:
+                raise
+        finally:
+            model.teacher_cache = None
+            model.capture = None
+            model.source_head = None
+            model.ref = None
+        release(model)
+        width = max(1, width//2)
+        print(f"Refine · BF16 · retry with {width} windows", flush=True)
+
+
+def _train(model, cache, job, schedule, shapes, *, segment=None):
+    start_step, count, rate = segment or (0, STEPS, LR)
+    signature = [job.state["digest"], cache.signature, rate, count]
+    if segment:
+        signature.extend([start_step, job.state.get("code_digest")])
     params, moments, history = _restore(job, shapes, signature)
     model.safe = any(row["retries"] for row in history)
     model.adaptive = True
-    print(f"GGUF · scale KL · {len(history)}/{STEPS} · {len(shapes)} matrices · "
+    if len(history) > count:
+        raise ValueError("Invalid scale checkpoint length")
+    print(f"GGUF · scale KL · {start_step+len(history)}/{STEPS} · {len(shapes)} matrices · "
           f"{len(cache.digests)} RCO batches available", flush=True)
-    for index, indices in enumerate(schedule["batches"]):
+    for index, indices in enumerate(schedule["batches"][start_step:start_step+count]):
         if index < len(history):
             continue
         start = time.monotonic()
         teacher = cache.read(indices)
         hit = teacher is not None
-        print(f"GGUF · scale KL {index+1}/{STEPS} · "
+        print(f"GGUF · scale KL {start_step+index+1}/{STEPS} · "
               f"{'RCO cache' if hit else 'BF16'} · forward + backward", flush=True)
         if not hit:
-            print(f"GGUF · scale KL · rebuilding BF16 reference {index+1}/{STEPS}", flush=True)
-            model.teacher_cache = cache
-            model.prepare_batch(indices)
-            model.ref = None
-            if model.defer_teacher:
-                model.source_head = None
+            print(f"GGUF · scale KL · rebuilding BF16 reference {start_step+index+1}/{STEPS}", flush=True)
+            if segment:
+                _build_reference(model, cache, indices)
+            else:
+                model.teacher_cache = cache
+                model.prepare_batch(indices)
+                model.ref = None
+                if model.defer_teacher:
+                    model.source_head = None
             teacher = cache.read(indices)
             if teacher is None:
                 raise ValueError("Could not verify rebuilt RCO teacher")
         stats = train_step(model, indices, teacher, params, cache.rows)
         del teacher
         # Scale-only Lion, no updates before every chunk has backpropagated.
-        lr = LR * (1 - .9*index/max(1, STEPS-1))
+        lr = rate * (1 - .9*index/max(1, count-1))
         for i in params:
             lion_step(params[i], moments[i], lr)
         stats.update(step=index+1, lr=lr, cache_hit=hit, positions=len(indices)*cache.rows,
                      tokens=len(indices)*model.training[0].shape[1], seconds=round(time.monotonic()-start, 3))
         history.append(stats)
-        _checkpoint(job, params, moments, history, signature)
-        print(f"GGUF · scale KL {index+1}/{STEPS} · KL {stats['kl']:.6f} · "
+        stage = f"refine {start_step+index+1}/{STEPS}" if segment else None
+        if not segment:
+            _checkpoint(job, params, moments, history, signature)
+        else:
+            _checkpoint(job, params, moments, history, signature, stage)
+            from .quant_resume import progress
+            progress(phase="Refine", done=start_step+index+1, total=STEPS)
+        print(f"GGUF · scale KL {start_step+index+1}/{STEPS} · KL {stats['kl']:.6f} · "
               f"teacher {'cached' if hit else 'rebuilt'} · {stats['seconds']:.1f}s", flush=True)
     return params, history
 
@@ -250,7 +334,9 @@ def _apply(parent, scratch, reader, params):
         patches.append((int(tensor.data_offset), block, params[i][local]))
 
     def copy(count):
+        from .disk_guard import check
         while count:
+            check()
             chunk = parent.read(min(count, 16*2**20))
             if not chunk:
                 raise EOFError("Short joint GGUF")

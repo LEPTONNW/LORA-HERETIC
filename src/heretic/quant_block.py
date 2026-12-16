@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import numpy as np
@@ -221,6 +221,7 @@ class Streams:
     public: object = None  # HQ+ keeps only validation rows here.
     single_pass: bool = False
     guarded: bool = False
+    compare_full: bool = False
 
     @property
     def accumulation(self):
@@ -293,6 +294,23 @@ def guard_block_rows(index, state, packed, proposed, device):
                 del before, after
             del x, h, z
     return kept, changes
+
+
+def compare_block(index, state, packed, proposed, device, before, best, changes, evaluate):
+    """Compare exact packed bytes on the same incoming residual stream.
+
+    The hard Lion score already covers the unfiltered proposal. Filter only a
+    block-local CPU copy so a rejected row cannot corrupt the whole proposal.
+    """
+    filtered = {k: replace(p, data=p.data.copy()) for k, p in proposed.items()}
+    kept, filtered_changes = guard_block_rows(index, state, packed, filtered, device)
+    row_score = evaluate(filtered) if any(kept.values()) else before
+    info = dict(original=before, full=best, rows=row_score, filtered_rows=kept)
+    if row_score < before and row_score <= best:
+        return filtered, row_score, filtered_changes, dict(info, selected="rows")
+    if best < before:
+        return proposed, best, changes, dict(info, selected="full")
+    return None, before, dict.fromkeys(packed, 0), dict(info, selected="original")
 
 
 def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_bytes=None):
@@ -371,7 +389,8 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         # size of the per-layer history for long jobs while retaining its minimum.
         stride = max(2, 2*math.ceil(steps/256)) if public else 2
         minimum = saved.get("minimum") if saved else None
-        with torch.enable_grad(), pause.pausable(checkpoint_job is not None):
+        with (torch.enable_grad(), pause.reserve(checkpoint_job, groups, packed),
+              pause.pausable(checkpoint_job is not None)):
             try:
                 for k in range(completed+1, steps + 1):
                     phase = (k - 1) / max(steps - 1, 1)
@@ -421,7 +440,8 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         if k % min(stride, 16) == 0 or k in (2, steps):
                             print(f"GSQ · block {index+1}/{config.num_hidden_layers} · Lion {k}/{steps} "
                                   f"· changed codes {sum(changed.values()):,} · validation NMSE {score:.6g}", flush=True)
-                        if score < best:
+                        # Filtering may rescue a proposal whose full score lost.
+                        if score < best or (rows.compare_full and rows.guarded and proposed is None):
                             proposed, best, best_step, changes = candidate, score, k, changed
                         del candidate
                     completed = k
@@ -435,9 +455,21 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     finally:
         transfers.close()
     del transfers, gains, moments
-    retained = None
+    retained = comparison = None
     with torch.no_grad():
-        if proposed and rows.guarded:
+        if proposed and rows.guarded and rows.compare_full:
+            def evaluate_filtered(filtered):
+                for name, p in filtered.items():
+                    base[name].copy_(p.decode())
+                return evaluate(base)
+
+            proposed, best, changes, comparison = compare_block(
+                index, state, packed, proposed, device, before, best, changes, evaluate_filtered)
+            if comparison["selected"] == "rows":
+                retained = comparison["filtered_rows"]
+            elif proposed is None:
+                best_step = 0
+        elif proposed and rows.guarded:
             retained, changes = guard_block_rows(index, state, packed, proposed, device)
             for name, p in proposed.items():
                 base[name].copy_(p.decode())
@@ -471,6 +503,10 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                 processed_train_tokens=total)
     if retained is not None:
         meta["accepted_rows"] = retained
+    if comparison is not None:
+        meta["block_comparison"] = comparison
+        print(f"GSQ · block {index+1} · NMSE original {before:.6g} · rows {comparison['rows']:.6g}"
+              f" · full {comparison['full']:.6g} · selected {comparison['selected']}", flush=True)
     if public:
         meta.update(validation_every=2, history_stride=stride, gsq_percent=budget.percent)
     return proposed, ref, nxt, meta
@@ -546,6 +582,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     import dense31 as d
     from capture_dense31 import Gemma4TextConfig
     from .quant_report import _Weights
+    from .quant_guard import ACCEPTANCE
 
     start = time.monotonic()
     config = Gemma4TextConfig(**d.json.loads((d.cfg/"config.json").read_bytes())["text_config"])
@@ -603,7 +640,8 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     if restored:
         import hashlib
         from safetensors.torch import load_file
-        path = job.path(f"stream{restored%2}.bin")
+        from .disk_guard import payload
+        path = payload(job, job.path(f"stream{restored%2}.bin"))
         with path.open("rb") as f:
             checksum = hashlib.file_digest(f, "sha256").hexdigest()
         if checksum != job.state["stream_hash"]:
@@ -627,7 +665,8 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
             dest.mul_(torch.tensor(config.hidden_size**.5, dtype=d.bf))
         del dest, matrix, pair
     stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed,
-                     guarded=bool(job and job.state.get("quality_policy")))
+                     guarded=bool(job and job.state.get("quality_policy")),
+                     compare_full=bool(job and job.state.get("acceptance_policy") == ACCEPTANCE))
     del embeds
     safe = any(a["oom"] for info in records for a in info["attempts"])
     for i in range(restored, stop):
@@ -661,18 +700,14 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
                 packed[name].data[:] = value.data
         records.append(info)
         if job:
-            import hashlib
             import os
-            from safetensors.torch import save_file
             reader.reader.data.flush()
             os.fsync(handle.fileno())
             # Write the inactive slot directly. A full HQ pair exceeds 10 GiB.
             path = job.path(f"stream{len(records)%2}.bin")
-            save_file({"teacher":stream.teacher.contiguous(),
-                       "student":stream.student.contiguous()}, str(path))
-            with path.open("r+b") as f:
-                os.fsync(f.fileno())
-                checksum = hashlib.file_digest(f, "sha256").hexdigest()
+            from .disk_guard import save_tensors
+            checksum = save_tensors(job, path, {"teacher":stream.teacher.contiguous(),
+                                                 "student":stream.student.contiguous()})
             pending = job.state.get("plus_progress")
             job.save(f"joint {len(records)}/{stop}", blocks=records,
                      stream_hash=checksum, block_schedule=policy,
@@ -706,6 +741,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
                       validation_indices=indices, windows=None, last_accumulation=count % TRAIN or TRAIN,
                       processed_train_tokens_total=total * (len(selected) if balanced else stop))
     if plus:
-        report.update(gsq_plus=plus.metadata, window_schedule="FineWeb-Edu cohort replay",
+        schedule = "proportional cohort replay" if plus.metadata.get("recipe") else "FineWeb-Edu cohort replay"
+        report.update(gsq_plus=plus.metadata, window_schedule=schedule,
                       validation_indices=indices, windows=None)
     return report

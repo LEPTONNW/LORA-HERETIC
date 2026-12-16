@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import threading
 from contextlib import contextmanager
 
@@ -71,25 +70,38 @@ def _payload(groups, proposed):
             yield torch.from_numpy(proposed[key].data)
 
 
+def reserve(job, groups, packed):
+    from .disk_guard import checkpoint_room
+    if not job:
+        return checkpoint_room(0)
+    previous = job.state.get("plus_progress") or {}
+    path = job.path(f"lion{1-previous.get('slot', 1)}.bin")
+    credit = path.stat().st_size if path.is_file() else 0
+    size = sum(t.nbytes for t in _payload(groups, packed))
+    return checkpoint_room(max(0, size-credit))
+
+
 def save(job, index, step, groups, proposed, **metrics):
     """Use the inactive slot until the file and its digest have been committed."""
+    from .disk_guard import save_payload
     previous = job.state.get("plus_progress") or {}
     slot = 1-previous.get("slot", 1)
     path = job.path(f"lion{slot}.bin")
     size = sum(t.nbytes for t in _payload(groups, proposed))
-    free = shutil.disk_usage(job.folder).free + (path.stat().st_size if path.is_file() else 0)
-    if free < size + 64*2**20:
-        raise OSError(f"GSQ+ pause needs {size/2**30:.2f} GiB. Previous checkpoint retained.")
     print(f"GSQ+ · saving block {index+1} · step {step} · {size/2**30:.2f} GiB", flush=True)
-    digest = hashlib.sha256()
-    with path.open("wb") as f:
-        for t in _payload(groups, proposed):
-            for part in _pieces(t):
-                data = memoryview(part.cpu().numpy())
-                f.write(data)
-                digest.update(data)
-        f.flush()
-        os.fsync(f.fileno())
+    digest = None
+    def write(target):
+        nonlocal digest
+        digest = hashlib.sha256()
+        with target.open("wb") as f:
+            for t in _payload(groups, proposed):
+                for part in _pieces(t):
+                    data = memoryview(part.cpu().numpy())
+                    f.write(data)
+                    digest.update(data)
+            f.flush()
+            os.fsync(f.fileno())
+    save_payload(job, path, size, write)
     progress = dict(layer=index, step=step, slot=slot, sha256=digest.hexdigest(),
                     has_candidate=bool(proposed), **metrics)
     job.save(f"GSQ+ {index+1} · Lion {step}", plus_progress=progress)
@@ -114,7 +126,8 @@ def restore(job, index, groups, packed):
     proposed = ({k: replace(p, data=p.data.copy()) for k, p in packed.items()}
                 if progress["has_candidate"] else None)
     digest = hashlib.sha256()
-    with job.path(f"lion{progress['slot']}.bin").open("rb") as f:
+    from .disk_guard import payload
+    with payload(job, job.path(f"lion{progress['slot']}.bin")).open("rb") as f:
         for t in _payload(groups, proposed):
             for part in _pieces(t):
                 data = bytearray(f.read(part.numel()))

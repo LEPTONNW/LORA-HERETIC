@@ -157,15 +157,12 @@ def _state_path(job, step):
 
 
 def _checkpoint(job, params, moments, history, signature):
-    from safetensors.torch import save_file
+    from .disk_guard import save_tensors
     step = len(history)
     path = _state_path(job, step)
     tensors = {f"{label}.{i}.{name}": p for label, state in (("gain",params), ("moment",moments))
                for i, layer in state.items() for name, p in layer.items()}
-    save_file(tensors, str(path))
-    with path.open("r+b") as f:
-        os.fsync(f.fileno())
-        checksum = hashlib.file_digest(f, "sha256").hexdigest()
+    checksum = save_tensors(job, path, tensors)
     job.save(f"scale KL {step}/{STEPS}", scale_progress=dict(history=history, signature=signature,
                                                               sha256=checksum))
 
@@ -180,7 +177,8 @@ def _restore(job, shapes, signature):
         if (signature != progress["signature"] or not 0 < len(history) <= STEPS or
                 [row["step"] for row in history] != list(range(1, len(history)+1))):
             raise ValueError("Scale optimizer checkpoint does not match the joint winner")
-        path = _state_path(job, len(history))
+        from .disk_guard import payload
+        path = payload(job, _state_path(job, len(history)))
         with path.open("rb") as f:
             if hashlib.file_digest(f, "sha256").hexdigest() != progress["sha256"]:
                 raise ValueError("Damaged scale optimizer checkpoint")

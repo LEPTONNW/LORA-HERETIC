@@ -7,6 +7,7 @@ import {Session} from './session.mjs'
 import {Screen,tabAt,exportActionAt} from './view.mjs'
 import widthOf from 'string-width'
 import {languages,translator} from './i18n.mjs'
+import {QuantProgress} from './quant-progress.mjs'
 
 function session(){
   const ui=new Session()
@@ -19,6 +20,118 @@ function session(){
   ui.ready=true
   return ui
 }
+
+test('quantization timeline follows actual phases, ignores nested counters and remains monotonic',()=>{
+  const p=new QuantProgress({quality:'high',mixed:true})
+  assert.deepEqual(p.steps,['Cal','Scan','Alloc','Second','Search','Kl','Joint','Scale','Save'])
+  for(const [text,phase,fraction] of [
+    ['GSQ · calibration 2/61 · 512/1024 windows','Cal',1.5/61],
+    ['GSQ · calibration 61/61 · 58s','Cal',1],
+    ['sensitivity 3/60: 22/411 in 1.2s','Scan',22/411],
+    ['GSQ · sensitivity cache 411/411','Scan',1],
+    ['HERETIC-QUANT {"phase":"Alloc","done":1,"total":6}','Alloc',1/6],
+    ['GSQ · RCO OK · cache','Alloc',1],
+    ['GSQ · second pass 111/411','Second',111/411],
+    ['GGUF · high · initial_dp · 2/14','Search',1/14],
+    ['GGUF 60.0% · 6.00 / 10.00 GiB','Search',1.3/14],
+    ['initial_dp KL · layer 30/60 · dev NMSE 0.12','Search',1.75/14],
+    ['GGUF · initial_dp · selection KL 0.3 · top-1 78%','Search',2/14],
+    ['RCO · KL options · 411/411','Kl',0],
+    ['RCO · KL 15/32 · sample 2/2','Kl',14/32],
+    ['RCO · KL backward · layer 55/60','Kl',14/32],
+    ['RCO · KL saved 15/32 · 100/524,288 tokens','Kl',15/32],
+    ['GSQ · resume joint 36/60','Joint',.6],
+    ['GSQ · block 37/60 · Lion 16/32 · changed codes 12','Joint',36.5/60],
+    ['GSQ · block 37/60 · Lion 2/32','Joint',36.5/60],
+    ['GSQ · joint 37/60 · cuda × 1','Joint',37/60],
+    ['GSQ · calibration cache 61/61','Joint',37/60],
+    ['GGUF · scale KL · 2/32 · 411 matrices','Scale',2/32],
+    ['GGUF · scale KL 3/32 · RCO cache · forward + backward','Scale',2/32],
+    ['GGUF · scale KL 3/32 · KL 0.01','Scale',3/32],
+    ['HERETIC-QUANT {"phase":"Save","done":200,"total":200}','Save',1]
+  ]){
+    const before=p.overall
+    p.observe(text)
+    assert.equal(p.phase,phase,text)
+    assert.ok(Math.abs(fraction-p.fraction)<1e-9,text)
+    assert.ok(p.overall>=before && p.overall<100,text)
+  }
+  p.finish(0)
+  assert.equal(p.overall,100)
+})
+
+test('measure, repair, fixed export, fast and balanced display only applicable steps',()=>{
+  const plan=(quality,flags={})=>new QuantProgress({quality,mixed:true,...flags})
+  assert.deepEqual(plan('fast',{measure:true}).steps,['Cal','Scan','Alloc'])
+  assert.deepEqual(plan('high_plus',{measure:true}).steps,['Cal','Scan','Alloc','Second'])
+  assert.deepEqual(plan('fast',{repair:true}).steps,['Cal','Scan','Repair','Search','Save'])
+  assert.deepEqual(plan('fast').steps,['Cal','Scan','Alloc','Search','Save'])
+  const fixed=plan('fast',{mixed:false})
+  assert.deepEqual(fixed.steps,['Prep','Encode','Verify','Save'])
+  fixed.observe('GGUF 50.0% · 5.00 / 10.00 GiB')
+  assert.equal(fixed.overall,37.5)
+  fixed.observe('GGUF KL · layer 30/60 · dev NMSE 0.12')
+  assert.equal(fixed.overall,62.5)
+  fixed.finish(1)
+  assert.equal(fixed.overall,62.5)
+  const b=plan('balanced')
+  assert.deepEqual(b.steps,['Cal','Scan','Alloc','Second','Search','Joint','Save'])
+  b.observe('GSQ · Balance · joint layers (0-based) [2, 36, 49]')
+  b.observe('GSQ · joint 37/60 · cuda × 1')
+  assert.equal(b.fraction,37/50)
+  b.finish(3)
+  assert.equal(b.status,'kept')
+  assert.equal(b.overall,100)
+})
+
+test('tab 5 renders live vertical meter beside the logs at every supported size',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.setTab(4)
+  tool.selectedQuality='high'
+  tool.launchQuant=()=>launcher()
+  await tool.quant(false)
+  const stdout=tool.job.stdout
+  stdout.write('HERETIC-QUANT {"progress":{"scale":true,"second":true},"status":"setup"}\n')
+  stdout.write('GSQ · joint 36/60 · cuda × 1\n')
+  assert.equal(tool.progress.fraction,.6)
+  assert.ok(!ui.logs.all.some(l=>l.text.startsWith('HERETIC-QUANT')))
+  for(const language of languages){
+    ui.t=translator(language)
+    for(const [columns,rows] of [[59,15],[74,21],[80,24],[98,26],[120,30],[166,50]]){
+      const lines=Screen({ui,columns,rows}).props.children.map(line=>line.props.data.spans.map(s=>s.text).join(''))
+      const text=lines.join('\n')
+      assert.ok(lines.every(line=>widthOf(line)===columns-1),language+columns+'x'+rows)
+      assert.ok(lines.some(line=>line.includes(ui.t('qpOverall')) && line.includes('73.3%')))
+      assert.ok(text.includes('60%') && text.includes('36/60') && text.includes('GSQ'))
+      for(const name of tool.progress.steps)assert.ok(text.includes(ui.t('qp'+name)),language+' '+columns+' '+name+'\n'+text)
+      assert.match(text,/│.*✓.*░/)
+      assert.match(text,/│.*›.*█/)
+    }
+  }
+  const before=tool.progress.overall
+  tool.job.emit('close',130)
+  assert.equal(tool.displayedProgress.overall,before)
+  assert.equal(tool.displayedProgress.status,'paused')
+  ui.setTab(2)
+  const logText=Screen({ui,columns:90,rows:26}).props.children.map(r=>r.props.data.spans.map(s=>s.text).join('')).join('\n')
+  assert.ok(logText.includes('GSQ · joint') && !logText.includes(ui.t('qpOverall')))
+})
+
+test('a resumed job uses the saved step and the original recipe during setup',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.setTab(4)
+  tool.launchQuant=()=>launcher()
+  ui.stats.quantResume=[{id:'e'.repeat(32),name:'old',profile:'Q4_K_M',source:'output',quality:'high',status:'joint 36/60'}]
+  tool.qIndex=7
+  assert.equal(tool.displayedProgress.fraction,.6)
+  await tool.resume(tool.checkpoint)
+  tool.job.stdout.write('HERETIC-QUANT {"status":"joint 36/60","progress":{"second":false,"scale":false,"repair":false}}\n')
+  tool.job.stdout.write('GSQ · sensitivity cache 411/411\n')
+  assert.deepEqual(tool.progress.steps,['Cal','Scan','Alloc','Search','Kl','Joint','Save'])
+  assert.equal(tool.progress.fraction,.6)
+  tool.job.emit('close',75)
+  assert.equal(tool.displayedProgress.status,'paused')
+})
 
 test('tab 5 switches between separate IQ2 budgets and output folders',()=>{
   const ui=session(), tool=ui.tools
@@ -284,6 +397,13 @@ test('manual replacement waits for Y and binds approval to the reviewed bpw and 
   assert.equal(calls.length,0)
   assert.equal(tool.approval.targetBpw,5.2)
   assert.equal(tool.approval.output,'Model-Rffffffff-5.20bpw-Fast')
+  for(const language of languages){
+    ui.t=translator(language)
+    const text=Screen({ui,columns:145,rows:40}).props.children
+      .map(row=>row.props.data.spans.map(s=>s.text).join('')).join('\n')
+    assert.ok(text.includes('0.001') && text.includes('0.005') && text.includes('0.10'),text)
+    assert.ok(text.includes('NMSE') && text.includes('1%') && text.includes('2%'),text)
+  }
   tool.input('y',{})
   assert.deepEqual(calls,[[false,{...tool.approval,mode:'replace'}]])
 })
@@ -374,7 +494,7 @@ test('quality suffixes match the preview and the actual export for all four mode
     await tool.quant(false)
     if(mode==='high_plus'){
       tool.input('',{return:true})
-      await Promise.resolve()
+      await tool.answerExport(true)
     }
     assert.equal(calls.at(-1).at(-1),expected)
     assert.ok(screen().includes(expected+'.gguf'))
@@ -624,7 +744,9 @@ test('continuing High Quality+ first requests the percentage before starting',as
   assert.equal(calls.length,1)
   ui.input('8',{})
   ui.input('',{return:true})
-  await Promise.resolve()
+  assert.equal(tool.exportPrompt.percent,8)
+  assert.equal(calls.length,1)
+  await tool.answerExport(true)
   assert.deepEqual(calls[1],['--quality','high_plus','--gsq-percent','8','output','Q4_K_M','Trial-096-Ultra'])
   tool.job.emit('close',0)
   assert.equal(tool.exportPrompt,null)
@@ -724,6 +846,9 @@ test('High Quality+ offers an explicit 1–100% choice before launching the work
   press('backspace')
   assert.equal(tool.plusPlan.percent,10)
   press('return')
+  assert.equal(calls.length,0)
+  press('leftArrow')
+  press('return')
   await Promise.resolve()
   assert.deepEqual(calls[0],['--quality','high_plus','--gsq-percent','10','output','Q4_K_M','Trial-096-Ultra'])
   tool.job.emit('close',0)
@@ -733,6 +858,9 @@ test('High Quality+ offers an explicit 1–100% choice before launching the work
   tool.input('',{escape:true})
   ui.stats.quantResume=[{id:'a'.repeat(32),source:'models',name:'A',profile:'Q4_K_M',quality:'high_plus',gsq_percent:37}]
   await tool.resume(tool.checkpoint)
+  assert.equal(tool.exportPrompt.percent,37)
+  assert.equal(calls.length,2)
+  await tool.answerExport(true)
   assert.equal(tool.plusPercent,37)
   assert.equal(tool.quality,'high_plus')
   assert.deepEqual(calls[2],['--resume',tool.checkpoint.id])
@@ -753,9 +881,106 @@ test('High Quality+ preserves explicit repair approval after percentage entry',a
   assert.equal(tool.confirming,'repair')
   assert.equal(calls.length,0)
   tool.input('s',{})
-  await Promise.resolve()
+  assert.equal(calls.length,0)
+  await tool.answerExport(true)
   assert.deepEqual(calls[0].slice(0,-1),['--quality','high_plus','--gsq-percent','7','--fresh-measurements','--bpw','5.12','--save-separate',file.id,file.receipt])
   assert.equal(calls[0].at(-1),'Model-Rffffffff-5.12bpw-Ultra')
   assert.equal(calls[0].at(-1),tool.approval.output)
   tool.job.emit('close',0)
+})
+
+test('Ultra disk and duration warning fits the smallest UI, defaults to cancel and blocks stale launches',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.setTab(4)
+  tool.selectedQuality='high_plus'
+  tool.launchQuant=()=>assert.fail('must not launch')
+  await tool.quant(false,null,null,false,100)
+  assert.equal(tool.exportPrompt.proceed,false)
+  for(const language of languages){
+    ui.t=translator(language)
+    for(const [columns,rows] of [[59,15],[120,33]]){
+      const lines=Screen({ui,columns,rows}).props.children.map(line=>line.props.data.spans.map(s=>s.text).join(''))
+      const text=lines.join('\n')
+      for(const key of ['qUltraTitle','qUltraDisk','qUltraTime','qUltraDays','qUltraData','qUltraKeys'])
+        assert.ok(text.includes(ui.t(key)),language+' '+key+' '+text)
+      assert.match(text,/400GB/)
+      assert.match(text,/100%/)
+      const y=lines.findIndex(s=>s.includes(ui.t('qUltraCancel')) && s.includes(ui.t('qUltraConfirm')))
+      assert.ok(y>=0)
+      for(const [key,action] of [['qUltraConfirm','export'],['qUltraCancel','later']]){
+        const x=widthOf(lines[y].slice(0,lines[y].indexOf(ui.t(key))))+1
+        assert.equal(exportActionAt(ui,columns,rows,x,y+1),action)
+      }
+    }
+  }
+  tool.input('',{return:true})
+  assert.equal(tool.exportPrompt,null)
+  await tool.quant(false,null,null,false,50)
+  tool.input('',{escape:true})
+  assert.equal(tool.exportPrompt,null)
+  await tool.quant(false,null,null,false,50)
+  tool.filename='changed'
+  await tool.answerExport(true)
+  assert.equal(ui.notice,ui.t('qSelectionChanged'))
+})
+
+test('active downloads remain visible while other log lines arrive and clear on exit',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.setTab(4)
+  tool.launchQuant=()=>launcher()
+  await tool.quant(false)
+  const stdout=tool.job.stdout
+  stdout.write('GSQ-DOWNLOAD + FineWeb-Edu\nGSQ-DOWNLOAD + Python\nStatus\n')
+  for(const language of languages){
+    ui.t=translator(language)
+    const text=Screen({ui,columns:80,rows:20}).props.children.map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+    assert.ok(text.includes(ui.t('qDownloading')) && text.includes('FineWeb-Edu'))
+  }
+  stdout.write('GSQ-DOWNLOAD - FineWeb-Edu\n')
+  assert.equal(tool.downloadStatus,ui.t('qDownloading')+'  ·  Python')
+  tool.job.emit('close',1)
+  assert.equal(tool.downloadStatus,'')
+})
+
+test('low disk path supports localized prompts, Korean input, retry and cancellation',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.setTab(4)
+  tool.launchQuant=()=>launcher()
+  await tool.quant(false)
+  const job=tool.job, replies=[]
+  job.stdin.on('data',line=>replies.push(String(line)))
+  job.stdout.write('HERETIC-DISK-LOW D:\\\n')
+  const request={kind:'step',bytes:5*2**30,drive:'D:\\',error:''}
+  const ask=()=>job.stdout.write('HERETIC-DISK-PATH '+JSON.stringify(request)+'\n')
+  ask()
+  for(const language of languages){
+    ui.t=translator(language)
+    const lines=Screen({ui,columns:59,rows:15}).props.children.map(line=>line.props.data.spans.map(s=>s.text).join(''))
+    for(const key of ['qNoSpace','qDiskStep','qDiskSize','qDiskPath','qDiskSave','qDiskKeys'])
+      assert.ok(lines.join('\n').includes(ui.t(key)),language+' '+key)
+    assert.ok(lines.join('\n').includes('6.00 GiB'))
+    const y=lines.findIndex(s=>s.includes(ui.t('qDiskSave')) && s.includes(ui.t('qUltraCancel')))
+    assert.ok(y>=0)
+    const x=widthOf(lines[y].slice(0,lines[y].indexOf(ui.t('qDiskSave'))))+1
+    assert.equal(exportActionAt(ui,59,15,x,y+1),'export')
+  }
+  ui.input('',{return:true})
+  assert.equal(replies.length,0)
+  const path='M:\\테스트 경로\\저장'
+  ui.input(path,{})
+  ui.input('',{return:true})
+  assert.deepEqual(replies,['checkpoint '+JSON.stringify(path)+'\n'])
+  request.error='space'
+  ask()
+  assert.equal(tool.exportPrompt.error,'space')
+  ui.input('',{escape:true})
+  assert.equal(replies[1],'checkpoint null\n')
+  job.emit('close',75)
+  assert.equal(tool.jobStatus,'qNoSpace')
+  assert.equal(tool.exportPrompt,null)
+  ui.send=data=>replies.push(data)
+  ui.event({event:'disk_path',...request,kind:'last'})
+  ui.input(path,{})
+  ui.input('',{return:true})
+  assert.deepEqual(replies.at(-1),{checkpoint:path})
 })

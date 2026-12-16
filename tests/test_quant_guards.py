@@ -127,7 +127,11 @@ class MeasurementGuards(unittest.TestCase):
                 with self.subTest(kl=kl, hits=hits):
                     self._resume_at_kl(True, (kl, hits, accepted))
 
-    def _resume_at_kl(self, modern, scale_case=None):
+    @patch.dict("os.environ", HERETIC_GSQ_ALIGNED="1")
+    def test_bounded_resume_accepts_small_scale_kl_loss_and_rechecks_report(self):
+        self._resume_at_kl(True, (.4405, 258, True), bounded=True)
+
+    def _resume_at_kl(self, modern, scale_case=None, bounded=False):
         from heretic import quant_resume, quant_selection
         key = "model.language_model.layers.0.self_attn.o_proj.weight"
         layout = dict(plan={key:"IQ3_S"},objective=.1,bytes=4,payload_bpw=2.75)
@@ -149,7 +153,9 @@ class MeasurementGuards(unittest.TestCase):
                 if label == "block_joint":
                     q = quality(kl=.44)
                 if label == "scale_kl":
-                    q = quality(kl=scale_case[0], hits=scale_case[1])
+                    q = quality(kl=scale_case[0], hits=scale_case[1], drift=.045 if bounded else .05)
+                if bounded:
+                    q.update(source_files=["synthetic"], device="cpu")
                 q["by_group"] = {"ko": q["metrics"].copy()}
                 q["selection"]["by_group"] = {"ko": q["selection"]["metrics"].copy()}
             q["selection"]["token_ids_sha256"] = "123"
@@ -190,6 +196,8 @@ class MeasurementGuards(unittest.TestCase):
                   patch("heretic.quant_kl.refine",side_effect=[KeyboardInterrupt,(None,{},dict(steps=0))])):
                 job = quant_resume.Job("a"*32,["--quality","high","output","IQ2_S","test"])
                 job.state["quality_policy"] = guard.VERSION
+                if bounded:
+                    job.state["acceptance_policy"] = guard.ACCEPTANCE
                 if scale_case:
                     job.state["scale_kl_recipe"] = "ggml-scale-v1"
                 job.bind("output","IQ2_S","test","sig","tok",work,"alloc",None)
@@ -202,6 +210,9 @@ class MeasurementGuards(unittest.TestCase):
                     result = quant_selection.choose(*args,quality_mode="high")
                 if scale_case:
                     tuning.assert_called_once()
+                    if bounded:
+                        self.assertTrue(result["plan_selection"]["candidates"][-1]["acceptance"]["relaxed"])
+                        self.assertTrue(result["same_bpw_comparison"]["initial"]["passed"])
                     accepted = scale_case[2]
                     self.assertEqual(result["scale_refinement"]["selected"], accepted)
                     self.assertEqual(target.read_bytes(), b"tune" if accepted else b"join")

@@ -350,18 +350,78 @@ function logRows(ui,w,rows,full) {
   const count=n.toLocaleString(ui.language)
   const state=full && log.anchor ? (log.anchor.i+1).toLocaleString(ui.language)+' / '+count : t('live')
   const label=full ? t(filters[log.filter])+'   '+t('lines',count) : t('events')
-  const lines=[inset(w,raised,split(w-4,title(label,soft),muted(full ? state+'    F '+t('filter') : '3  '+t('logs'))))]
-  const entries=full ? log.rows(w-21,rows-1) : rows>1 ? log.highlights.slice(-(rows-1)) : []
+  const compact=ui.tab===4 && w<58
+  const indent=compact?(w<44?0:7):17
+  const suffix=full?state+(compact?'':'    F '+t('filter')):'3  '+t('logs')
+  const lines=[inset(w,raised,split(w-4,title(label,soft),muted(suffix)))]
+  const entries=full ? log.rows(w-4-indent,rows-1) : rows>1 ? log.highlights.slice(-(rows-1)) : []
   const colors={INFO:blue,TRIAL:mint,TUI:gold,BEST:mint,STAGE:blue,SAVE:mint,GGML:faint,WARN:gold,ERROR:red,RAW:faint}
   for(const entry of entries) {
     const {tag,continuation}=entry
     const text=full ? entry.text : log.text(entry)
     const badge=['GGML','TUI'].includes(tag) ? tag : t(tag==='BEST'?'bestTag':tag.toLowerCase())
-    const prefix=continuation?pad(17):[muted(entry.time+'  '),fit(7,piece(badge,colors[tag]))]
+    const prefix=continuation?pad(indent):[compact?'':muted(entry.time+'  '),fit(Math.min(7,indent),piece(badge,colors[tag]))]
     lines.push(inset(w,bg,prefix,piece(text,['WARN','ERROR','GGML'].includes(tag)?colors[tag]:ink)))
   }
   if(!entries.length && rows>1) lines.push(inset(w,bg,muted(t(log.filter===2 && full?'emptyAlerts':'emptyEvents'))))
   return lines
+}
+
+function quantLogRows(ui,w,height){
+  if(height<3)return logRows(ui,w,height,true)
+  const t=ui.t, p=ui.tools.displayedProgress
+  const side=clamp(Math.round(w*.26),22,32)
+  const left=w-side-1
+  const logs=logRows(ui,left,height,true)
+  const {index,steps,status,overall}=p
+  const complete=status==='done' || status==='kept'
+  const active=status==='running'
+  const color=status==='failed'?red:status==='paused' || status==='kept'?gold:status==='ready'?faint:mint
+  const percent=n=>Number(n.toFixed(1))+'%'
+  const header=fit(side,' ',split(side-2,title(t('qpOverall')),title(percent(overall),color)))
+  const contents=[]
+  const inside=side-4
+  const statusKey={done:'qpDone',kept:'qpKept',failed:'qpFailed',ready:'qpReady',paused:'qpPaused'}
+  const step=t('qpStep',index+1,steps.length)
+  const detail=p.count || (active?t('qpCurrent'):t(statusKey[status]))
+  const spare=height-1-steps.length
+  if(spare>=2)contents.push(split(inside,muted(t('qpStages')),sub(active?step:t(statusKey[status]))))
+  if(spare>=4)contents.push(rule(inside))
+  // Keep the current step in view even in a short window.
+  const capacity=Math.min(steps.length,height-1-contents.length-(spare>=1?1:0))
+  const first=clamp(index-Math.floor(capacity/2),0,steps.length-capacity)
+  for(let i=first;i<first+capacity;i++){
+    const done=i<index || complete
+    const here=i===index && !complete && status!=='ready'
+    const mark=done?'✓':!here?'·':status==='failed'?'!':status==='paused'?'Ⅱ':'›'
+    const label=t(status==='kept' && i===index?'qpKept':'qp'+steps[i])
+    const number=String(i+1).padStart(2,'0')
+    const pct=here && spare<1?' '+percent(p.fraction*100):''
+    const lead=inside>=widthOf(label+pct)+5?[muted(number+' ')]:[]
+    const stage=[lead,title(mark+' ',done?mint:here?color:line),
+      piece(label,here?status==='failed'?red:gold:done?ink:faint,here)]
+    contents.push(split(inside,stage,title(pct,color)))
+  }
+  if(spare>=1){
+    if(spare>=3)contents.push(rule(inside))
+    const current=percent(p.fraction*100)
+    const text=complete?t(statusKey[status]):detail
+    const short=spare>=5 || widthOf(text)+widthOf(current)+1>inside?text.split(' · ')[0]:text
+    contents.push(split(inside,sub(short),title(' '+current,color)))
+    if(spare>=5 && active && p.count && p.phase==='Joint'){
+      const lion=p.count.split(' · ')[1]
+      if(lion)contents.push(split(inside,muted('Lion'),sub(lion)))
+    }
+  }
+  return Array.from({length:height},(_,i)=>{
+    const log=logs[i] || row(left,bg)
+    const fill=i===0?raised:panel
+    // A terminal cell has eight usable fill levels, from bottom to top.
+    const level=clamp(Math.round(8*((height-1)*overall/100-(height-1-i))),0,8)
+    const track=piece('░▁▂▃▄▅▆▇█'[level],level?color:line)
+    const right=i===0?header:fit(side,' ',fit(inside,contents[i-1]),' ',track,' ')
+    return row(w,log.fill,log.spans,piece('│',line, false,fill),right.map(s=>({...s,fill})))
+  })
 }
 function entryField(ui,w) {
   const chars=Array.from(ui.text)
@@ -502,7 +562,7 @@ function layout(ui,columns,rows) {
   const w=columns-1, height=rows-1
   if (w<58 || height<14) return null
   const nav=navigation(ui,w)
-  const top=[...masthead(ui,w,height),nav.line]
+  const top=[...masthead(ui,w,ui.tab===4 && height<24?19:height),nav.line]
   return {w,height,top,zones:nav.zones}
 }
 
@@ -524,32 +584,57 @@ function exportDialog(ui,w,height){
     lines.push(row(w,bg,pad(left),border,cells.map(s=>({...s,fill:s.fill||panel})),border))
   }
   const center=value=>line(pad(Math.floor((inner-size(parts(value)))/2)),value)
-  const steps=[]
-  if(quality==='high_plus')steps.push('qNextPlus')
-  steps.push(!mixed?'qNextFixed':quality==='fast'?'qNextFast':'qNextRco')
-  if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint','qNextScale')
-  if(mixed && quality==='balanced')steps.push('qNextBalanced')
-  steps.push('qNextSave')
   const roomy=height>=19
   edge('╭','╮')
-  line(split(inner,title('✓ '+t('qMeasured'),mint),title(format+' · '+t('qMode_'+quality),blue)))
-  line(sub(fileTail(output+'.gguf',inner)))
-  if(roomy)line()
-  line(title(t('qContinue')))
-  for(const [i,key] of steps.entries())line(title('0'+(i+1)+'  ',violet),piece(t(key),soft))
-  if(roomy)line()
-  const warning={fast:mixed?'qFastWarning':'qTimeWarning',balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]||'qTimeWarning'
-  line(chip('!',gold),title(' '+t(warning),gold))
-  const storage=t('qStorageWarning')
-  line(title(widthOf(storage)<=inner?storage:t('qStorageShort'),gold))
+  if(prompt.disk){
+    const d=prompt.disk
+    const needed=(Math.ceil((1+d.bytes/2**30)*100)/100).toFixed(2)
+    line(title(t('qNoSpace')+'  '+d.drive,gold))
+    line(piece(t(d.kind==='last'?'qDiskLast':'qDiskStep'),soft))
+    if(d.kind==='last')line(piece(t('qDiskRecord'),soft))
+    if(roomy)line()
+    line(sub(t('qDiskSize')+'   '+needed+' GiB'))
+    line(title(t('qDiskPath'),mint))
+    line(piece(fileTail(prompt.draft+'▏',inner),ink,true,raised))
+    if(prompt.error)line(title(t(prompt.error==='space'?'qDiskSpace':'qDiskError'),red))
+    else line()
+  }else if(prompt.start){
+    line(split(inner,title(t('qUltraTitle'),gold),title(t('qMode_high_plus')+' · '+prompt.percent+'%',blue)))
+    line(sub(fileTail(output+'.gguf',inner)))
+    line()
+    line(title(t('qUltraDisk'),gold))
+    line(title(t('qUltraTime'),gold))
+    line(title(t('qUltraDays'),gold))
+    if(roomy)line()
+    line(piece(t('qUltraData'),soft))
+    line()
+  }else{
+    const steps=[]
+    if(quality==='high_plus')steps.push('qNextPlus')
+    steps.push(!mixed?'qNextFixed':quality==='fast'?'qNextFast':'qNextRco')
+    if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint','qNextScale')
+    if(mixed && quality==='balanced')steps.push('qNextBalanced')
+    steps.push('qNextSave')
+    line(split(inner,title('✓ '+t('qMeasured'),mint),title(format+' · '+t('qMode_'+quality),blue)))
+    line(sub(fileTail(output+'.gguf',inner)))
+    if(roomy)line()
+    line(title(t('qContinue')))
+    for(const [i,key] of steps.entries())line(title('0'+(i+1)+'  ',violet),piece(t(key),soft))
+    if(roomy)line()
+    const warning={fast:mixed?'qFastWarning':'qTimeWarning',balanced:'qBalanceWarning',high:'qHighWarning',high_plus:'qUltraWarning'}[quality]||'qTimeWarning'
+    line(chip('!',gold),title(' '+t(warning),gold))
+    const storage=t('qStorageWarning')
+    line(title(widthOf(storage)<=inner?storage:t('qStorageShort'),gold))
+  }
 
   const button=(label,active)=>piece(' '+(active?'› ':'  ')+label+'  ',active?black:ink,true,active?mint:raised)
-  const start=button(t('qExport'),proceed), later=button(t('qLater'),!proceed)
+  const start=button(t(prompt.disk?'qDiskSave':prompt.start?'qUltraConfirm':'qExport'),proceed)
+  const later=button(t(prompt.start || prompt.disk?'qUltraCancel':'qLater'),!proceed)
   const gap=3, a=widthOf(start.text), b=widthOf(later.text)
   const offset=Math.floor((inner-a-b-gap)/2)
   const buttonRow=lines.length
   line(pad(offset),start,pad(gap),later)
-  center(sub(t('qNextKeys')))
+  center(sub(t(prompt.disk?'qDiskKeys':prompt.start?'qUltraKeys':'qNextKeys')))
   edge('╰','╯')
   const top=Math.floor((height-lines.length)/2)
   const x=left+3+offset+1
@@ -601,7 +686,7 @@ function toolRows(ui,w,space){
     if(plan){
       rows.push(inset(w,panel,title(num(plan.tokens)+' tokens  ·  '+num(plan.steps)+' Lion steps',blue)))
       if(space>=8)rows.push(inset(w,panel,sub('100% = 16,777,216 × 20 = 335,544,320 tokens')))
-      if(space>=9)rows.push(inset(w,panel,sub('FineWeb-Edu  ·  '+num(plan.windows)+' × 1,024 tokens')))
+      if(space>=9)rows.push(inset(w,panel,sub(num(plan.windows)+' × 1,024 tokens')))
     }else rows.push(inset(w,raised,title(t('qPlusRange'),red)))
     rows.push(inset(w,panel,piece(t('qPlusSource'),mint)))
     rows.push(inset(w,panel,piece(t('qPlusWarning'),gold)))
@@ -648,15 +733,30 @@ function toolRows(ui,w,space){
     if(space>=10)rows.push(row(w,bg))
     rows.push(inset(w,panel,chip('Y',red),title('  '+t('qRetire'),red)))
     rows.push(inset(w,panel,sub('     '+t('qGate'))))
+    if(rows.length<space)rows.push(inset(w,panel,sub('     '+t('qGateNmse'))))
     return rows
   }
-  if(space>=16)rows.push(row(w,bg))
+  if(q && tool.job && space<20){
+    const description=tool.jobOutput?fileTail(tool.jobOutput+'.gguf',Math.max(16,w-36)):t('qMeasure')
+    const tight=space<=tool.displayedProgress.steps.length+2
+    if(!tight || !tool.downloadStatus && !tool.confirming)
+      banner(t('qMode_'+tool.quality)+'  ·  '+description,time(nowSeconds(tool.since)))
+    if(tool.downloadStatus && !(tight && tool.confirming))rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
+    if(tool.confirming)rows.push(inset(w,raised,title(t('qCancel'),gold)))
+    if(space-rows.length>=12)rows.push(inset(w,bg,title(tool.detail,blue)))
+    return rows.concat(quantLogRows(ui,w,space-rows.length))
+  }
+  if(space>=(q?25:16))rows.push(row(w,bg))
   if(q){
     const p=tool.profile
+    const reserved=1+tool.displayedProgress.steps.length+(tool.confirming?1:0)+(tool.job?2:0)
+    const room=space-reserved
+    const controls=6+Number(!!p?.rco)+Number(!!tool.checkpoint && !tool.job)
+    if(tool.downloadStatus)rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
     const bpw=tool.job && tool.jobBpw!=null?tool.jobBpw:p?.bpw
     const target=bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : 'llama.cpp b12977'
     const filename=(tool.job && tool.jobOutput || tool.outputName())+'.gguf'
-    if(space>=8)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
+    if(room>controls+rows.length)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
     if(tool.checkpoint && !tool.job){
       const c=tool.checkpoint
       const mode=t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')
@@ -669,26 +769,27 @@ function toolRows(ui,w,space){
       const goal={fast:t('qFastTime'),balanced:t('qBalanceTime'),high:t('qHighTime')}[mode]
       line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
-    if(space>=15 && !tool.repair){
+    if(space>=15 && !tool.repair && room-rows.length>6){
       let choices=[], used=0
       for(const option of tool.formats){
         const name=' '+option.profile+' '
         if(used+widthOf(name)+1>w-4){
-          rows.push(inset(w,panel,choices));choices=[];used=0
+          if(room-rows.length>6)rows.push(inset(w,panel,choices))
+          choices=[];used=0
         }
         choices.push(option===p?chip(option.profile,gold):muted(name),' ')
         used+=widthOf(name)+1
       }
-      if(choices.length)rows.push(inset(w,panel,choices))
+      if(choices.length && room-rows.length>6)rows.push(inset(w,panel,choices))
     }
     line(2,t('qFilename'),tool.editing?tool.draft+'▏':filename,tool.editing?gold:ink)
     line(3,t('qRecords'),t(tool.repair?'qRebuild':'qMeasure')+'  ›'+(w>=84?'   ·   411 matrices':''),violet)
     line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
     line(5,t('qManual'),p?.bpwRange?p.bpwRange.map(formatBpw).join(' – ')+' bpw':t('qBpwFixed'),p?.bpwRange?gold:faint)
     const directory='quantization\\'+(p?.sub||'—')+'\\'
-    rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
-    if(tool.job || tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
-    if(rows.length<space-1){
+    if(rows.length<room)rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
+    if(rows.length<room && (tool.job || tool.detail))rows.push(inset(w,bg,title(tool.detail,blue)))
+    if(rows.length<room){
       const tokens={balanced:'262,144',high:'524,288'}[tool.quality]
       const hint=tool.repair?t('qRepairHint'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
         tokens?t('qMix')+' '+tokens+' tokens':tool.quality==='high_plus'?t('qPlusSource'):t('qCal')
@@ -711,7 +812,8 @@ function toolRows(ui,w,space){
     if(rows.length<space-1)rows.push(inset(w,bg,sub(t('chatHint'))))
   }
   if(tool.confirming)rows.push(inset(w,raised,title(t(q?'qCancel':'chatShutdown'),gold)))
-  if(space-rows.length>=4)rows.push(...logRows(ui,w,space-rows.length,true))
+  if(q && space-rows.length>=3)rows.push(...quantLogRows(ui,w,space-rows.length))
+  else if(space-rows.length>=4)rows.push(...logRows(ui,w,space-rows.length,true))
   return rows
 }
 
@@ -762,7 +864,8 @@ function frame(ui,{w,height,top},now) {
   }
   const all=[...top,...body].slice(0,height-1)
   while(all.length<height-1) all.push(row(w,bg))
-  const notice=ui.closing?t('quitStopping'):ui.issue && ui.tab<4?t(ui.issue):ui.notice
+  const notice=ui.closing?t('quitStopping'):ui.tools.lowDisk?t('qNoSpace')+'  '+ui.tools.lowDisk:ui.issue && ui.tab<4?t(ui.issue):
+    ui.tab!==4 && ui.tools.downloadStatus || ui.notice
   const hints=ui.tab>=3 || ready ? help : t('reading')
   const footer=notice ? [title(notice,gold),widthOf(notice+hints)+8<=w?sub('    '+hints):''] : sub(hints)
   all.push(inset(w,raised,footer))

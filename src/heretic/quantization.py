@@ -421,7 +421,10 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None, target_bpw=No
         if plan_dir.resolve() != plan_dir:
             raise ValueError("Invalid manual BPW cache directory.")
         plan_dir.mkdir(parents=True, exist_ok=True)
-    for tag in ((profile,) if profile in RCO else RCO):
+    from .quant_resume import progress
+    formats = (profile,) if profile in RCO else RCO
+    progress(phase="Alloc", done=0, total=len(formats))
+    for i, tag in enumerate(formats, 1):
         target = TARGETS[tag] if target_bpw is None else target_bpw
         plan = plan_dir / f"plan-{tag}.json"
         # Manual budgets live outside the shared plan set. A rescan invalidates them too.
@@ -429,6 +432,7 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None, target_bpw=No
                 or plan.stat().st_mtime_ns < (work / "sensitivity.json").stat().st_mtime_ns):
             print(f"RCO · {tag} · {target:g} bpw")
             allocate31.solve(tag, target, plan_dir=plan_dir)
+        progress(phase="Alloc", done=i, total=len(formats))
     print(f"GSQ · RCO OK · {plan_dir}")
     return plan_dir
 
@@ -496,15 +500,21 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     from .quant_policy import VERSION as evaluation_version, FAST_VERSION
     if job:
         from .quant_calibration import enable_for_new_job
-        enable_for_new_job(job, quality_mode, gsq_percent)
+        if profile != "GSQ":
+            enable_for_new_job(job, quality_mode, gsq_percent)
         allocator = allocator_signature()
         previous = job.state.get("identity", {}).get("allocator")
         legacy = _legacy_allocator(previous, allocator)
         if previous is None:
-            from .quant_guard import VERSION
+            from .quant_guard import VERSION, ACCEPTANCE
             from .quant_sampling import VERSION as sampling_version
-            job.state["rco_sampling"] = sampling_version
-            job.state["quality_policy"] = VERSION
+            if profile in RCO or prior:
+                job.state["acceptance_policy"] = ACCEPTANCE
+            if quality_mode == "fast":
+                job.state["fast_save"] = True
+            else:
+                job.state["rco_sampling"] = sampling_version
+                job.state["quality_policy"] = VERSION
             job.state["evaluation_policy"] = evaluation_version
         job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
                  previous if _compatible_allocator(previous, allocator) else allocator, prior["id"] if prior else None)
@@ -586,7 +596,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     if not target:
         if quality_mode != "fast":
             from .quant_measure import second_pass
-            second_pass(work, json.loads((work/"sensitivity.json").read_bytes()), quality_mode)
+            second_pass(work, json.loads((work/"sensitivity.json").read_bytes()), quality_mode, job)
         return
     import export31
     if plan_work != work:
@@ -605,9 +615,22 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                 return None
         else:
             from .quant_report import quality_report
-            with tmp.open("x+b") as file:
-                result = export31.write_candidate(file,profile,name)
+            from .quant_resume import progress
+            progress(phase="Encode", done=0, total=1)
+            if job and "fixed_candidate" in job.state:
+                result = dict(job.state["fixed_candidate"])
+                with tmp.open("rb") as file:
+                    if hashlib.file_digest(file, "sha256").hexdigest() != result["sha256"]:
+                        raise ValueError("Fixed-format GGUF checkpoint checksum mismatch")
+            else:
+                with tmp.open("w+b" if job else "x+b") as file:
+                    result = export31.write_candidate(file,profile,name)
+                    if job:
+                        result["sha256"] = job.seal(file)
+                        job.save("GGUF · evaluation", fixed_candidate=dict(result))
+            progress(phase="Verify", done=0, total=1)
             result["quality"] = quality_report(tmp)
+            progress(phase="Save", done=0, total=1)
         if Checkpoint(folder).signature != store.signature:
             raise ValueError("저장 중 입력 파일이 변경되었습니다.")
         if pair_info:
@@ -677,21 +700,35 @@ def listen_for_cancel():
         pending += data
         while b"\n" in pending:
             command, pending = pending.split(b"\n", 1)
-            if command.strip() == b"cancel":
+            if command.startswith(b"checkpoint "):
+                from .disk_guard import reply
+                reply(json.loads(command[11:]))
+            elif command.strip() == b"cancel":
                 state = sys.modules.get("heretic.quant_plus_state")
                 if not state or not state.defer_pause():
                     _thread.interrupt_main()
-                return
-        if len(pending) > 64:
+                # Only Ink may still need the pipe for an emergency save path.
+                if os.environ.get("HERETIC_INK_DISK") != "1":
+                    return
+        if len(pending) > 65536:
             return
 
 
 def main():
     from threading import Thread
+    from .disk_guard import watch, reply
 
-    Thread(target=listen_for_cancel, daemon=True, name="quant-cancel").start()
+    def commands():
+        try:
+            listen_for_cancel()
+        finally:
+            reply(None)
+    Thread(target=commands, daemon=True, name="quant-cancel").start()
     from .quant_resume import session
-    with lease(), session(sys.argv[1:]) as args:
+    def request(data):
+        print("HERETIC-DISK-PATH", json.dumps(data), flush=True)
+    picker = request if os.environ.get("HERETIC_INK_DISK") == "1" else None
+    with lease(), watch(lambda drive: print("HERETIC-DISK-LOW", drive, flush=True), picker), session(sys.argv[1:]) as args:
         _dispatch(args)
 
 

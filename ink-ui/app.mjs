@@ -25,7 +25,7 @@ function App() {
     }
     process.stdin.on('data',functionKeys)
     const stopMouse=watchMouse((x,y)=>{
-      if (ui.stopping || ui.closing) return
+      if ((ui.stopping && !ui.tools.exportPrompt?.disk) || ui.closing) return
       if(ui.tools.exportPrompt){
         const action=exportActionAt(ui,process.stdout.columns,process.stdout.rows,x,y)
         if(action){ui.tools.answerExport(action==='export'); refresh()}
@@ -54,6 +54,7 @@ function App() {
     refresh()
   })
   usePaste(text=>{
+    if(ui.tools.exportPrompt?.disk){ui.tools.input(text,{});refresh();return}
     if(ui.tools.exportPrompt)return
     if (ui.tab===4 && ui.tools.editing) {ui.tools.input(text,{});refresh();return}
     if (ui.editing && !ui.tab) {ui.edit(text,{}); refresh()}

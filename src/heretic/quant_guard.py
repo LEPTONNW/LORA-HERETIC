@@ -7,6 +7,13 @@ import math
 from collections import defaultdict
 
 VERSION = "guard-v1"
+# Stored independently of the measurement recipe. Never reinterpret a running
+# job or replay an earlier search under a new acceptance rule.
+ACCEPTANCE = "bounded-v1"
+LIMITS = dict(kl=.001, p95=.005, disagreement=.001)
+MIN_GAIN = .01
+JOINT_GAIN = .02
+EPS = 1e-12
 WEIGHTS = dict(kl=.45, p95=.15, disagreement=.30, hidden_nmse=.10)
 PROJECTIONS = (".self_attn.o_proj.weight", ".mlp.down_proj.weight")
 
@@ -25,12 +32,55 @@ def metrics_vector(quality, *, selection):
             math.fsum(values)/len(values))
 
 
-def rank(quality):
+def score_vector(values):
     # Bound unbounded errors. The answer disagreement rate is already in [0,1].
-    kl, tail, miss, drift = metrics_vector(quality, selection=True)
+    kl, tail, miss, drift = values
     score = (WEIGHTS["kl"] * kl/(1+kl) + WEIGHTS["p95"] * tail/(1+tail)
              + WEIGHTS["disagreement"] * miss + WEIGHTS["hidden_nmse"] * drift/(1+drift))
     return score, kl, tail, miss, drift
+
+
+def rank(quality):
+    return score_vector(metrics_vector(quality, selection=True))
+
+
+def bounded_check(candidate, reference):
+    """Both arguments contain the composite score followed by four errors."""
+    if any(len(v) != 5 or any(not math.isfinite(x) or x < 0 for x in v) or v[3] > 1
+           for v in (candidate, reference)):
+        raise ValueError("Invalid quality rank")
+    delta = {key: new-old for key, old, new in
+             zip(WEIGHTS, reference[1:], candidate[1:], strict=True)}
+    worse = [key for key, value in delta.items() if value > EPS]
+    reasons = [key for key, cap in LIMITS.items() if delta[key] > cap + EPS]
+    if delta["hidden_nmse"] > EPS:
+        reasons.append("hidden_nmse")
+    if candidate[0] >= reference[0]:
+        reasons.append("score")
+    # Top-1 here is a fraction. Never round to a whole allowed miss.
+    joint = "disagreement" in worse and ("kl" in worse or "p95" in worse)
+    minimum = JOINT_GAIN if joint else MIN_GAIN if any(k in LIMITS for k in worse) else 0.
+    gain = -delta["hidden_nmse"] / reference[-1] if reference[-1] else None
+    if minimum and (gain is None or gain + EPS < minimum):
+        reasons.append("nmse_gain")
+    return dict(passed=not reasons, reasons=reasons, regressions=worse, delta=delta,
+                nmse_gain=gain, required_gain=minimum, score_delta=candidate[0]-reference[0])
+
+
+def bounded_promotion(candidate, incumbent, initial):
+    if incumbent is None:
+        return dict(passed=True, relaxed=False, checks={})
+    checks = dict(incumbent=bounded_check(candidate, incumbent),
+                  initial=bounded_check(candidate, initial))
+    passed = all(c["passed"] for c in checks.values())
+    return dict(passed=passed, relaxed=passed and any(c["regressions"] for c in checks.values()),
+                checks=checks)
+
+
+def needs_initial_report(plan):
+    return any(row.get("acceptance", {}).get("relaxed")
+               or (row.get("promoted") and row.get("full_blocks", 0))
+               for row in plan["candidates"])
 
 
 def promotion(candidate, incumbent, *, strict):
@@ -46,7 +96,7 @@ def promotion(candidate, incumbent, *, strict):
     return candidate[0] < incumbent[0] and not regressions, regressions
 
 
-def report_gate(before, after):
+def report_gate(before, after, *, bounded=False):
     # Never use the report set for search or to pick between intermediate steps.
     for key in ("schema", "source_dtype", "evaluation", "input_set", "token_ids_sha256"):
         if not before.get(key) or before[key] != after[key]:
@@ -55,12 +105,16 @@ def report_gate(before, after):
             or before["metrics"]["positions"] != after["metrics"]["positions"]):
         raise ValueError("Different report layout")
     old, new = (metrics_vector(q, selection=False) for q in (before, after))
+    if bounded:
+        check = bounded_check(score_vector(new), score_vector(old))
+        return dict(previous=dict(zip(WEIGHTS, old)), candidate=dict(zip(WEIGHTS, new)),
+                    policy=ACCEPTANCE, **check)
     regressions = [k for k,a,b in zip(WEIGHTS, old, new) if b > a + 1e-9]
     return dict(previous=dict(zip(WEIGHTS, old)), candidate=dict(zip(WEIGHTS, new)),
                 regressions=regressions, passed=not regressions)
 
 
-def compare_files(result, identity, items, *, remeasure=None):
+def compare_files(result, identity, items, *, remeasure=None, bounded=False):
     """Only compare cataloged GGUFs for the same merged weights and actual payload."""
     checks = []
     for item, path, meta in items:
@@ -80,7 +134,7 @@ def compare_files(result, identity, items, *, remeasure=None):
         if legacy:
             previous = remeasure(item, path)
         try:
-            check = report_gate(previous, result["quality"])
+            check = report_gate(previous, result["quality"], bounded=bounded)
             if legacy:
                 check.update(remeasured=True, token_ids_sha256=previous["token_ids_sha256"])
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
@@ -94,17 +148,26 @@ def publish_allowed(result, job, work, *, separate, remeasure=None):
     from .quantization import models
     from .quant_resume import _json
 
-    gate = compare_files(result, job.state["identity"], models(), remeasure=remeasure)
+    bounded = job.state.get("acceptance_policy") == ACCEPTANCE
+    gate = compare_files(result, job.state["identity"], models(), remeasure=remeasure, bounded=bounded)
+    if bounded:
+        plan = result["plan_selection"]
+        if needs_initial_report(plan):
+            # Use held-out answers only once the winning bytes are sealed.
+            gate["initial"] = report_gate(plan["initial_report"], result["quality"], bounded=True)
+            gate["passed"] &= gate["initial"]["passed"]
     gate["separate"] = separate
     result["same_bpw_comparison"] = gate
-    if gate["checked"]:
+    if gate["checked"] or "initial" in gate:
         log = work / f"quality-{job.key}.json"
         if log.resolve() != log:
             raise ValueError("Invalid quality report path")
-        _json(log, dict(guard=VERSION, quality=gate, selection=result["plan_selection"]))
-        print(f"GGUF · 동일 BPW 완성본 {len(gate['checked'])}개 비교 · {log}", flush=True)
+        _json(log, dict(guard=ACCEPTANCE if bounded else VERSION,
+                        quality=gate, selection=result["plan_selection"]))
+        print(f"GGUF · 독립 평가 · 동일 BPW 완성본 {len(gate['checked'])}개"
+              f"{' + 최초 후보' if 'initial' in gate else ''} · {log}", flush=True)
         if not gate["passed"]:
-            print("GGUF · 기존 완성본 유지 · " + ("요청한 별도 파일 저장" if separate else "품질 하락으로 저장 생략"), flush=True)
+            print("GGUF · 독립 평가 기준 미충족 · " + ("요청한 별도 파일 저장" if separate else "기존 파일 유지, 저장 생략"), flush=True)
     return separate or gate["passed"]
 
 

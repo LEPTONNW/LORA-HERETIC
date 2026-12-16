@@ -36,7 +36,22 @@ def _json(path, obj):
 
 
 def _resumable(args):
-    return args[:1] == ["--quality"] and args[1:2] in (["balanced"], ["high"], ["high_plus"])
+    if len(args) < 3:
+        return False
+    if args[0] == "--quality":
+        return args[1] in ("fast", "balanced", "high", "high_plus")
+    return not args[0].startswith("--") or args[0] in (
+        "--measure-quality", "--bpw", "--fresh-measurements", "--replace-approved", "--save-separate")
+
+
+def _quality(args):
+    return args[1] if args[0] in ("--quality", "--measure-quality") else "fast"
+
+
+def progress(**data):
+    """Send small UI-only updates without changing the checkpoint format."""
+    if os.environ.get("HERETIC_INK_PROGRESS") == "1":
+        print("HERETIC-QUANT " + json.dumps(data, separators=(",", ":")), flush=True)
 
 
 def pending():
@@ -67,6 +82,14 @@ class Job:
             self.state = dict(version=VERSION, args=args, elapsed=0., slot=None, stage="setup")
         else:
             self.state = json.loads(self.path("state.json").read_bytes())
+            if "external_state" in self.state:
+                from .disk_guard import payload
+                pointer = self.state
+                self.state = {"external_slots": {"state.json":pointer["external_state"]}}
+                data = payload(self, self.path("state.json")).read_bytes()
+                if hashlib.sha256(data).hexdigest() != pointer["sha256"]:
+                    raise ValueError("External checkpoint checksum mismatch")
+                self.state = json.loads(data)
             if self.state["version"] != VERSION or self.state["stage"] == "done":
                 raise ValueError("Incompatible or finished checkpoint")
         self.start = time.monotonic() - self.state["elapsed"]
@@ -75,20 +98,33 @@ class Job:
         return _path(self.folder, name)
 
     def save(self, stage=None, **values):
+        from . import disk_guard
         self.state.update(values)
         if stage:
             self.state["stage"] = stage
         self.state["elapsed"] = time.monotonic()-self.start
-        _json(self.path("state.json"), self.state)
+        path = self.path("state.json")
+        try:
+            _json(path, self.state)
+        except OSError as exc:
+            if not disk_guard.disk_full(exc):
+                raise
+            disk_guard.signal_full(path)
+            data = json.dumps(self.state, ensure_ascii=False, allow_nan=False).encode()
+            external = disk_guard.alternate(len(data), "state.json", lambda p: _json(p, self.state))
+            if not external:
+                raise
+            _json(path, dict(external_state=str(external), sha256=hashlib.sha256(external.read_bytes()).hexdigest()))
         if "identity" in self.state:
             title = self.state["identity"]
             args = self.state["args"]
             plus = args[:3] == ["--quality", "high_plus", "--gsq-percent"]
             _json(self.path("card.json"), dict(id=self.key, updated=time.time(),
-                  quality=args[1], gsq_percent=int(args[3]) if plus else None,
+                  quality=_quality(args), gsq_percent=int(args[3]) if plus else None,
                   name=title["name"], profile=title["profile"], source=title["source"],
                   replace="--replace-approved" in self.state["args"], status=self.state["stage"],
                   elapsed=int(self.state["elapsed"])))
+        disk_guard.committed()
 
     def bind(self, source, profile, name, signature, tokenizer, work, allocator, prior):
         identity = dict(source=source, profile=profile, name=name, signature=signature,
@@ -98,6 +134,11 @@ class Job:
         if "identity" not in self.state:
             self.folder.mkdir(parents=True, exist_ok=False)
         self.save(identity=identity)
+        progress(status=self.state["stage"], progress=dict(
+            scale=bool(self.state.get("scale_kl_recipe")),
+            second=bool(self.state.get("quality_policy")) and _quality(self.state["args"]) != "fast",
+            repair=bool(prior),
+            lionSteps=(self.state.get("gsq_plus") or {}).get("steps")))
 
     def open(self, stack, slot, *, keep=False):
         if slot not in ("a", "b"):
@@ -150,9 +191,20 @@ def session(args):
     try:
         try:
             yield args
+            from .disk_guard import stopped
+            if stopped():
+                raise KeyboardInterrupt
         except SystemExit as exc:
             if job and exc.code == 3:
                 job.finish()
+            raise
+        except BaseException as exc:
+            from . import disk_guard
+            if job and (disk_guard.stopped() or disk_guard.disk_full(exc)):
+                disk_guard.signal_full(job.folder)
+                # Never serialize a half-edited in-memory plan over a sealed slot.
+                # This small record references the worker's local data files.
+                disk_guard.backup(job.path("state.json"), "state.json")
             raise
         else:
             if job and "identity" in job.state:
@@ -163,7 +215,8 @@ def session(args):
 
 def encoder_progress(file, plan, tuning):
     """Continue only the current, uncommitted candidate. The incumbent stays immutable."""
-    if active is None or not getattr(tuning, "resume_encoder", False):
+    if active is None or not (getattr(tuning, "resume_encoder", False)
+                              or (active.state.get("fast_save") and "encoding" in active.state)):
         return None
     digest = hashlib.sha256(json.dumps(plan["plan"], sort_keys=True).encode()).hexdigest()
     key = [active.state["encoding"], digest]

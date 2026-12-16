@@ -16,6 +16,7 @@ HOME = ROOT / "cache" / "quant-resume"
 VERSION = 1
 active = None
 FILES = ("lion0.bin", "lion1.bin", "a.part", "b.part", "stream0.bin", "stream1.bin", "options.bin", "encoder.json", "publish.part", "publish.partial.json")
+FILES += ("scale-teacher.bin", "scale0.bin", "scale1.bin")
 
 
 def _path(folder, name):

@@ -578,7 +578,7 @@ test('measurement popup lists only applicable steps and maps localized mouse tar
         }
         assert.ok(text.includes(ui.t(columns>=79?'qStorageWarning':'qStorageShort')))
         assert.equal(text.includes(ui.t('qNextPlus')),quality==='high_plus')
-        for(const key of ['qNextKl','qNextJoint'])assert.equal(text.includes(ui.t(key)),quality.startsWith('high'))
+        for(const key of ['qNextKl','qNextJoint','qNextScale'])assert.equal(text.includes(ui.t(key)),quality.startsWith('high'))
         assert.equal(text.includes(ui.t('qNextBalanced')),quality==='balanced')
         assert.ok(text.includes(tool.outputName()+'.gguf'))
         const y=lines.findIndex(s=>s.includes(ui.t('qLater')) && s.includes(ui.t('qExport')))

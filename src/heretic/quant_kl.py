@@ -177,11 +177,17 @@ def _logits(hidden, head, cap):
 
 
 @torch.no_grad()
-def _distribution(hidden, head, cap, chunk=8192):
+def _distribution(hidden, head, cap, chunk=8192, *, capture=None):
     """One FP32 buffer per distribution. Normalize complete rows with bounded scratch."""
     logits = hidden.new_empty((len(hidden), len(head)), dtype=torch.float32)
     for dst, w in zip(logits.split(chunk, 1), head.split(chunk), strict=True):
         dst.copy_(_logits(hidden, w, cap))
+    if capture is not None:
+        capture(logits)
+    return normalize_logits(logits)
+
+
+def normalize_logits(logits):
     for rows in logits.split(64):
         rows.copy_(rows.log_softmax(-1))
     return logits
@@ -226,6 +232,9 @@ class ModelKL:
     chat_positions: list | None = None
     adaptive: bool = False
     safe: bool = False
+    teacher_cache: object = None
+    defer_teacher: bool = False
+    capture: object = None
 
     @torch.no_grad()
     def __post_init__(self):
@@ -236,13 +245,14 @@ class ModelKL:
         cfg._attn_implementation = "eager"
         self.cfg, self.device, self.dtype = cfg, torch.device(d.dev), d.bf
         self.keys = {key: i for i, key in enumerate(self.alternatives)}
-        self.first = min(int(k.split(".layers.")[1].split(".")[0]) for k in self.keys)
+        self.first = min((int(k.split(".layers.")[1].split(".")[0]) for k in self.keys), default=0)
         self.rope = Gemma4TextRotaryEmbedding(cfg, device=d.dev)
         self.norm = Gemma4RMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps).to(d.dev,d.bf)
         self.norm.weight.copy_(d.read(d.pre+"norm.weight"))
         self.norm.requires_grad_(False)
         self.cap = cfg.final_logit_softcapping
-        self.source_head, self.head = self.reader.pair(d.pre+"embed_tokens.weight",60,measure=False)
+        self.source_head, self.head = self.reader.pair(d.pre+"embed_tokens.weight",60,measure=False,
+                                                        student_only=self.defer_teacher)
         self.info = dict(vocabulary=self.head.shape[0], kl_direction="source || gguf", unit="nats")
         if self.training is None:
             data = d.load_file(d.work/"calibration_ids.safetensors", device="cpu")
@@ -256,6 +266,7 @@ class ModelKL:
     @torch.no_grad()
     def prepare_batch(self, indices):
         self.ref = None  # Release the previous full-vocabulary distribution before rebuilding it.
+        self.capture = self.teacher_cache.writer(indices) if self.teacher_cache else None
         inputs = [torch.as_tensor(a[indices], dtype=torch.long, device=self.device) for a in self.training]
         if self.adaptive and self.prefetch_ok():
             from .quant_pipeline import recoverable, release
@@ -274,7 +285,7 @@ class ModelKL:
         return dict(windows=indices, tokens=inputs[0].numel(), positions=int(self.used.sum()))
 
     @torch.no_grad()
-    def _reference(self, ids, pos, seg, *, prefetch=False):
+    def prepare_inputs(self, ids, pos, seg):
         cfg = self.cfg
         if ids.shape[1] > cfg.sliding_window or cfg.num_kv_shared_layers:
             raise ValueError("Unsupported KL context")
@@ -293,6 +304,15 @@ class ModelKL:
         scale = torch.tensor(cfg.hidden_size**.5, dtype=self.dtype)
         cpu_ids = ids.cpu()
         self.x = (self.head[cpu_ids]*scale).to(self.device)
+        return cpu_ids, scale
+
+    @torch.no_grad()
+    def _reference(self, ids, pos, seg, *, prefetch=False):
+        if self.source_head is None:
+            import dense31 as d
+            self.source_head = d.read(d.pre+"embed_tokens.weight", "cpu")
+        cpu_ids, scale = self.prepare_inputs(ids, pos, seg)
+        cfg = self.cfg
         x = (self.source_head[cpu_ids]*scale).to(self.device)
         if prefetch:
             from .quant_pipeline import Transfers
@@ -319,7 +339,7 @@ class ModelKL:
 
     def _finish_reference(self, x):
         x = self.norm(x[self.used])
-        self.ref = _distribution(x, self.source_head, self.cap)
+        self.ref = _distribution(x, self.source_head, self.cap, capture=self.capture)
 
     def prefetch_ok(self):
         from .quant_sampling import GIB, device_room, host_room
@@ -366,7 +386,7 @@ class ModelKL:
             endpoints[local] = (j,base,other)
         return state,endpoints
 
-    def _load_layer(self, i, gates=None, *, teacher=False, prepared=None, choice=None):
+    def _load_layer(self, i, gates=None, *, teacher=False, prepared=None, choice=None, gains=None):
         from capture_dense31 import Gemma4TextDecoderLayer, KVSharingDict
         from dense31 import bf
         backward = torch.is_grad_enabled() and gates is not None
@@ -377,6 +397,13 @@ class ModelKL:
                                        teacher=teacher, backward=backward)
         shared,endpoints = prepared
         state,overrides = shared.copy(),{}
+        if gains is not None:
+            if endpoints:
+                raise ValueError("Scale refinement requires a fixed GGUF plan")
+            for name, gain in gains.items():
+                weight = state[name]
+                blocks = weight.reshape(*gain.shape, -1)
+                overrides[name] = (blocks * gain[..., None]).reshape_as(weight).to(bf)
         with torch.device("meta"):
             block = Gemma4TextDecoderLayer(self.cfg, i)
         for local,(j,base,other) in endpoints.items():
@@ -613,6 +640,9 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
             model = (ModelKL(reader, options, job.kl_data, schedule["position_stride"],
                              schedule.get("chat_positions"))
                      if schedule else ModelKL(reader, options))
+            if schedule and job.state.get("scale_kl_recipe"):
+                from .quant_teacher import TeacherCache
+                model.teacher_cache = TeacherCache(job, schedule, model.cfg.vocab_size)
             if dynamic:
                 model.adaptive = True
                 model.safe = any(r.get("retry") for r in history())

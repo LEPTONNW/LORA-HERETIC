@@ -538,7 +538,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))
     if job and any(job.state.get(stage + "_recipe") and not job.state.get(stage + "_finished")
-                   for stage in ("joint", "kl")):
+                   for stage in ("joint", "kl", "scale_kl")):
         from .quant_calibration import prepare as prepare_calibration
         prepare_calibration(job, folder, quality_mode)
     print(f"{source} · {profile} · {store.signature[:12]}")

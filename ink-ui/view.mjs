@@ -527,7 +527,7 @@ function exportDialog(ui,w,height){
   const steps=[]
   if(quality==='high_plus')steps.push('qNextPlus')
   steps.push(!mixed?'qNextFixed':quality==='fast'?'qNextFast':'qNextRco')
-  if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint')
+  if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint','qNextScale')
   if(mixed && quality==='balanced')steps.push('qNextBalanced')
   steps.push('qNextSave')
   const roomy=height>=19

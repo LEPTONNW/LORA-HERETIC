@@ -6,6 +6,7 @@ import ctypes as C
 import hashlib
 import math
 import re
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
 import numpy as np
@@ -50,7 +51,7 @@ class _Weights:
                                        4 if fmt == "NVFP4" else 32,
                                        bpw=8 * int(t.n_bytes) / int(t.n_elements)))
 
-    def pair(self, key, layer, *, rows=None, measure=True):
+    def pair(self, key, layer, *, rows=None, measure=True, student_only=False):
         """Read contiguous complete GGML rows, including per-tensor NVFP4 scales."""
         import dense31 as d
 
@@ -75,17 +76,21 @@ class _Weights:
             decode = getattr(self.native, 'dequantize_row_' + suffix)
             decode.argtypes = (C.c_void_p, C.c_void_p, C.c_int64)
             decode.restype = None
-        ref = torch.empty(count, device=self.device, dtype=torch.bfloat16)
-        cmp = torch.empty_like(ref)
-        with entry.reader() as f:
-            f.seek(entry.offset + start*2)
+        if student_only and measure:
+            raise ValueError("Measuring weights requires the source tensor")
+        cmp = torch.empty(count, device=self.device, dtype=torch.bfloat16)
+        ref = None if student_only else torch.empty_like(cmp)
+        with (nullcontext() if student_only else entry.reader()) as f:
+            if f is not None:
+                f.seek(entry.offset + start*2)
             for i in range(0, count, 2**22):
                 length = min(2**22, count-i)
-                buf = bytearray(f.read(length*2))
-                if len(buf) != length*2:
-                    raise EOFError(key)
-                x = torch.frombuffer(buf, dtype=torch.bfloat16).to(self.device)
-                ref[i:i+length].copy_(x)
+                if f is not None:
+                    buf = bytearray(f.read(length*2))
+                    if len(buf) != length*2:
+                        raise EOFError(key)
+                    x = torch.frombuffer(buf, dtype=torch.bfloat16).to(self.device)
+                    ref[i:i+length].copy_(x)
                 data = int(tensor.data.ctypes.data) + (start+i)//block*size
                 values = np.empty(length, dtype=np.float32)
                 if kind.name == 'F32':
@@ -102,7 +107,7 @@ class _Weights:
                                              (xf-y).square().sum())).double()
         if measure:
             self.sums[layer, 3] += count
-        return ref.view(shape), cmp.view(shape)
+        return (None if student_only else ref.view(shape)), cmp.view(shape)
 
     def begin(self):
         self.acc = torch.zeros(3, device=self.device, dtype=torch.float64)

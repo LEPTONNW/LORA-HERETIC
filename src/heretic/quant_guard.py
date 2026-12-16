@@ -132,8 +132,12 @@ def compare_files(result, identity, items, *, remeasure=None, bounded=False):
             if hashlib.file_digest(f, "sha256").hexdigest() != meta["sha256"]:
                 raise ValueError(f"기존 GGUF 해시 불일치 · {path.name}")
         previous = meta.get("quality") or {}
-        legacy = (remeasure is not None and previous.get("input_set") == "quality_data31.REPORT"
-                  and previous.get("sequences") == 24)
+        from .quant_bench_data import VERSION as benchmark_version
+        legacy = remeasure is not None and (
+            (previous.get("input_set") == "quality_data31.REPORT" and previous.get("sequences") == 24)
+            or (result["quality"].get("input_set") == benchmark_version+".REPORT"
+                and previous.get("input_set") == "quant_examples.aligned-v1.REPORT"
+                and previous.get("sequences") == 128))
         if legacy:
             previous = remeasure(item, path)
         try:

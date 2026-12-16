@@ -21,6 +21,19 @@ function session(){
   return ui
 }
 
+test('full prompt evaluation keeps the vocabulary pass in progress after layer 60',()=>{
+  const p=new QuantProgress({quality:'fast',mixed:false})
+  p.observe('GGUF KL · layer 60/60 · 128k + 128k · selection NMSE 0.15')
+  assert.equal(p.phase,'Verify')
+  assert.ok(p.fraction<1)
+  const fraction=p.fraction
+  p.observe('Bench · GGUF · logits 131,072/262,144')
+  assert.equal(p.count,'logits 50%')
+  assert.ok(p.fraction>fraction && p.fraction<1)
+  p.observe('Bench · GGUF · logits 262,144/262,144')
+  assert.equal(p.fraction,1)
+})
+
 test('quantization timeline follows actual phases, ignores nested counters and remains monotonic',()=>{
   const p=new QuantProgress({quality:'high',mixed:true})
   assert.deepEqual(p.steps,['Cal','Scan','Alloc','Second','Search','Kl','Joint','Scale','Save'])

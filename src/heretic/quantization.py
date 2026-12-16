@@ -215,7 +215,7 @@ def retain_tokenizer(source):
     return key
 
 
-def work_dir(signature):
+def _base_work(signature):
     h = hashlib.sha256(signature.encode())
     from .quant_policy import FAST_VERSION
     h.update(("gsq31/public-1024/" + FAST_VERSION).encode())
@@ -241,17 +241,37 @@ def work_dir(signature):
     return CACHE / key
 
 
-def _capture_work(signature, job):
+def _large_work(base):
+    return CACHE / hashlib.sha256(("sensitivity-4000-v1/" + base.name).encode()).hexdigest()
+
+
+def work_dir(signature):
+    base = _base_work(signature)
+    large = _large_work(base)
+    # Keep the last completed measurement usable after an interrupted new scan.
+    if (large/"sensitivity.json").is_file() or not (base/"sensitivity.json").is_file():
+        return large
+    return base
+
+
+def _capture_work(signature, job, *, fresh=False):
     """Keep existing 64/65/1024-window jobs on the recipe and cache they started with."""
     from .quant_policy import FAST_VERSION, FIRST_ADAPTIVE
-    current = work_dir(signature)
+    current = _base_work(signature)
+    large = _large_work(current)
     state = job.state if job else {}
     saved = state.get("identity")
     if not saved:
+        chosen = large if fresh else work_dir(signature)
         if job:
-            state["capture_windows"] = 1024
+            state["capture_windows"] = 4000 if chosen == large else 1024
             state["fast_version"] = FAST_VERSION
-        return current, False
+        return chosen, False
+    if state.get("capture_windows") == 4000:
+        if (saved.get("work") != large.name or saved.get("signature") != signature
+                or state.get("fast_version") != FAST_VERSION):
+            raise ValueError("Unknown 4,096,000-token sensitivity checkpoint")
+        return large, False
     if "fast_version" in state:
         if state["fast_version"] not in (FIRST_ADAPTIVE, FAST_VERSION) or state.get("capture_windows") != 1024:
             raise ValueError("Unknown Fast checkpoint recipe.")
@@ -298,7 +318,8 @@ _WIDE = "d3649bf57b8a80a5cf9b69480bcb13a397988c81b8d9ede47f680f1bf170a878"
 _PREVIOUS_TIED = "3c9f4a867eceda28cab14e366a8fb2df5344c511deaccaa1953728f5f41a0d6b"
 _ALIGNED_TIED = "52457f8e6e2cca1f807d2203aa6de8cf9c5a641992c5191a86e4ec9d4e33026d"
 _FAST_TIED = "638d75ccceb76f5fb1224d8eb33cac19b60e9d46c0d3ace809a435c57412098e"
-_TIED = "79e79d743cb9fe35c5d1d3bc0db8063b0321366c98c029c522df7a344e3c748c"
+_BASE_TIED = "79e79d743cb9fe35c5d1d3bc0db8063b0321366c98c029c522df7a344e3c748c"
+_TIED = "2d98d00619062578c2e6777ad6dfcaf72fbae5cad3371236e717e211d16e565b"
 
 
 def _legacy_allocator(saved, current):
@@ -310,7 +331,7 @@ def _compatible_allocator(saved, current):
     return (saved == current or _legacy_allocator(saved, current)
             or (saved == _FIRST_GROUPED and current in (_GUARDED, _WIDE, _TIED))
             or (saved == _GUARDED and current in (_WIDE, _TIED))
-            or (saved in (_WIDE, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED) and current == _TIED))
+            or (saved in (_WIDE, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED, _BASE_TIED) and current == _TIED))
 
 
 def current_plan(path, profile, *, target_bpw=None):
@@ -392,11 +413,20 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None, target_bpw=No
 
     def capture():
         print("GSQ · calibration 0/61", flush=True)
+        if expanded:
+            from .quant_capture import capture_large
+            return capture_large(job)
         import capture_dense31
         capture_dense31.main()
 
     signature = os.environ["HERETIC_GSQ_SIGNATURE"]
+    expanded = job.state.get("capture_windows") == 4000 if job else work == _large_work(_base_work(signature))
+    if expanded:
+        print("GSQ · 4,096,000 tokens · 4,000 × 1,024 · FineWeb-Edu / FineWeb2 / Stack-Edu", flush=True)
     ensure_capture(work, signature, capture)
+    if expanded:
+        from .quant_capture import check_capture
+        check_capture(work, job)
     import iq31
 
     # The high-quality checkpoint retains the original arguments on resume.
@@ -498,7 +528,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     if (len(text) != 832 or any(e.dtype != "BF16" for e in text)
             or cfg.get("model_type") != "gemma4" or cfg["text_config"]["num_hidden_layers"] != 60):
         raise ValueError("Gemma 4 31B Dense의 병합된 BF16 safetensors가 필요합니다.")
-    work, legacy_window = _capture_work(store.signature, job)
+    work, legacy_window = _capture_work(store.signature, job, fresh=fresh)
     if work.resolve() != work:
         raise ValueError("Invalid calibration cache directory")
     legacy = False
@@ -527,6 +557,12 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                 job.state["rco_sampling"] = sampling_version
                 job.state["quality_policy"] = VERSION
             job.state["evaluation_policy"] = evaluation_version
+            if profile != "GSQ":
+                from .quant_bench_data import VERSION as benchmark_version
+                job.state["benchmark_recipe"] = benchmark_version
+                if profile == "IQ2_S" and not refining and target_bpw in (None, 2.75):
+                    from .quant_depth import RECIPE as depth_recipe
+                    job.state["depth_recipe"] = depth_recipe
         job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
                  previous if _compatible_allocator(previous, allocator) else allocator, prior["id"] if prior else None)
         if legacy:
@@ -544,17 +580,20 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
             if src == staged:
                 staged.rename(target)
             return _publish_manifest(target, job.path("publish.partial.json"), result, recovering=True)
+        if "benchmark_recipe" in job.state:
+            from .quant_bench import bind as bind_benchmark
+            bind_benchmark(job, folder)
     work.mkdir(parents=True, exist_ok=True)
     plus = None
     if gsq_percent is not None:
         from .quant_plus import prepare
         plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
-                      HERETIC_GSQ_WIDE="1" if not job or job.state["capture_windows"]==1024 else "0",
+                      HERETIC_GSQ_WIDE="1" if not job or job.state["capture_windows"] in (1024,4000) else "0",
                       HERETIC_GSQ_ALIGNED="1" if not job or job.state.get("evaluation_policy") == evaluation_version else "0",
                       HERETIC_GSQ_ADAPTIVE="1" if not job or "fast_version" in job.state else "0",
                       HERETIC_GSQ_FAST_COMPARE="1" if not job or job.state.get("fast_version") == FAST_VERSION else "0",
-                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous not in (allocator, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED) else "0",
+                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous not in (allocator, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED, _BASE_TIED) else "0",
                       HERETIC_GSQ_LEGACY_65="1" if legacy_window else "0",
                       HERETIC_GSQ_SIGNATURE=store.signature)
     sys.path.insert(0, str(TOOLS))
@@ -600,7 +639,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         previous_path, previous = resolve_model(prior["id"])
         if previous != prior:
             raise ValueError("승인한 기존 GGUF 정보가 변경되었습니다.")
-        print("GGUF · 기존 파일을 동일 답변 기준으로 측정 중", flush=True)
+        print("GGUF · 기존 파일을 동일 평가 세트로 측정 중", flush=True)
         baseline = quality_report(previous_path,label="previous",reference=reference)
         reuse = not fresh and (work/"sensitivity.json").is_file()
         calibrate(work, scan_only=True, fresh=fresh)

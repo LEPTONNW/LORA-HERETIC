@@ -72,7 +72,7 @@ class CaptureRetentionTests(TestCase):
             current, legacy = q._capture_work(self.signature, fresh)
             self.assertFalse(legacy)
             self.assertNotEqual(current, self.old)
-            self.assertEqual(fresh.state["capture_windows"], 1024)
+            self.assertEqual(fresh.state["capture_windows"], 4000)
             self.assertEqual(q._capture_work(self.signature, None), (current, False))
             self.assertEqual(q._capture_work(self.signature, previous), (self.old, True))
             self.assertEqual(previous.state["capture_windows"], 65)

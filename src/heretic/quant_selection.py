@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Choose an encoded plan on development answers, then gate replacement on separate answers."""
+"""Choose an encoded plan on the selection split, then gate replacement on the report split."""
 from __future__ import annotations
 
 import copy
@@ -35,7 +35,7 @@ def report_snapshot(quality):
 
 
 def comparable(old, new):
-    """Both passes must contain valid scores on the exact same answer mask."""
+    """Both passes must contain valid scores on the same token positions."""
     if (old["schema"] != 2 or not old["token_ids_sha256"]
             or any(old[key] != new[key] for key in summary(old) if key != "metrics")):
         return False
@@ -173,6 +173,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     from .quant_policy import aligned, VERSION as evaluation_policy
     from . import quant_gemma as gemma
     from . import quant_fast as fast
+    from . import quant_depth as depth
     guarded = bool(job and job.state.get("quality_policy") == VERSION)
     modern = aligned()
     bounded = bool(job and job.state.get("acceptance_policy") == ACCEPTANCE)
@@ -203,6 +204,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                           report_metrics=quality["metrics"], report_by_group=quality["by_group"],
                           report_mean_hidden_nmse=math.fsum(
                               layer["hidden_state_nmse"] for layer in quality["layers"]) / len(quality["layers"]))
+            if "benchmark" in quality:
+                record.update(report_input_set=quality["input_set"],
+                              report_token_ids_sha256=quality["token_ids_sha256"],
+                              report_sequences=quality["sequences"], report_input_tokens=quality["input_tokens"],
+                              report_tool_call_body=quality["tool_call_body"],
+                              report_long_context_8192_plus=quality["long_context_8192_plus"])
             if regressions and not bounded:
                 print(f"GGUF · {record['tag']} · 기존 후보 유지 · 악화 {', '.join(regressions)}", flush=True)
         return passed
@@ -216,6 +223,18 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     plan = json.loads(plan_file.read_bytes()) if mixed else None
     wide = bool(plan and plan.get("iq_formats"))
     dual = bool(plan and plan.get("embedding_policy") == gemma.policy())
+    use_depth = bool(dual and job and job.state.get("depth_recipe") == depth.RECIPE)
+    if use_depth:
+        from .quant_groups import partition
+        if profile != "IQ2_S" or plan["target"] != 2.75 or not fast.compare_fast():
+            raise ValueError("Wrong IQ2_S depth recipe")
+        _, edits = partition([dict(name=k, layer=int(k.split(".")[3]) if k != gemma.HEAD else 60)
+                              for k in plan["plan"]], d.cfg, getattr(d,"pair_info",None))
+        if job.state.get("depth_edited", edits["edited"]) != edits["edited"]:
+            raise ValueError("Changed ARA projections on resume")
+        job.state["depth_edited"] = edits["edited"]
+        plan = dict(plan, depth_edited=edits["edited"])
+    extra_tags = fast.EXTRA + (depth.TAGS if use_depth else ())
     plans = [("balanced" if mixed else "fixed",plan)]
     if mixed and "alternative" in plan:
         plans.append(("development",plan["alternative"]))
@@ -344,7 +363,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 plans = ()
             if search and state.get("search_finished"):
                 plans = ()
-                search.fast_extras = sum(r["tag"] in fast.EXTRA for r in records)
+                search.fast_extras = sum(r["tag"] in extra_tags for r in records)
                 search.runs = state["runs"]
                 search.done = state["stop"]
                 if balanced or guarded:
@@ -358,9 +377,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             if balanced or guarded:
                 search.prepare_layout(layout["plan"])
             if guarded:
-                if "projection_floors" in state and state["projection_floors"] != search.floors:
+                floor_key = "control_floors" if use_depth and search.raw else "projection_floors"
+                if floor_key in state and state[floor_key] != search.floors:
                     raise ValueError("Projection protection settings changed")
-                state["projection_floors"] = search.floors
+                state[floor_key] = search.floors
                 if options and options[0][3].startswith("fast_") and not search.raw:
                     search.reencode = set(search.schedule)
             if job and replayed < len(records):
@@ -383,7 +403,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             limit = search.config["proposals"] if search else (
                 len(gemma.HEADS) + int(gemma.adaptive()) if dual else len(plans))
             if dual and fast.compare_fast():
-                limit += len(fast.EXTRA)
+                limit += len(extra_tags)
             index = len(search.history) + 1 if search else len(records) + 1
             step = "control" if control else f"{index}/{limit}"
             print(f"GGUF · {quality_mode} · {tag} · {step}",flush=True)
@@ -446,6 +466,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                 actual_bpw=result["actual_bpw"],types=result["types"]))
             elapsed = time.monotonic()-begin
             records[-1].update(seconds=round(elapsed,3), eligible=not control)
+            if use_depth and "depth_stats" in layout:
+                records[-1].update(depth_bpw=layout["depth_stats"],
+                                   depth_floors=layout["projection_floors"])
             if dual:
                 records[-1]["embedding_type"] = layout["embedding_type"]
                 if gemma.adaptive() and (not search or search.raw):
@@ -465,7 +488,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             promoted = not control and consider(
                 records[-1], quality, rank, options[0][0] if options else None,
                 seed=(not search or search.raw) and records[-1].get("embedding_imatrix", True)
-                     and tag not in fast.EXTRA)
+                     and tag not in extra_tags)
             if search:
                 from .quant_search import fingerprint
                 records[-1].update(plan_sha256=fingerprint(layout), proxy=layout["objective"],
@@ -694,7 +717,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         result["plan_selection"] = dict(selected=tag,candidates=records,target_bpw=result["target_bpw"],
                                          order=["kl_asc","top1_desc","mean_hidden_nmse_asc"])
         if modern:
-            result["plan_selection"]["evaluation_policy"] = evaluation_policy
+            result["plan_selection"]["evaluation_policy"] = result["quality"].get(
+                "benchmark", {}).get("version", evaluation_policy)
         if bounded:
             result["plan_selection"].update(acceptance_policy=ACCEPTANCE, limits=LIMITS,
                                             min_nmse_gain=MIN_GAIN, joint_nmse_gain=JOINT_GAIN,
@@ -721,6 +745,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     raise ValueError("Refinement changed the winning Fast embedding.")
                 result["embedding_imatrix"] = best_fast["embedding_imatrix"]
                 result["plan_selection"]["fast_winner"] = best_fast["tag"]
+                if use_depth:
+                    result["plan_selection"]["depth_recipe"] = depth.RECIPE
+                    if "depth_floors" in best_fast:
+                        from .quant_budget import WIDE_ORDER
+                        result["iq_formats"] = list(WIDE_ORDER)
+                        result["projection_floors"] = best_fast["depth_floors"]
             else:
                 result["plan_selection"]["fast_winner"] = next(
                     r["tag"] for r in records[:2] if r["embedding_type"] == result["embedding_type"])
@@ -738,7 +768,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         def remeasure(item, path):
             if baseline is not None and prior and prior["id"] == item["id"]:
                 return baseline
-            print(f"GGUF · 기존 24문항 결과를 새 평가 기준으로 재측정 · {path.name}", flush=True)
+            print(f"GGUF · 기존 결과를 새 평가 기준으로 재측정 · {path.name}", flush=True)
             return quality_report(path, label="previous", reference=reference)
 
         # High+ shares the high optimizer. Preserve its actual publication mode.
@@ -765,6 +795,11 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 last = prior.get("repair", {}).get("comparison", {})
                 original = (last["original"] if last.get("policy") == ACCEPTANCE
                             and last.get("accepted") is True else before)
+                if original.get("input_set") != before["input_set"]:
+                    # The original GGUF may already have been retired. Never compare
+                    # its old answer-only aggregate against a full-prompt score.
+                    original = before
+                    result["repair"]["comparison_baseline"] = "remeasured_previous"
                 comparison = replacement_check(original, before, after)
             meets_gate = ((comparison["passed"] if bounded else improved(before, after))
                           and result.get("same_bpw_comparison", {}).get("passed", True))

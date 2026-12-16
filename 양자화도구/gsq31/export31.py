@@ -232,7 +232,7 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
     return audit
 
 
-def inspect(path, profile, *, target_bpw=None, existing_plan=None):
+def inspect(path, profile, *, target_bpw=None, existing_plan=None, decoder_floors=None):
     reader = gguf.GGUFReader(path)
     if profile in ("IQ2_S", "IQ2_S_M"):
         # Older IQ2_S exports predate the IQ2_S_M split. Only admit a missing
@@ -278,7 +278,7 @@ def inspect(path, profile, *, target_bpw=None, existing_plan=None):
     elif profile in WIDE_PROFILES and os.environ.get("HERETIC_GSQ_WIDE") == "1":
         expected = TARGETS[profile] if target_bpw is None else target_bpw
         if gemma.enabled(profile, expected):
-            gemma.validate(profile, names, gguf=True)
+            gemma.validate(profile, names, gguf=True, floors=decoder_floors)
         else:
             check_wide_plan(names, gguf=True)
     matrix_bpw = 8*matrices/MATRIXSIZE
@@ -306,7 +306,10 @@ def write_candidate(file, profile, name, *, plan=None, reuse=None, target_bpw=No
         write_base(stream,library(),file,profile,progress=report,export_name=name)
     file.flush()
     os.fsync(file.fileno())
-    result = inspect(file,profile,target_bpw=target_bpw)
+    from heretic.quant_depth import depth_grid
+    floors = (plan or {}).get("projection_floors")
+    result = inspect(file,profile,target_bpw=target_bpw,
+                     decoder_floors=floors if depth_grid(profile, floors) else None)
     if compare_fast() and (not tuning or tuning.raw):
         result["fast_encoder"] = {k:v for k,v in audit.items() if "native_rows" in v}
     return result

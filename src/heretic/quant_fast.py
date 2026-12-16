@@ -6,6 +6,7 @@ import ctypes
 import math
 
 from . import quant_gemma as gemma
+from . import quant_depth as depth
 from .quant_policy import compare_fast
 
 
@@ -67,6 +68,28 @@ def plans(plan, winner, rows=None, solve=None):
             break
         else:
             print(f"GGUF · {tag} · 동일 배정 생략", flush=True)
+    if "depth_edited" not in plan:
+        return
+    # Both extra proposals use the same winning head, independent of report scores.
+    for n, tag in enumerate(depth.TAGS, 1):
+        floors, targets = depth.proposal(rows, plan["projection_floors"], drift,
+                                        set(plan["depth_edited"]), wide=n==2)
+        search = dict(records=rows, weights=[1.]*len(rows), expired=lambda: False,
+                      steps=0, round_no=len(EXTRA)+n, embedding_type=head,
+                      projection_floors=floors, depth_target=targets)
+        candidate = solve(plan["profile"], plan["target"], search=search)["initial"]
+        key = tuple(sorted(candidate["plan"].items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        if candidate["bytes"] != seed["bytes"] or candidate["plan"][gemma.HEAD] != head:
+            raise ValueError("Depth proposal changed the byte budget or shared embedding")
+        stats = depth.summary(candidate["matrix_bytes"], rows)
+        print(f"GGUF · {tag} · MLP bpw " +
+              " / ".join(f"{stats[f'mlp_q{i}']:.3f}" for i in range(1,5)) +
+              f" · K {stats['attn_k']:.3f} · O {stats['attn_output']:.3f}",flush=True)
+        yield tag, dict(candidate, fast_variant=tag, embedding_imatrix=weighted,
+                        depth_stats=stats, origin=depth.RECIPE)
 
 
 def native_rows(w, h, kind):

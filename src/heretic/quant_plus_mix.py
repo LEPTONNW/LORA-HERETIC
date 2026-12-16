@@ -133,16 +133,16 @@ def _collect_source(client, tokenizer, source, pools, checkpoint):
                 return
 
 
-def prepare_mix(folder, cache, tokenizer_id, budget, job):
+def collect_mix(folder, cache, tokenizer_id, windows, label):
     from functools import partial
-    order = schedule(budget.windows)
+    order = schedule(windows)
     counts = Counter(order)
     topics = Counter("code" if label in sources.CODE else label for label in order)
     key = dict(recipe=MIX_RECIPE, tokenizer=tokenizer_id, length=LENGTH)
     web = dict(key, name="FineWeb-Edu", dataset=DATASET, revision=REVISION,
                shard=SHARD, license="ODC-By", seed=cal.SEED, topics="keyword heuristic")
     origin = [web]
-    print(f"GSQ+ · {budget.percent}% · {budget.windows:,} windows · " +
+    print(f"{label} · {windows:,} windows · " +
           " · ".join(f"{k} {n}" for k,n in topics.items()), flush=True)
     tok = Tokenizer.from_file(str(folder/"tokenizer.json"))
     tok.no_padding()
@@ -164,6 +164,12 @@ def prepare_mix(folder, cache, tokenizer_id, budget, job):
         cursors[label] += 1
     if len({hashlib.sha256(row).digest() for row in ids}) != len(ids):
         raise ValueError("Duplicate GSQ+ windows across calibration sources.")
+    return ids, tok, order, key, origin, topics, counts
+
+
+def prepare_mix(folder, cache, tokenizer_id, budget, job):
+    ids, _, _, key, origin, topics, counts = collect_mix(
+        folder, cache, tokenizer_id, budget.windows, f"GSQ+ · {budget.percent}%")
     info = dict(key, percent=budget.percent, tokens=budget.tokens, steps=budget.steps,
                 windows=budget.windows, cohort_windows=COHORT, tokens_per_window=LENGTH,
                 reference_tokens=FULL, calibration_tokens=ids.size, passes=budget.tokens/ids.size,

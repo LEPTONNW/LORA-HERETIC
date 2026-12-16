@@ -35,6 +35,43 @@ class SourceTests(TestCase):
         with self.assertRaisesRegex(ValueError, "digest"):
             qs._decode_blob(packed, dict(sample,blob_id="0"*40))
 
+    def test_sparse_java_scan_continues_after_32_groups_and_reuses_complete_cache(self):
+        # The first 32 row groups supply only 23 usable documents.
+        from types import SimpleNamespace
+        source = dict(next(s for s in qs._sources() if s["name"] == "Java"), count=32)
+        visited = []
+        def group(index, **kwargs):
+            visited.append(index)
+            sample = dict(language="Java", license_type="permissive", detected_licenses=["MIT"],
+                          score=3., src_encoding="UTF-8", length_bytes=5000, path="/Example.java",
+                          repo_name=f"repo{index}", blob_id=f"{index:040x}")
+            if 23 <= index < 32:
+                sample["license_type"] = "unknown"
+            return SimpleNamespace(to_pylist=lambda: [sample])
+
+        tok = Tokens()
+        tok.decode = lambda *a, **kw: "call();\n"*16
+        def tokens(tokenizer, text):
+            return [int(text)]*qs.LENGTH
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch("pyarrow.parquet.ParquetFile") as reader,
+              patch.object(qs, "_tokens", side_effect=tokens),
+              patch.object(qs, "_blob", side_effect=lambda _, r: str(int(r["blob_id"],16))) as blob):
+            table = reader.return_value.__enter__.return_value
+            table.num_row_groups = 4091
+            table.read_row_group.side_effect = group
+            root = Path(tmp).resolve()
+            ids, info = qs._cached(source, None, root, tok, "test")
+            self.assertEqual(visited, list(range(41)))
+            self.assertEqual(ids.shape, (32, 1024))
+            self.assertEqual([r["group"] for r in info["documents"]], list(range(23))+list(range(32,41)))
+            self.assertEqual(blob.call_count, 32)
+            cached, _ = qs._cached(source, None, root, tok, "test")
+            np.testing.assert_array_equal(cached, ids)
+            reader.assert_called_once()
+            self.assertEqual(reader.call_args.args[0].limit, cal.LIMIT)
+
     def test_expanded_data_strata_and_cache(self):
         web = {}
         indices = iter(range(1, 1000))

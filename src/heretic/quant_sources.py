@@ -55,7 +55,8 @@ def _groups(client, source, columns, limit):
             if source.get("proportional"):
                 limit = table.num_row_groups
                 shard.limit = shard.size + 2**20
-            for i in range(source.get("start_group", 0), min(limit, table.num_row_groups)):
+            stop = table.num_row_groups if limit is None else min(limit, table.num_row_groups)
+            for i in range(source.get("start_group", 0), stop):
                 group = table.read_row_group(i, columns=columns, use_threads=False)
                 yield i, group.to_pylist()
 
@@ -148,7 +149,13 @@ def _code(client, source, tokenizer):
     seen = {r["blob_id"] for r in source.get("previous", ())}
     tried = 0
     language = CODE[source["name"]][3]
-    for group, rows in _groups(client, source, None, 32):
+    # A sparse language may need more than 32 row groups for 32 windows.
+    # Stream in the original order until the caller has its quota. The range
+    # byte limit and the separate blob request budget still bound downloads.
+    for group, rows in _groups(client, source, None, None):
+        if group and group % 32 == 0 and not source.get("proportional"):
+            print(f"GSQ · {language} · {len(repos)}/{source['count']} windows · "
+                  f"scanning beyond row group {group}", flush=True)
         eligible = [(i, r) for i, r in enumerate(rows) if _allowed(r, language)]
         for index, row in sorted(eligible, key=lambda item: -item[1]["score"]):
             if row["repo_name"] in repos or row["blob_id"] in seen:

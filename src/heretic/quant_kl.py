@@ -235,6 +235,7 @@ class ModelKL:
     teacher_cache: object = None
     defer_teacher: bool = False
     capture: object = None
+    projection_observer: object = None
 
     @torch.no_grad()
     def __post_init__(self):
@@ -251,8 +252,12 @@ class ModelKL:
         self.norm.weight.copy_(d.read(d.pre+"norm.weight"))
         self.norm.requires_grad_(False)
         self.cap = cfg.final_logit_softcapping
-        self.source_head, self.head = self.reader.pair(d.pre+"embed_tokens.weight",60,measure=False,
-                                                        student_only=self.defer_teacher)
+        if self.defer_teacher and hasattr(self.reader, "paged_head"):
+            self.source_head = None
+            self.head = self.reader.paged_head(d.pre+"embed_tokens.weight", False)
+        else:
+            self.source_head, self.head = self.reader.pair(d.pre+"embed_tokens.weight",60,measure=False,
+                                                            student_only=self.defer_teacher)
         self.info = dict(vocabulary=self.head.shape[0], kl_direction="source || gguf", unit="nats")
         if self.training is None:
             data = d.load_file(d.work/"calibration_ids.safetensors", device="cpu")
@@ -310,7 +315,9 @@ class ModelKL:
     def _reference(self, ids, pos, seg, *, prefetch=False):
         if self.source_head is None:
             import dense31 as d
-            self.source_head = d.read(d.pre+"embed_tokens.weight", "cpu")
+            key = d.pre+"embed_tokens.weight"
+            self.source_head = (self.reader.paged_head(key, True) if hasattr(self.reader, "paged_head")
+                                else d.read(key, "cpu"))
         cpu_ids, scale = self.prepare_inputs(ids, pos, seg)
         cfg = self.cfg
         x = (self.source_head[cpu_ids]*scale).to(self.device)
@@ -363,6 +370,14 @@ class ModelKL:
         from .quant_repair import _unpack
 
         def decode(data, kind, shape):
+            if hasattr(self.reader, "paged_head") and not upload and len(shape) == 2:
+                # Avoid an entire FP32 matrix plus its BF16 copy in host memory.
+                out = torch.empty(shape, dtype=d.bf, device=self.device)
+                for start in range(0, shape[0], 256):
+                    dst = out[start:start+256]
+                    raw = data.reshape(shape[0], -1)[start:start+len(dst)]
+                    dst.copy_(_unpack(raw, kind, tuple(dst.shape), 1., device="cpu"))
+                return out
             value = _unpack(data, kind, shape, 1., device="cpu").to(d.bf)
             return upload(value) if upload else value.to(self.device)
 
@@ -370,7 +385,11 @@ class ModelKL:
         for local, key in d.paths(i).items():
             shape = d.hdr[key]["shape"]
             if teacher or len(shape) != 2:
-                state[local] = upload(d.read(key,"cpu")) if upload and self.device.type=="cuda" else d.read(key)
+                if teacher and hasattr(self.reader, "mapped"):
+                    value = self.reader.mapped(key)
+                    state[local] = upload(value) if upload else value.to(self.device)
+                else:
+                    state[local] = upload(d.read(key,"cpu")) if upload and self.device.type=="cuda" else d.read(key)
                 continue
             t = self.reader.tensors[self.reader.names[key]]
             if t.n_elements != math.prod(shape):
@@ -414,6 +433,8 @@ class ModelKL:
                 state[local] = other if choice[j] else base
         block.load_state_dict(state, strict=True, assign=True)
         block.eval().requires_grad_(False)
+        if self.projection_observer is not None:
+            self.projection_observer(i, block)
         angles = self.angles[self.cfg.layer_types[i]]
 
         def apply(x, span):

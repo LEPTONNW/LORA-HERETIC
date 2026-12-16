@@ -385,7 +385,7 @@ test('manual bpw accepts decimal keys only within the active profile and leaves 
 
 test('manual replacement waits for Y and binds approval to the reviewed bpw and filename',()=>{
   const ui=session(), tool=ui.tools, calls=[]
-  const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/Q4/Model.gguf',receipt:'receipt'})
+  const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/Q4/Model.gguf',receipt:'receipt',quality_mode:'fast'})
   tool.quant=(...args)=>calls.push(args)
   ui.setTab(4)
   tool.sourcePath=file.folder
@@ -406,6 +406,32 @@ test('manual replacement waits for Y and binds approval to the reviewed bpw and 
   }
   tool.input('y',{})
   assert.deepEqual(calls,[[false,{...tool.approval,mode:'replace'}]])
+})
+
+test('different and legacy presets can only save a sibling GGUF',async()=>{
+  for(const old of ['legacy','fast','balanced','high_plus','refine',undefined]){
+    const ui=session(), tool=ui.tools, calls=[]
+    const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/Q4/Model.gguf',
+      receipt:'receipt',quality_mode:old})
+    tool.selectedQuality='high'
+    tool.launchQuant=args=>{calls.push(args);return launcher()}
+    tool.confirmRepair(file)
+    for(const language of languages){
+      ui.t=translator(language)
+      const text=Screen({ui,columns:148,rows:36}).props.children
+        .map(row=>row.props.data.spans.map(s=>s.text).join('')).join('\n')
+      assert.ok(text.includes(ui.t('qSeparateOnly')))
+      assert.ok(!text.includes(ui.t('qRetire')))
+    }
+    tool.input('Y',{})
+    assert.equal(calls.length,0)
+    tool.input('S',{})
+    await Promise.resolve()
+    assert.deepEqual(calls[0].slice(0,3),['--quality','high','--save-separate'])
+    assert.match(calls[0].at(-1),/-HQ$/)
+    tool.job.emit('close',0)
+    assert.equal(tool.sourcePath,file.folder)
+  }
 })
 
 test('S saves a new GGUF for both preset and manual budgets without requesting replacement',async()=>{
@@ -524,7 +550,7 @@ test('tab 5 quality preset is localized and reaches export only for mixed profil
   tool.qIndex=1
   tool.input('',{downArrow:true})
   assert.equal(tool.qIndex,tool.qualityRow)
-  for(const [quality,key] of [['balanced','rightArrow'],['high','return'],['high_plus','rightArrow'],['fast','rightArrow'],['high_plus','leftArrow'],['high','leftArrow']]){
+  for(const [quality,key] of [['balanced','rightArrow'],['high','return'],['high_plus','rightArrow'],['refine','rightArrow'],['fast','rightArrow'],['refine','leftArrow'],['high_plus','leftArrow'],['high','leftArrow']]){
     tool.input('',{[key]:true})
     assert.equal(tool.quality,quality)
     for(const language of languages){
@@ -548,6 +574,61 @@ test('tab 5 quality preset is localized and reaches export only for mixed profil
   assert.ok(!tool.quantRows.includes(tool.qualityRow))
   await tool.quant(false)
   assert.ok(!calls[2].includes('--quality'))
+  tool.job.emit('close',0)
+})
+
+test('refinement locks the selected GGUF, hides rescan and BPW and always saves separately',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  const file={...ui.stats.ggufs[0],folder:'quantization/Q4/Model.gguf',source:'output',receipt:'1'.repeat(64),
+    bpw:4.85,lastScores:{kl:.328,top1:88.5,nmse:.07}}
+  ui.stats.ggufs=[file,{...file,id:'2'.repeat(32),folder:'quantization/Q4/B.gguf',source:'models'}]
+  ui.setTab(4)
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  tool.qIndex=tool.qualityRow
+  tool.selectedQuality='high_plus'
+  tool.input('',{rightArrow:true})
+  assert.equal(tool.quality,'refine')
+  assert.equal(tool.source,file)
+  assert.equal(tool.sources.length,1)
+  assert.equal(tool.outputName(),'Model-ffffffff-Refine')
+  assert.deepEqual(tool.quantRows,[0,1,6,2,4])
+  const screen=()=>Screen({ui,columns:130,rows:36}).props.children
+    .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+  tool.qIndex=4
+  for(const lang of languages){
+    ui.t=translator(lang)
+    assert.ok(screen().includes(ui.t('qMode_refine')))
+    assert.ok(screen().includes('0.32800'))
+    tool.input('',{return:true})
+    assert.equal(tool.confirming,'refine')
+    assert.ok(screen().includes(ui.t('qRefineSafe')))
+    tool.input('',{escape:true})
+  }
+  tool.input('',{return:true})
+  file.receipt='a'.repeat(64)
+  tool.input('',{return:true})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(calls.length,0)
+  tool.input('',{return:true})
+  tool.input('',{return:true})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(calls,[['--quality','refine',file.id,file.receipt,tool.outputName()]])
+  const p=tool.progress
+  assert.deepEqual(p.steps,['Prep','Refine','Verify','Save'])
+  p.observe('baseline KL · layer 30/60')
+  assert.equal(p.phase,'Prep')
+  p.observe('HERETIC-QUANT {"phase":"Refine","done":4,"total":32}')
+  p.observe('round-1-scale KL · layer 30/60')
+  assert.equal(p.phase,'Refine')
+  tool.job.emit('close',3)
+  assert.equal(tool.jobStatus,'qKept')
+  const saved={id:'b'.repeat(32),quality:'refine',name:tool.outputName(),prior:file.id,source:'output',
+    status:'refine 12/32',profile:file.profile,replace:false}
+  ui.stats.quantResume=[saved]
+  await tool.resume(saved)
+  assert.deepEqual(calls[1],['--resume',saved.id])
+  assert.equal(tool.progress.count,'12/32')
+  assert.equal(tool.source,file)
   tool.job.emit('close',0)
 })
 
@@ -649,6 +730,70 @@ test('measurement menu defaults to reuse, cancels safely and resets only the cho
   await Promise.resolve()
   assert.deepEqual(calls[2],['--quality','high','output','Q4_K_M','Trial-096-HQ'])
   tool.job.emit('close',0)
+})
+
+test('Ultra resume skips the compute warning only for a final save decision',async()=>{
+  for(const save_only of [false,true]){
+    const ui=session(), tool=ui.tools
+    const saved={id:'d'.repeat(32),quality:'high_plus',gsq_percent:10,source:'output',profile:'Q4_K_M',
+      name:'Test-Ultra',replace:false,status:'save decision',save_only}
+    ui.stats.quantResume=[saved]
+    tool.launchQuant=()=>launcher()
+    await tool.resume(saved)
+    if(!save_only){
+      assert.ok(tool.exportPrompt?.start)
+      assert.ok(!tool.job)
+      await tool.answerExport(true)
+    }
+    assert.ok(tool.job)
+    tool.job.emit('close',130)
+  }
+})
+
+test('rejected GGUFs require an explicit answer in every locale, even on the log tab',async()=>{
+  for(const terminal of [true,false]){
+    const ui=session(), tool=ui.tools
+    ui.setTab(2)
+    tool.launchQuant=()=>launcher()
+    tool.runQuant(['--quality','high','output','Q4_K_M','Test-HQ'],'Q4_K_M',null,null,false)
+    const child=tool.job, id='e'.repeat(32)
+    const message={id,stage:'block_joint',output:'Test-block_joint-HQ',kl:.3349695,matches:1169,positions:1344,terminal}
+    const ask=()=>child.stdout.write('HERETIC-SAVE '+JSON.stringify(message)+'\n')
+    ask()
+    assert.equal(tool.exportPrompt.proceed,null)
+    const key=(c='',k={})=>ui.input(c,k,()=>assert.fail('unexpected exit'))
+    key('',{return:true})
+    assert.equal(child.stdin.read(),null)
+    for(const lang of languages){
+      ui.t=translator(lang)
+      for(const [columns,rows] of [[59,15],[90,21]]){
+        const lines=Screen({ui,columns,rows}).props.children.map(r=>r.props.data.spans.map(s=>s.text).join(''))
+        const text=lines.join('\n')
+        for(const label of ['qSaveGate','qStageJoint','qSaveAsk','qSaveProtect',
+                            terminal?'qSaveNoFinal':'qSaveNoStage','qSaveGateKeys'])
+          assert.ok(text.includes(ui.t(label)),lang+' '+columns+' '+label)
+        assert.ok(text.includes('1169/1344') && text.includes('0.3349695'))
+        const y=lines.findIndex(s=>s.includes(ui.t('qSaveYes')) && s.includes(ui.t('qSaveNo')))
+        assert.ok(y>=0)
+        for(const [label,expected] of [['qSaveYes','export'],['qSaveNo','later']]){
+          const x=widthOf(lines[y].slice(0,lines[y].indexOf(ui.t(label))))+1
+          assert.equal(exportActionAt(ui,columns,rows,x,y+1),expected)
+        }
+      }
+    }
+    key('',{leftArrow:true})
+    key('',{return:true})
+    assert.equal(child.stdin.read().toString(),'save-answer '+id+' yes\n')
+    ask()
+    key('N')
+    assert.equal(child.stdin.read().toString(),'save-answer '+id+' no\n')
+    ask()
+    key('',{escape:true})
+    assert.equal(child.stdin.read().toString(),'save-answer '+id+' later\n')
+    child.emit('close',130)
+    assert.equal(tool.exportPrompt,null)
+    assert.equal(tool.jobStatus,'qSaveDeferred')
+  }
 })
 
 async function completedScan(quality='high',profile='Q4_K_M',code=0){

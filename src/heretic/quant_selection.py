@@ -138,8 +138,9 @@ def _publish_bytes(candidate, path, profile, result):
             advance(len(chunk))
         output.flush()
         os.fsync(output.fileno())
+    verify = {"existing_plan": result["plan"]} if "refinement" in result else {}
     if (path.stat().st_size != size or
-            export31.inspect(path, profile, target_bpw=result["target_bpw"])["plan"] != result["plan"]):
+            export31.inspect(path, profile, target_bpw=result["target_bpw"], **verify)["plan"] != result["plan"]):
         raise ValueError("GGUF publication mismatch")
     print("GGUF · 저장한 파일 SHA-256 대조 중",flush=True)
     check = hashlib.sha256()
@@ -168,6 +169,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     balanced = quality_mode == "balanced"
     from .quant_guard import (VERSION, WEIGHTS, ACCEPTANCE, LIMITS, MIN_GAIN, JOINT_GAIN,
                               publish_allowed, promotion, bounded_promotion)
+    from .quant_decision import stage_offer, commit_stage
     from .quant_policy import aligned, VERSION as evaluation_policy
     from . import quant_gemma as gemma
     from . import quant_fast as fast
@@ -517,6 +519,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 begin = time.monotonic()
                 layout, overrides, step_report = refine_kl(winner, search, result, job)
                 step_report.update(parent=tag)
+                offer = None
                 if layout:
                     slot = job.other() if job else None
                     handle = (job.open(stack, slot) if job else
@@ -555,13 +558,16 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                         if job:
                             state.update(slot=slot, tag=tag, digest=job.seal(winner))
                     else:
+                        offer = stage_offer(job, "actual_kl", handle,
+                                            dict(result, kl_optimization=step_report), quality,
+                                            records, candidate=candidate)
                         handle.close()
                     search.overrides = {}
                 del overrides
                 result["kl_optimization"] = step_report
                 if job:
-                    job.save("joint", kl_finished=True, records=copy.deepcopy(records),
-                             winner=copy.deepcopy(result))
+                    commit_stage(job, "joint", offer, kl_finished=True,
+                                 records=copy.deepcopy(records), winner=copy.deepcopy(result))
 
             # The KL winner is sealed and self-contained. The next phase
             # needs room for two residual checkpoints, not the option bank.
@@ -595,6 +601,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             os.fsync(scratch.fileno())
             report.update(parent=tag, selected=False)
             result["block_refinement"] = report
+            offer = None
             if any(layer["accepted"] for layer in report["layers"]):
                 quality = quality_report(scratch, label="block_joint", reference=reference)
                 if search.groups:
@@ -618,15 +625,17 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     winner, tag = scratch, "block_joint"
                     result["quality"] = quality
                     report["selected"] = True
+                else:
+                    offer = stage_offer(job, "block_joint", scratch, result, quality, records)
             if not report["selected"]:
                 scratch.close()
             print(f"GSQ · joint selection · {tag}", flush=True)
             if job:
                 if report["selected"]:
                     state.update(slot=job.other(), tag=tag, digest=job.seal(winner))
-                job.save("scale KL" if scale_stage else "publish",
-                         joint_finished=True, records=copy.deepcopy(records),
-                         winner=copy.deepcopy(result))
+                commit_stage(job, "scale KL" if scale_stage else "publish", offer,
+                             joint_finished=True, records=copy.deepcopy(records),
+                             winner=copy.deepcopy(result))
         if scale_stage:
             from .quant_scale import refine_scales
             # Never change the sealed post-joint winner. Only the other
@@ -660,16 +669,18 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 row.update(promoted=False, reason="no selection KL improvement")
             report.update(parent=tag, selected=passed)
             result["scale_refinement"] = report
+            offer = None
             if passed:
                 winner.close()
                 winner, tag = scratch, "scale_kl"
                 result["quality"] = quality
                 state.update(slot=slot, tag=tag, digest=job.seal(winner))
             else:
+                offer = stage_offer(job, "scale_kl", scratch, result, quality, records)
                 scratch.close()
             print(f"GGUF · scale KL · selected {tag}", flush=True)
-            job.save("publish", scale_kl_finished=True, records=copy.deepcopy(records),
-                     winner=copy.deepcopy(result))
+            commit_stage(job, "publish", offer, scale_kl_finished=True,
+                         records=copy.deepcopy(records), winner=copy.deepcopy(result))
         if search and search.groups:
             info = result["rco_groups"]
             info["measured_bytes"] = verify_payload(result["quality"], info["budgets"], search.groups)
@@ -730,9 +741,18 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             print(f"GGUF · 기존 24문항 결과를 새 평가 기준으로 재측정 · {path.name}", flush=True)
             return quality_report(path, label="previous", reference=reference)
 
-        allowed = not (guarded or bounded) or publish_allowed(
-            result, job, work, separate=bool(repair and repair["save_mode"] == "separate"),
-            remeasure=remeasure if modern else None)
+        # High+ shares the high optimizer. Preserve its actual publication mode.
+        mode_name = "high_plus" if plus is not None else quality_mode
+        result["quality_mode"] = mode_name
+        if repair:
+            if prior.get("quality_mode") != mode_name:
+                repair["save_mode"] = "separate"
+            result["repair"]["save_mode"] = repair["save_mode"]
+        # A new filename is already collision-checked. Quality gates control
+        # retirement of an existing GGUF, not the creation of a new export.
+        if guarded or bounded:
+            publish_allowed(result, job, work, separate=not repair or repair["save_mode"] == "separate",
+                            remeasure=remeasure if modern else None)
         if repair:
             snapshot = report_snapshot if bounded else summary
             before, after = snapshot(baseline), snapshot(result["quality"])
@@ -762,13 +782,11 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             print(f"GGUF · KL {a['kl_divergence']:.6f} → {b['kl_divergence']:.6f} · "
                   f"top-1 {a['top1_matches']} → {b['top1_matches']} / {a['positions']} "
                   f"({a['top1_agreement_pct']:.2f}% → {b['top1_agreement_pct']:.2f}%)",flush=True)
-            if mode == "separate":
-                verdict = "충족" if meets_gate else "미충족"
-                print(f"GGUF · 교체 기준 {verdict} · 기존 파일 유지 · 새 파일로 저장",flush=True)
-            elif not replacement_allowed(result,prior["id"]):
-                print(f"기존 GGUF와 JSON 유지 · 개선 기준 미충족 · {work/'comparison.json'}",flush=True)
-                return None
-        if not allowed:
-            return None
+            if mode == "replace" and not replacement_allowed(result, prior["id"]):
+                gate.update(meets_quality_gate=False, accepted=False)
+            if not gate["meets_quality_gate"]:
+                print("GGUF · 교체 기준 미충족 · 기존 파일 보존 · 저장 여부 확인 필요", flush=True)
+            elif mode == "separate":
+                print("GGUF · 교체 기준 충족 · 기존 파일 유지 · 새 파일로 저장",flush=True)
         _publish_bytes(winner,tmp,profile,result)
         return result

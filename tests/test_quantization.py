@@ -150,6 +150,12 @@ class QuantizationTests(TestCase):
             export.assert_not_called()
             quant_repair.rebuild("key","receipt","demo-Fast", save_mode="replace", quality_mode="high")
             self.assertEqual(export.call_args.args[2], "demo-HQ")
+            self.assertEqual(export.call_args.kwargs["save_mode"], "separate")
+            meta["quality_mode"] = "fast"
+            quant_repair.rebuild("key","receipt","cross",save_mode="replace",quality_mode="high_plus",gsq_percent=1)
+            self.assertEqual(export.call_args.kwargs["save_mode"], "separate")
+            quant_repair.rebuild("key","receipt","same",save_mode="replace",quality_mode="fast")
+            self.assertEqual(export.call_args.kwargs["save_mode"], "replace")
             quant_repair.rebuild("key","receipt","", save_mode="replace", quality_mode="balanced")
             self.assertRegex(export.call_args.args[2], r"^demo-R[0-9a-f]{8}-Balance$")
         self.assertEqual(model.read_bytes(), b"original")

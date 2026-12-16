@@ -100,6 +100,11 @@ def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, qual
     if save_mode not in ("replace", "separate"):
         raise ValueError("재양자화 저장 방식을 확인하세요.")
     path, side, meta = _approved_pair(key, receipt)
+    # Cross-preset jobs never get authority to retire their input. This also
+    # covers legacy files without a recorded preset and old resume arguments.
+    if save_mode == "replace" and meta.get("quality_mode") != quality_mode:
+        save_mode = "separate"
+        print("GGUF · 다른 품질 모드 또는 구버전 · 기존 파일 보존 및 별도 저장", flush=True)
     expected = (q.TARGETS.get(meta["profile"]) if target_bpw is None
                 else q.parse_bpw(meta["profile"], target_bpw))
     _idle(key)
@@ -115,6 +120,8 @@ def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, qual
                    save_mode=save_mode)
     if result is None:
         return False
+    if result.get("save_decision", {}).get("mode") == "separate":
+        save_mode = "separate"
     if save_mode == "replace":
         _idle(key)
     if _approved_pair(key, receipt)[:2] != (path, side):
@@ -132,7 +139,8 @@ def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, qual
     if save_mode == "separate":
         print(f"기존 GGUF와 JSON 유지 · 별도 저장 완료 · {fresh.name}", flush=True)
         return True
-    if not replacement_allowed(report, key):
+    if (meta.get("quality_mode") != quality_mode or report.get("quality_mode") != quality_mode
+            or not replacement_allowed(report, key)):
         raise ValueError("교체 기준을 확인할 수 없습니다. 기존 파일을 보존합니다.")
     with fresh.open('rb'), fresh.with_suffix(".gguf.json").open('rb'):
         _dispose_pair(path, side, receipt, identities)

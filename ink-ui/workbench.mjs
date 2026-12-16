@@ -8,8 +8,8 @@ import {QuantProgress} from './quant-progress.mjs'
 
 const next=(items,index,delta)=>items.length ? (index+delta+items.length)%items.length : 0
 const local='http://127.0.0.1:18761'
-const qualitySuffix={fast:'Fast',balanced:'Balance',high:'HQ',high_plus:'Ultra'}
-const baseName=name=>name.replace(/(?:-(?:Fast|Balance|HQ|Ultra))+$/i,'')
+const qualitySuffix={fast:'Fast',balanced:'Balance',high:'HQ',high_plus:'Ultra',refine:'Refine'}
+const baseName=name=>name.replace(/(?:-(?:Fast|Balance|HQ|Ultra|Refine))+$/i,'')
 
 export const formatBpw=value=>value.toFixed(4).replace(/(\.\d{2})0+$/,'$1').replace(/(\.\d{3})0$/,'$1')
 
@@ -75,6 +75,16 @@ export class Workbench {
     const prompt=this.exportPrompt, ui=this.ui
     if(!prompt)return
     if(prompt.disk)return this.diskAnswer(proceed)
+    if(prompt.decision){
+      if(this.job!==prompt.child)return
+      const choice=proceed===true?'yes':proceed===false?'no':'later'
+      this.exportPrompt=null
+      ui.dirty=true
+      ui.notice=choice==='later'?ui.t('qSaveDeferred'):''
+      prompt.child.saveDeferred=choice==='later'
+      prompt.child.stdin.write('save-answer '+prompt.decision.id+' '+choice+'\n')
+      return
+    }
     this.exportPrompt=null
     ui.dirty=true
     ui.notice=''
@@ -131,7 +141,7 @@ export class Workbench {
   get checkpoints(){return this.ui.stats.quantResume || []}
   get checkpoint(){return this.checkpoints[this.resumeIndex] || this.checkpoints[0]}
   get quantRows(){
-    const rows=[0,1,2,3,4,5]
+    const rows=this.refining?[0,1,2,4]:[0,1,2,3,4,5]
     if(this.profile?.rco)rows.splice(2,0,this.qualityRow)
     if(this.checkpoint && !this.job)rows.unshift(7)
     return rows
@@ -165,7 +175,15 @@ export class Workbench {
   get downloadStatus(){
     return this.downloads.size?this.ui.t('qDownloading')+'  ·  '+[...this.downloads].join(' + '):''
   }
-  get sources(){return [...(this.ui.stats.sources || []),...this.files.filter(f=>f.folder)]}
+  get refining(){return this.quality==='refine'}
+  get refinable(){
+    return this.files.filter(f=>f.folder && f.receipt && f.source?.split('/')[0]==='output' &&
+      this.formats.some(p=>p.rco && p.profile===f.profile) &&
+      this.ui.stats.sources?.some(s=>s.folder===f.source))
+  }
+  get sources(){
+    return this.refining?this.refinable:[...(this.ui.stats.sources || []),...this.files.filter(f=>f.folder)]
+  }
   get formats(){return this.ui.stats.formats || []}
   get files(){return this.ui.stats.ggufs || []}
   get source(){return this.sources.find(s=>s.folder===this.sourcePath)}
@@ -185,6 +203,10 @@ export class Workbench {
   }
   outputName(bpw=null){
     if(!this.name)return ''
+    if(this.refining){
+      const stem=this.filename || baseName(this.repair?.name||'').slice(0,105)+'-'+this.repair?.id.slice(0,8)
+      return baseName(stem).slice(0,121)+'-Refine'
+    }
     if(bpw==null && this.repair)bpw=this.profile?.bpw
     const bits=bpw!=null && !this.filename?'-'+formatBpw(bpw)+'bpw':''
     const suffix=bits+'-'+qualitySuffix[this.quality]
@@ -226,6 +248,16 @@ export class Workbench {
         if(!text)return
         if(quant && stream===child.stdout){
           if(this.job!==child)return
+          if(text.startsWith('HERETIC-SAVE ')){
+            const decision=JSON.parse(text.slice('HERETIC-SAVE '.length))
+            if(!/^[a-f0-9]{32}$/.test(decision.id))return
+            this.confirming=''
+            this.exportPrompt={decision,child,output:decision.output,proceed:null}
+            this.ui.logs.add(this.ui.t('qSaveGate')+' · '+decision.stage,'WARN')
+            this.ui.dirty=true
+            return
+          }
+          if(text==='HERETIC-SAVED-SEPARATE'){child.savedSeparate=true;return}
           if(this.progress?.observe(text)){this.ui.dirty=true;return}
           if(text.startsWith('HERETIC-DISK-LOW ')){
             this.diskStop(text.slice('HERETIC-DISK-LOW '.length))
@@ -258,6 +290,17 @@ export class Workbench {
   }
   confirmRepair(file,targetBpw=null,fresh=false,percent=null){
     if(this.job || this.preparing || !file?.receipt)return
+    if(this.refining){
+      if(!this.refinable.some(f=>f.id===file.id)){this.ui.notice=this.ui.t('qRefineMissing');return}
+      if(this.sourcePath!==file.folder)this.filename=''
+      this.sourcePath=file.folder
+      this.format=file.profile
+      this.ui.setTab(4)
+      this.qIndex=4
+      this.approval={...file,key:this.selectionKey(),output:this.outputName()}
+      this.confirming='refine'
+      return
+    }
     if(this.sourcePath!==file.folder)this.filename=''
     this.sourcePath=file.folder
     this.format=file.profile
@@ -267,15 +310,29 @@ export class Workbench {
       this.configurePlus(p=>this.confirmRepair(file,targetBpw,fresh,p))
       return
     }
-    this.approval={...file,fresh,percent,quality:this.quality,targetBpw,output:this.outputName(targetBpw)}
+    this.approval={...file,fresh,percent,quality:this.quality,targetBpw,output:this.outputName(targetBpw),
+      separateOnly:file.quality_mode!==this.quality}
     this.confirming='repair'
+  }
+  async startRefine(file){
+    if(this.preparing || this.job || this.exportPrompt)return
+    this.preparing=true
+    try{await this.refresh()}finally{this.preparing=false}
+    const ui=this.ui
+    if(ui.closing || this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
+    if(!this.refining || !this.repair || file.key!==this.selectionKey() || file.profile!==this.format ||
+       file.receipt!==this.repair.receipt || file.id!==this.repair.id || file.output!==this.outputName()){
+      ui.notice=ui.t('qSelectionChanged');ui.dirty=true;return
+    }
+    this.runQuant(['--quality','refine',file.id,file.receipt,file.output],file.profile,null,null,true)
   }
   launchQuant(args){
     return spawn(this.python,['-u','-m','heretic.quantization',...args],
-      {...this.options,env:{...(this.options?.env||process.env),HERETIC_INK_DISK:'1',HERETIC_INK_PROGRESS:'1'}})
+      {...this.options,env:{...(this.options?.env||process.env),HERETIC_INK_DISK:'1',HERETIC_INK_PROGRESS:'1',HERETIC_INK_SAVE:'1'}})
   }
   async quant(measure,approved=null,targetBpw=approved?.targetBpw ?? null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null,confirmed=false){
     if(this.preparing || this.job || this.exportPrompt)return
+    if(this.refining){this.ui.notice=this.ui.t('qRefineMissing');return}
     const source=this.source, selection=this.selectionKey()
     const plus=!measure && this.quality==='high_plus'
     if(plus && percent==null && !approved && !this.repair && source){
@@ -306,7 +363,7 @@ export class Workbench {
       ui.notice=ui.t('qMissing');ui.dirty=true;return
     }
     const profile=measure?'GSQ':this.profile.profile
-    const separate=approved?.mode==='separate'
+    const separate=!!approved && (approved.mode==='separate' || this.repair.quality_mode!==this.quality)
     const args=approved?[separate?'--save-separate':'--replace-approved',approved.id,approved.receipt,approved.output]:
       [this.source.folder,profile,output]
     if(targetBpw!=null)args.unshift('--bpw',formatBpw(targetBpw))
@@ -318,7 +375,8 @@ export class Workbench {
   }
   async resume(saved,confirmed=false){
     if(!saved || this.job || this.preparing || this.exportPrompt)return
-    if(saved.quality==='high_plus' && !confirmed){
+    const saveOnly=saved.status==='save decision' && saved.save_only===true
+    if(saved.quality==='high_plus' && !confirmed && !saveOnly){
       const snapshot={...saved}
       this.warnUltra(saved.gsq_percent,saved.profile,saved.name,()=>this.resume(snapshot,true))
       return
@@ -327,13 +385,13 @@ export class Workbench {
     await this.refresh()
     this.preparing=false
     if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>
-      ['id','replace','quality','gsq_percent','name','profile','source'].every(k=>c[k]===saved[k]))){
+      ['id','replace','quality','gsq_percent','name','profile','source','prior','save_only'].every(k=>c[k]===saved[k]))){
       this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
     }
-    this.selectedQuality=['fast','balanced','high_plus'].includes(saved.quality)?saved.quality:'high'
+    this.selectedQuality=['fast','balanced','high_plus','refine'].includes(saved.quality)?saved.quality:'high'
     if(saved.gsq_percent)this.plusPercent=saved.gsq_percent
     if(saved.profile!=='GSQ')this.format=saved.profile
-    this.sourcePath=saved.source
+    this.sourcePath=this.refining?(this.refinable.find(f=>f.id===saved.prior)?.folder||''):saved.source
     this.filename=saved.profile==='GSQ'?'':saved.name
     this.qIndex=4
     this.runQuant([saved.replace?'--resume-replace':'--resume',saved.id],saved.profile,
@@ -364,7 +422,8 @@ export class Workbench {
     job.once('close',code=>{
       this.progress.finish(code)
       this.downloads.clear()
-      if(this.exportPrompt?.disk)this.exportPrompt=null
+      if(this.exportPrompt?.disk || this.exportPrompt?.child===job)this.exportPrompt=null
+      if(job.savedSeparate)separate=true
       this.job=null
       this.confirming=''
       if(approved && !separate && code===0){
@@ -373,14 +432,14 @@ export class Workbench {
         if(this.fileId===approved.id)this.fileId=''
       }
       this.progressKey=this.selectionKey()
-      const kept=!separate && code===3
-      this.jobStatus=code===75?'qNoSpace':code===0?(separate?'qSavedSeparate':'qDone'):kept?'qKept':code===130?'qStop':'qFailed'
+      const kept=code===3
+      this.jobStatus=code===75?'qNoSpace':code===0?(separate?'qSavedSeparate':'qDone'):kept?'qKept':code===130?(job.saveDeferred?'qSaveDeferred':'qStop'):'qFailed'
       this.lowDisk=''
       if(scan && code===0 && !ui.closing){
         this.jobStatus='qMeasured'
         this.exportPrompt=scan
       }
-      ui.logs.add(ui.t(this.jobStatus),code===0?'SAVE':kept?'TUI':'ERROR')
+      ui.logs.add(ui.t(this.jobStatus),code===0?'SAVE':kept || (code===130 && job.saveDeferred)?'TUI':'ERROR')
       ui.notice=ui.t(this.jobStatus)
       ui.dirty=true
     })
@@ -445,6 +504,17 @@ export class Workbench {
     if(this.exportPrompt?.disk)return this.diskInput(value,key)
     if(this.exportPrompt){
       const prompt=this.exportPrompt
+      if(prompt.decision){
+        const c=value.toLowerCase()
+        if(key.escape || key.ctrl && c==='c' || c==='q')this.answerExport(null)
+        else if(!key.ctrl && !key.meta && (c==='y' || c==='n'))this.answerExport(c==='y')
+        else if(key.return && prompt.proceed!==null)this.answerExport(prompt.proceed)
+        else if(key.leftArrow || key.upArrow)prompt.proceed=true
+        else if(key.rightArrow || key.downArrow)prompt.proceed=false
+        else if(key.tab)prompt.proceed=!prompt.proceed
+        ui.dirty=true
+        return true
+      }
       if(key.leftArrow || key.upArrow)prompt.proceed=true
       else if(key.rightArrow || key.downArrow)prompt.proceed=false
       else if(key.tab)prompt.proceed=!prompt.proceed
@@ -484,6 +554,11 @@ export class Workbench {
         }
         return true
       }
+      if(this.confirming==='refine'){
+        if(key.return){this.confirming='';this.startRefine(this.approval)}
+        else if(key.escape || key.ctrl && value==='c')this.confirming=''
+        return true
+      }
       if(this.confirming==='resume'){
         if(key.return){this.confirming='';this.resume(this.resumeChoice)}
         else if(key.escape || value.toLowerCase()==='n')this.confirming=''
@@ -491,7 +566,7 @@ export class Workbench {
       }
       if(this.confirming==='repair'){
         const action=value.toLowerCase()
-        if((action==='s' || action==='y') && !key.ctrl && !key.meta){
+        if((action==='s' || (action==='y' && !this.approval.separateOnly)) && !key.ctrl && !key.meta){
           this.confirming=''
           this.quant(false,{...this.approval,mode:action==='s'?'separate':'replace'})
         }else if(key.escape || value.toLowerCase()==='n' || key.ctrl && value==='c')this.confirming=''
@@ -530,8 +605,20 @@ export class Workbench {
         return true
       }
       if(i===this.qualityRow){
-        const modes=['fast','balanced','high','high_plus']
-        if(this.profile?.rco)this.selectedQuality=modes[next(modes,modes.indexOf(this.quality),delta)]
+        const modes=['fast','balanced','high','high_plus','refine']
+        if(this.profile?.rco){
+          const previous=this.sourcePath
+          this.selectedQuality=modes[next(modes,modes.indexOf(this.quality),delta)]
+          if(this.refining){
+            const f=this.refinable.find(f=>f.folder===previous) ||
+              this.refinable.find(f=>f.profile===this.format) || this.refinable[0]
+            this.sourcePath=f?.folder || ''
+            if(f)this.format=f.profile
+            else ui.notice=ui.t('qRefineMissing')
+            this.filename=''
+          }else if(!this.source)this.sync()
+          this.detail=this.jobStatus=''
+        }
         return true
       }
       if(i===0 && this.sources.length){
@@ -540,7 +627,7 @@ export class Workbench {
         this.filename=''
         this.detail=this.jobStatus=''
       }
-      if(i===1 && !this.repair && this.formats.length){
+      if(i===1 && !this.repair && !this.refining && this.formats.length){
         this.format=this.formats[next(this.formats,this.formats.indexOf(this.profile),delta)].profile
         this.detail=this.jobStatus=''
       }
@@ -557,6 +644,7 @@ export class Workbench {
         this.confirming='measure'
       }
       if(i===4 && key.return){
+        if(this.refining && !this.repair){ui.notice=ui.t('qRefineMissing');return true}
         if(this.repair)this.confirmRepair(this.repair)
         else this.quant(false)
       }

@@ -1,0 +1,234 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Small CPU tensors, generated GGML blocks and private temporary files only."""
+import hashlib
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import TestCase
+from unittest.mock import patch
+
+import numpy as np
+import torch
+
+from heretic import quant_refine as ref, quant_resume as resume, quant_scale as scale
+from heretic import quant_repair as repair, quantization as q, quant_codes as codes
+from heretic.quant_teacher import TeacherCache
+if __package__:
+    from .test_quant_scale import decoder, job_fixture
+    from . import test_quant_codes as fixtures
+else:
+    from test_quant_scale import decoder, job_fixture
+    import test_quant_codes as fixtures
+
+
+def quality(value, report=None):
+    def stats(n):
+        return dict(positions=100, top1_matches=88, top1_agreement_pct=88.,
+                    vocabulary=262144, kl_direction="source || gguf", unit="nats",
+                    kl_divergence=n, kl_p95=n*2)
+    final = value if report is None else report
+    return dict(schema=2, source_files=["teacher"], source_dtype="BF16", evaluation="test",
+                device="cpu", input_set="test", token_ids_sha256="report",
+                metrics=stats(final), selection=dict(metrics=stats(value), token_ids_sha256="dev"),
+                layers=[dict(selection_hidden_state_nmse=value, hidden_state_nmse=final)])
+
+
+class RefineTests(TestCase):
+    def test_dispatch_is_separate_only(self):
+        meta = dict(source="output", profile="IQ2_S")
+        args = ["--quality","refine","a"*32,"b"*64,"model-Refine"]
+        self.assertTrue(resume._resumable(args))
+        with (patch.object(repair, "_approved_pair", return_value=(None,None,meta)),
+              patch.object(repair, "_idle"), patch.object(q, "run", return_value=True) as run):
+            q._dispatch(args)
+            run.assert_called_once_with("output", "IQ2_S","model-Refine",prior=meta,
+                                        save_mode="separate",quality_mode="refine")
+            for invalid in ("--replace-approved","--fresh-measurements","--bpw"):
+                with self.assertRaises(ValueError):
+                    q._dispatch(args[:2]+[invalid]+args[2:])
+        self.assertEqual(q.output_name("demo-HQ", "refine"), "demo-Refine")
+
+    def test_strict_scores_and_early_stop(self):
+        rank = ref._rank(quality(.4))
+        better = ref._rank(quality(.3))
+        self.assertTrue(ref.better(better,rank))
+        for i in range(1,5):
+            candidate = list(better)
+            candidate[i] = rank[i]+.00001
+            self.assertFalse(ref.better(candidate,rank))
+        self.assertFalse(ref.better(rank,rank))
+        self.assertTrue(ref._policy([dict(accepted=False)]*4)[0])
+        self.assertFalse(ref._policy([dict(accepted=False)]*3)[0])
+
+    def test_paged_head_matches_resident(self):
+        with job_fixture() as (job,_):
+            x = torch.randn(4160,16).bfloat16()
+            path = job.path("head")
+            path.write_bytes(b"hdr"+x.view(torch.uint8).numpy().tobytes())
+            entry = NS(shape=x.shape, offset=3, reader=lambda:path.open("rb"))
+            def pair(*args, rows, **kw):
+                return None, x[rows[0]:sum(rows)]
+            reader = NS(store=NS(entries={"k":entry}), pair=pair)
+            ids = torch.tensor([[4095, 4096, 4096, 2]])
+            for teacher in (True, False):
+                head = ref._PagedEmbedding(reader, "k", teacher)
+                self.assertTrue(torch.equal(head[ids],x[ids]))
+                self.assertTrue(torch.equal(torch.cat(list(head.split(1000))),x))
+
+    def test_reusable_cache_incomplete_or_corrupt_and_other_teacher(self):
+        with job_fixture() as (job,schedule):
+            root = job.folder / "reusable"
+            cache = TeacherCache(job,schedule,41).reuse_across_jobs(root)
+            data = torch.randn(8,41).bfloat16()
+            write = cache.writer([0,1], pieces=True)
+            write(data[:4].float())
+            self.assertIsNone(cache.read([0,1]))
+            write(data[4:].float())
+            for signature,hit in [("new",False),("BF16",True)]:
+                job.state.pop("scale_teacher",None)
+                job.state["identity"]["signature"] = signature
+                again = TeacherCache(job,schedule,41).reuse_across_jobs(root)
+                if hit:
+                    self.assertTrue(torch.equal(again.read([0,1]),data))
+                else:
+                    self.assertIsNone(again.read([0,1]))
+            with again.path.open("r+b") as f:
+                f.write(b"bad")
+            self.assertIsNone(again.read([0,1]))
+
+    def test_segment_restores_and_ssd_matches_ram(self):
+        with job_fixture() as (job,schedule), decoder() as (model,shapes):
+            cache = TeacherCache(job,schedule,41).reuse_across_jobs(job.folder/"reuse")
+            model.spill_file = job.path("residuals.bin")
+            model.defer_teacher = True
+            model.reader.paged_head = lambda key,teacher: model.head
+            original = scale._checkpoint
+            def pause(*args):
+                original(*args)
+                raise KeyboardInterrupt
+            with (patch.object(scale, "host_room", return_value=0),
+                  patch.object(scale, "_checkpoint", side_effect=pause),self.assertRaises(KeyboardInterrupt)):
+                scale._train(model, cache, job, schedule, shapes, segment=(0,2,.001))
+            resumed = resume.Job(job.key)
+            self.assertEqual(resumed.state["stage"],"refine 1/32")
+            cache = TeacherCache(resumed,schedule,41).reuse_across_jobs(job.folder/"reuse")
+            with patch.object(scale,"host_room",return_value=0):
+                ssd, history = scale._train(model,cache,resumed,schedule,shapes,segment=(0,2,.001))
+            self.assertTrue(all(h["residuals"]=="ssd" for h in history))
+            self.assertEqual(model.spill_file.stat().st_size,0)
+            resumed.state.pop("scale_progress")
+            with patch.object(scale,"host_room",return_value=1<<40):
+                ram, history = scale._train(model,cache,resumed,schedule,shapes,segment=(0,2,.001))
+            self.assertTrue(all(h["cache_hit"] for h in history))
+            for layer in ram:
+                for name,p in ram[layer].items():
+                    self.assertTrue(torch.equal(p,ssd[layer][name]))
+
+    def test_neighborhoods_preserve_bytes_and_reduce_weighted_error(self):
+        case = fixtures.CodeTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        for kind in sorted(ref.VECTOR_KINDS):
+            block = case.packed(kind, (16,512))
+            raw = block.data.copy()
+            old = block.decode()
+            target = codes.expand(block,torch.device("cpu"))[:,1].reshape_as(old)
+            power = torch.linspace(.25,2.,512)
+            for start,data,changed,examined in ref._adjust(block,target,power):
+                block.data[start:start+len(data)] = data
+            self.assertGreater(changed,0,kind)
+            self.assertLessEqual(examined,old.numel()//codes.SPECS[kind][1]//16)
+            self.assertLess(float(((block.decode()-target).square()*power).sum()),
+                            float(((old-target).square()*power).sum()))
+            self.assertEqual(raw.nbytes, block.data.nbytes)
+
+    def test_projection_input_statistics_and_patched_offsets(self):
+        case = fixtures.CodeTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        block = case.packed("IQ2_S",(128,512))
+        teacher = codes.expand(block,torch.device("cpu"))[:,1].reshape(*block.shape)
+        with job_fixture() as (job,_), decoder() as (model,_):
+            key = "model.layers.1.mlp.down_proj.weight"
+            model.reader.tensors[key].data_offset=6
+            parent = job.path("parent")
+            dest = job.path("codes.part")
+            parent.write_bytes(b"header"+block.data.tobytes()+b"trailer")
+            digest=hashlib.sha256(parent.read_bytes()).digest()
+            d=sys.modules["dense31"]
+            read = d.read
+            with (patch.object(d, "read", side_effect=lambda k,*a:teacher if k==key else read(k)),
+                  patch.object(ref, "_packed", return_value=[(1,"mlp.down_proj.weight",block)])):
+                changes=ref._codes(model,parent,dest,[0,1],[1])
+            self.assertGreater(changes[0]["changed"],0)
+            self.assertEqual(dest.read_bytes()[:6],b"header")
+            self.assertEqual(dest.read_bytes()[-7:],b"trailer")
+            self.assertEqual(parent.stat().st_size,dest.stat().st_size)
+            self.assertEqual(hashlib.sha256(parent.read_bytes()).digest(),digest)
+
+    def test_legacy_iq2_requires_exact_plan(self):
+        import ast
+        from collections import Counter
+        from heretic.quant_budget import gguf_profile
+        import math, os
+        path = q.TOOLS / "export31.py"
+        tree = ast.parse(path.read_text(encoding="utf8"))
+        tree.body = [f for f in tree.body if isinstance(f,ast.FunctionDef) and f.name=="inspect"]
+        kinds = NS(F32=NS(name="F32"))
+        iq = NS(name="IQ2_S")
+        tensors = [NS(name="token_embd.weight" if not i else f"blk.0.m{i}",
+                     tensor_type=iq,n_elements=32,n_bytes=11) for i in range(411)]
+        tensors.extend(NS(name=f"aux.{i}",tensor_type=kinds.F32,n_elements=0,n_bytes=0) for i in range(422))
+        reader=NS(tensors=tensors, fields={"general.file_type":NS(contents=lambda:28)})
+        plan={t.name:t.tensor_type.name for t in tensors[:411]}
+        ns=dict(Q=kinds,gguf=NS(GGUFReader=lambda _:reader,LlamaFileType=NS(MOSTLY_IQ2_S=28)),
+                MODELSIZE=411*32,MATRIXSIZE=411*32,RCO=q.RCO,TARGETS=q.TARGETS,
+                Counter=Counter,gguf_profile=gguf_profile,math=math,os=os)
+        exec(compile(tree,str(path),"exec"),ns)
+        self.assertEqual(ns["inspect"](path,"IQ2_S",existing_plan=plan)["plan"],plan)
+        for name,layout in [("IQ2_S",None),("IQ2_S",{}),("IQ2_S_M",plan)]:
+            with self.assertRaises(ValueError):
+                ns["inspect"](path,name,existing_plan=layout)
+
+    def test_best_slot_survives_pause_and_report_can_veto(self):
+        for veto, no_gain in ((True,False),(False,False),(True,True)):
+            with job_fixture() as (job,schedule):
+                path=job.path("original.gguf")
+                path.write_bytes(b"origin")
+                prior=dict(id="x",sha256=hashlib.sha256(b"origin").hexdigest(),target_bpw=2.75,
+                           profile="IQ2_S",plan={},actual_bpw=2.75)
+                export=NS(inspect=lambda *a,**kw:dict(prior))
+                job.state["scale_teacher"]={"signature":"teacher"}
+                count=[]
+                def fit(job, source, dest, schedule, start, rate):
+                    if start==4 and not count:
+                        count.append(start)
+                        raise KeyboardInterrupt
+                    a=bytes([start])*6
+                    dest.write_bytes(a)
+                    return [dict(cache_hit=True,tokens=16)],hashlib.sha256(a).hexdigest()
+                def publish(src, dest, profile, result):
+                    data=src.read()
+                    dest.write_bytes(data)
+                    result["sha256"]=hashlib.sha256(data).hexdigest()
+                target=job.path("publish.part")
+                measured=[(quality(.4),0.),(quality(.5 if no_gain else .3,.5 if veto else .3),0.)]+[(quality(.5),0.)]*5
+                with (patch.dict(sys.modules,export31=export),patch.object(q,"resolve_model",return_value=(path,prior)),
+                      patch.object(ref,"_measure",side_effect=measured),
+                      patch.object(ref,"kl_schedule",return_value=dict(sha256="s")),
+                      patch.object(ref,"_fit",side_effect=fit),
+                      patch.object(ref,"_proposal",side_effect=lambda job,p,*a:p),
+                      patch.object(ref,"_publish_bytes",side_effect=publish)):
+                    with self.assertRaises(KeyboardInterrupt):
+                        ref.refine(job,prior,target)
+                    result=ref.refine(resume.Job(job.key),prior,target)
+                self.assertEqual(path.read_bytes(),b"origin")
+                # Even a veto leaves the actual GGUF staged for the user.
+                if no_gain:
+                    self.assertEqual(result["refinement"]["selected"],result["refinement"]["history"][-1]["tag"])
+                    self.assertEqual(target.read_bytes(),bytes([12])*6)
+                else:
+                    self.assertEqual(target.read_bytes(),bytes(6))
+                self.assertTrue(result["refinement"]["stopped_early"])
+                self.assertEqual(result["refinement"]["passed"],not veto)
+                self.assertEqual(result["refinement"]["published"],not veto)

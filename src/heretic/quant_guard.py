@@ -115,9 +115,12 @@ def report_gate(before, after, *, bounded=False):
 
 
 def compare_files(result, identity, items, *, remeasure=None, bounded=False):
-    """Only compare cataloged GGUFs for the same merged weights and actual payload."""
+    """Keep comparisons local to the preset, merged weights and payload."""
     checks = []
+    mode = result.get("quality_mode")
     for item, path, meta in items:
+        if mode is not None and meta.get("quality_mode") != mode:
+            continue
         if (meta.get("signature") != identity["signature"]
                 or meta.get("tokenizer") != identity["tokenizer"]
                 or not (math.isclose(meta.get("actual_bpw", -1), result["actual_bpw"],
@@ -157,17 +160,19 @@ def publish_allowed(result, job, work, *, separate, remeasure=None):
             gate["initial"] = report_gate(plan["initial_report"], result["quality"], bounded=True)
             gate["passed"] &= gate["initial"]["passed"]
     gate["separate"] = separate
+    gate["quality_mode"] = result.get("quality_mode")
     result["same_bpw_comparison"] = gate
     if gate["checked"] or "initial" in gate:
         log = work / f"quality-{job.key}.json"
         if log.resolve() != log:
             raise ValueError("Invalid quality report path")
         _json(log, dict(guard=ACCEPTANCE if bounded else VERSION,
-                        quality=gate, selection=result["plan_selection"]))
-        print(f"GGUF · 독립 평가 · 동일 BPW 완성본 {len(gate['checked'])}개"
+                        quality=gate, selection=result["plan_selection"],
+                        final_plan=result.get("plan"), final_types=result.get("types")))
+        print(f"GGUF · 독립 평가 · 동일 품질 모드 및 BPW 완성본 {len(gate['checked'])}개"
               f"{' + 최초 후보' if 'initial' in gate else ''} · {log}", flush=True)
         if not gate["passed"]:
-            print("GGUF · 독립 평가 기준 미충족 · " + ("요청한 별도 파일 저장" if separate else "기존 파일 유지, 저장 생략"), flush=True)
+            print("GGUF · 독립 평가 기준 미충족 · 저장 여부 확인 필요", flush=True)
     return separate or gate["passed"]
 
 

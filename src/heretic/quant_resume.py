@@ -16,7 +16,7 @@ HOME = ROOT / "cache" / "quant-resume"
 VERSION = 1
 active = None
 FILES = ("lion0.bin", "lion1.bin", "a.part", "b.part", "stream0.bin", "stream1.bin", "options.bin", "encoder.json", "publish.part", "publish.partial.json")
-FILES += ("scale-teacher.bin", "scale0.bin", "scale1.bin")
+FILES += ("scale-teacher.bin", "scale0.bin", "scale1.bin", "codes.part", "residuals.bin")
 
 
 def _path(folder, name):
@@ -39,7 +39,7 @@ def _resumable(args):
     if len(args) < 3:
         return False
     if args[0] == "--quality":
-        return args[1] in ("fast", "balanced", "high", "high_plus")
+        return args[1] in ("fast", "balanced", "high", "high_plus", "refine")
     return not args[0].startswith("--") or args[0] in (
         "--measure-quality", "--bpw", "--fresh-measurements", "--replace-approved", "--save-separate")
 
@@ -122,6 +122,8 @@ class Job:
             _json(self.path("card.json"), dict(id=self.key, updated=time.time(),
                   quality=_quality(args), gsq_percent=int(args[3]) if plus else None,
                   name=title["name"], profile=title["profile"], source=title["source"],
+                  prior=title["prior"],
+                  save_only=bool((self.state.get("save_offer") or {}).get("terminal")),
                   replace="--replace-approved" in self.state["args"], status=self.state["stage"],
                   elapsed=int(self.state["elapsed"])))
         disk_guard.committed()
@@ -160,6 +162,8 @@ class Job:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
     def finish(self):
+        if self.state.get("save_offer") and not self.state.get("save_published"):
+            raise RuntimeError("GGUF 저장 결정이 남아 있습니다.")
         self.save("done")
         # Only release this job's own scratch buffers after successful publication.
         for name in FILES:
@@ -195,7 +199,7 @@ def session(args):
             if stopped():
                 raise KeyboardInterrupt
         except SystemExit as exc:
-            if job and exc.code == 3:
+            if job and exc.code == 3 and job.state.get("save_declined") is True:
                 job.finish()
             raise
         except BaseException as exc:

@@ -586,7 +586,19 @@ function exportDialog(ui,w,height){
   const center=value=>line(pad(Math.floor((inner-size(parts(value)))/2)),value)
   const roomy=height>=19
   edge('╭','╮')
-  if(prompt.disk){
+  if(prompt.decision){
+    const d=prompt.decision
+    const stage={block_joint:'qStageJoint',scale_kl:'qStageScale',actual_kl:'qStageKL'}[d.stage]
+    line(title('!  '+t('qSaveGate'),gold))
+    line(title(stage?t(stage):d.stage,blue))
+    line(sub(fileTail(output+'.gguf',inner)))
+    line(piece('KL '+Number(d.kl).toFixed(7)+'   ·   Top-1 '+d.matches+'/'+d.positions+' ('+(100*d.matches/d.positions).toFixed(2)+'%)',ink))
+    if(roomy)line()
+    line(title(t('qSaveAsk'),mint))
+    line(piece(t('qSaveProtect'),soft))
+    line(piece(t(d.terminal?'qSaveNoFinal':'qSaveNoStage'),soft))
+    if(roomy)line()
+  }else if(prompt.disk){
     const d=prompt.disk
     const needed=(Math.ceil((1+d.bytes/2**30)*100)/100).toFixed(2)
     line(title(t('qNoSpace')+'  '+d.drive,gold))
@@ -628,13 +640,13 @@ function exportDialog(ui,w,height){
   }
 
   const button=(label,active)=>piece(' '+(active?'› ':'  ')+label+'  ',active?black:ink,true,active?mint:raised)
-  const start=button(t(prompt.disk?'qDiskSave':prompt.start?'qUltraConfirm':'qExport'),proceed)
-  const later=button(t(prompt.start || prompt.disk?'qUltraCancel':'qLater'),!proceed)
+  const start=button(t(prompt.decision?'qSaveYes':prompt.disk?'qDiskSave':prompt.start?'qUltraConfirm':'qExport'),proceed)
+  const later=button(t(prompt.decision?'qSaveNo':prompt.start || prompt.disk?'qUltraCancel':'qLater'),proceed===false)
   const gap=3, a=widthOf(start.text), b=widthOf(later.text)
   const offset=Math.floor((inner-a-b-gap)/2)
   const buttonRow=lines.length
   line(pad(offset),start,pad(gap),later)
-  center(sub(t(prompt.disk?'qDiskKeys':prompt.start?'qUltraKeys':'qNextKeys')))
+  center(sub(t(prompt.decision?'qSaveGateKeys':prompt.disk?'qDiskKeys':prompt.start?'qUltraKeys':'qNextKeys')))
   edge('╰','╯')
   const top=Math.floor((height-lines.length)/2)
   const x=left+3+offset+1
@@ -714,8 +726,19 @@ function toolRows(ui,w,space){
     const c=tool.resumeChoice
     banner(t('qResume'),t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')+' · '+c.status)
     rows.push(inset(w,panel,title(c.source+' · '+c.profile+' · '+c.name,blue)))
-    if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
+    if(c.status==='save decision')rows.push(inset(w,raised,title(t('qSaveDeferred'),gold)))
+    else if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
     rows.push(inset(w,panel,title(t('qResumeAsk'),gold)))
+    return rows
+  }
+  if(q && tool.confirming==='refine'){
+    const file=tool.approval
+    banner(t('qMode_refine'),file.profile+' · '+formatBpw(file.bpw)+' bpw')
+    rows.push(inset(w,panel,sub(fileTail(file.folder,w-6))))
+    rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-9),blue)))
+    for(const key of ['qRefineHint','qRefineInfo','qRefineDisk','qRefineSafe'])
+      rows.push(inset(w,panel,piece(t(key),key==='qRefineDisk'?gold:ink)))
+    rows.push(inset(w,raised,title(t('qRefineConfirm'),mint)))
     return rows
   }
   if(q && tool.confirming==='repair'){
@@ -730,6 +753,10 @@ function toolRows(ui,w,space){
     if(space>=10)rows.push(row(w,bg))
     rows.push(inset(w,raised,chip('S',mint),title('  '+t('qSeparate'),mint)))
     rows.push(inset(w,panel,sub('     '+t('qSeparateHint'))))
+    if(file.separateOnly){
+      rows.push(inset(w,panel,title(t('qSeparateOnly'),gold)))
+      return rows
+    }
     if(space>=10)rows.push(row(w,bg))
     rows.push(inset(w,panel,chip('Y',red),title('  '+t('qRetire'),red)))
     rows.push(inset(w,panel,sub('     '+t('qGate'))))
@@ -753,23 +780,27 @@ function toolRows(ui,w,space){
     const room=space-reserved
     const controls=6+Number(!!p?.rco)+Number(!!tool.checkpoint && !tool.job)
     if(tool.downloadStatus)rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
-    const bpw=tool.job && tool.jobBpw!=null?tool.jobBpw:p?.bpw
+    const bpw=tool.refining?tool.repair?.bpw:tool.job && tool.jobBpw!=null?tool.jobBpw:p?.bpw
     const target=bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : 'llama.cpp b12977'
     const filename=(tool.job && tool.jobOutput || tool.outputName())+'.gguf'
-    if(room>controls+rows.length)banner(p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
+    if(room>controls+rows.length)banner(tool.refining?'GGUF   /   ARA BF16':p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):'Gemma 4 31B')
     if(tool.checkpoint && !tool.job){
       const c=tool.checkpoint
       const mode=t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')
-      line(7,t('qResume'),'‹ '+mode+' · '+c.profile+' · '+c.status+' · '+c.name+' ›',mint)
+      line(7,t('qResume'),'‹ '+mode+' · '+c.profile+' · '+(c.status==='save decision'?t('qDecisionPending'):c.status)+' · '+c.name+' ›',mint)
     }
-    line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
+    if(tool.refining){
+      const list=tool.refinable, selected=tool.repair
+      const prefix=(list.findIndex(f=>f.id===selected?.id)+1)+'/'+list.length+'  '
+      line(0,t('modelSource'),selected?prefix+'‹ '+fileTail(selected.folder,w-(w>88?46:38))+' ›':t('qRefineMissing'),blue)
+    }else line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
       const mode=tool.quality
       const goal={fast:t('qFastTime'),balanced:t('qBalanceTime'),high:t('qHighTime')}[mode]
-      line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
+      line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='refine'?t('qRefineHint'):mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
-    if(space>=15 && !tool.repair && room-rows.length>6){
+    if(space>=15 && !tool.refining && !tool.repair && room-rows.length>6){
       let choices=[], used=0
       for(const option of tool.formats){
         const name=' '+option.profile+' '
@@ -781,6 +812,16 @@ function toolRows(ui,w,space){
         used+=widthOf(name)+1
       }
       if(choices.length && room-rows.length>6)rows.push(inset(w,panel,choices))
+    }
+    if(tool.refining){
+      const m=tool.repair?.lastScores
+      if(m && [m.kl,m.top1,m.nmse].every(Number.isFinite))
+        rows.push(inset(w,panel,sub(t('qRefineLast')+'   '),title('KL '+m.kl.toFixed(5)+'   Top-1 '+m.top1.toFixed(2)+'%   NMSE '+m.nmse.toFixed(5),violet)))
+      line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.repair?filename:'—',tool.editing?gold:ink)
+      line(4,'GGUF',tool.repair?t('qRefineStart')+'   →   '+p.sub:t('qRefineMissing'),tool.repair?mint:faint)
+      if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineSafe'))))
+      if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineInfo'))))
+      return rows
     }
     line(2,t('qFilename'),tool.editing?tool.draft+'▏':filename,tool.editing?gold:ink)
     line(3,t('qRecords'),t(tool.repair?'qRebuild':'qMeasure')+'  ›'+(w>=84?'   ·   411 matrices':''),violet)
@@ -827,7 +868,7 @@ function frame(ui,{w,height,top},now) {
   let help
   if (ui.tab>=4) {
     body.push(...toolRows(ui,w,space))
-    help=t(ui.tools.confirming==='plus'?'qPlusKeys':ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?'qRepairKeys':ui.tools.confirming?'qConfirm':
+    help=t(ui.tools.confirming==='refine'?'qRefineConfirm':ui.tools.confirming==='plus'?'qPlusKeys':ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?(ui.tools.approval.separateOnly?'qSaveKeys':'qRepairKeys'):ui.tools.confirming?'qConfirm':
       ui.tools.editing==='bpw'?(ui.tools.repair?'qBpwRepairKeys':'qBpwKeys'):
       ui.tools.editing?'qEdit':ui.tab===4 && ui.tools.job?'qRunning':'toolKeys')
   } else if (ui.tab===3) {

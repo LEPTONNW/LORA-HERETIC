@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Track work units. A layer, candidate, or optimizer step is not a time estimate.
 function stages({mixed,measure,quality,repair,second,scale}){
+  if(quality==='refine')return ['Prep','Refine','Verify','Save']
   if(!mixed && !measure && !repair)return ['Prep','Encode','Verify','Save']
   const steps=['Cal','Scan',repair?'Repair':'Alloc']
   if(second ?? quality!=='fast')steps.push('Second')
@@ -57,7 +58,8 @@ export class QuantProgress {
     }
     const s=card.status||''
     let m
-    if((m=s.match(/^(joint|KL|scale KL) (\d+)\/(\d+)/))){
+    if((m=s.match(/^refine (\d+)\/(\d+)/)))this.units('Refine',+m[1],+m[2])
+    else if((m=s.match(/^(joint|KL|scale KL) (\d+)\/(\d+)/))){
       this.units({joint:'Joint',KL:'Kl','scale KL':'Scale'}[m[1]],+m[2],+m[3])
     }else if((m=s.match(/^GSQ\+ (\d+) · Lion (\d+)/))){
       const n=+m[1], step=+m[2], steps=saved?.lionSteps
@@ -109,7 +111,9 @@ export class QuantProgress {
       else this.candidatePart(+m[1]/200)
     }else if((m=text.match(/^(\S+) KL · layer (\d+)\/(\d+)/))){
       if(m[1]==='previous')return
-      if(this.steps.includes('Verify'))this.units('Verify',+m[2],+m[3])
+      if(this.config.quality==='refine'){
+        if(m[1]==='baseline')this.units('Prep',+m[2],+m[3])
+      }else if(this.steps.includes('Verify'))this.units('Verify',+m[2],+m[3])
       else if(m[1]===this.candidate?.tag)this.candidatePart(.5+.5*m[2]/m[3])
     }else if(/^GGUF · \S+ · selection KL /.test(text))this.candidatePart(1)
     else if((m=text.match(/^RCO · KL (saved |backward )?(\d+)\/(\d+)/))){

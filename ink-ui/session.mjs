@@ -238,7 +238,7 @@ export class Session {
     this.phase = t=>t('starting')
     this.speed = ''
     this.startTime = Date.now()
-    this.logs.anchor = null
+    this.logs.browser.anchor = null
     this.logs.add(t=>t(resume?'restoring':'newSearch'),'TUI')
     this.index = 0
     p.stderr.setEncoding('utf8').on('data', data => {this.logs.feed(data); this.dirty = true})
@@ -408,14 +408,14 @@ export class Session {
       this.tab=this.tab===2 ? 0:2
       return
     }
-    if (!this.stopping && key.filterLog) {this.tab=2; this.logs.cycle(); return}
+    if (!this.stopping && key.filterLog) {this.tab=2; this.logs.browser.cycle(); return}
     if (this.editing && !this.tab) {this.edit(value,key); return}
     if (this.tools.job && c==='q') {this.setTab(4);this.tools.confirming='cancel';return}
     if (!this.worker && c === 'q') return this.quit(exit)
     if (this.stopping && !key.leftArrow && !key.rightArrow && !key.upArrow && !key.downArrow) return
     if (key.tab) {this.setTab((this.tab+(key.shift?5:1))%6); return}
     if (/^[123456]$/.test(c)) {this.setTab(Number(c)-1);return}
-    if (c==='f') {this.tab=2; this.logs.cycle(); return}
+    if (c==='f') {this.tab=2; this.logs.browser.cycle(); return}
     if (c==='l') {this.tab=this.tab===2 ? 0:2; return}
     const dir = key.upArrow || key.leftArrow ? -1 : key.downArrow || key.rightArrow ? 1 : 0
     const scroll = key.pageUp ? -1 : key.pageDown ? 1 : 0
@@ -454,7 +454,8 @@ export class Session {
     } else if (this.tab===2 || scroll || key.home || key.end || !this.options.length) {
       if (scroll || dir || key.home || key.end) {
         this.tab=2
-        this.logs.scroll(key.home ? -Infinity : key.end ? Infinity : dir+scroll*this.logs.page)
+        const log=this.logs.browser
+        log.scroll(key.home ? -Infinity : key.end ? Infinity : dir+scroll*log.page)
       }
     } else if (value === ' ' && this.question?.kind === 'checkbox') {
       if (this.checked.has(this.index)) this.checked.delete(this.index)

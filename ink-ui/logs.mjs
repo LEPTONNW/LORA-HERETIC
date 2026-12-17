@@ -50,17 +50,15 @@ export class Logs {
   alerts = []
   highlights = []
   pending = ''
-  filter = 1
-  anchor = null
-  page = 10
-  width = 80
+  // Share entries, never scroll position, filter, or wrapping dimensions.
+  browser = new LogView(this)
+  live = new LogView(this)
   constructor(onPhase = () => {}, translate = () => translator('ko'), onLine) {
     this.onLine = onLine
     this.onPhase = onPhase
     this.translate = translate
   }
   text(entry) { return entry.render ? clean(entry.render(this.translate())) : entry.text }
-  get list() { return [this.events, this.all, this.alerts][this.filter] }
   feed(data, flush = false) {
     const lines = (this.pending + data).split(/\r\n|[\r\n]/)
     this.pending = flush ? '' : lines.pop()
@@ -96,12 +94,21 @@ export class Logs {
     }
     if (tag !== 'GGML' && tag !== 'RAW') this.events.push(line)
   }
+}
+
+class LogView {
+  filter = 1
+  anchor = null
+  page = 10
+  width = 80
+  constructor(logs) { this.logs = logs }
+  get list() { return [this.logs.events, this.logs.all, this.logs.alerts][this.filter] }
   cycle() {
     this.filter = (this.filter + 1) % filters.length
     this.anchor = null
   }
   parts(i) {
-    return wrapAnsi(this.text(this.list[i]), Math.max(4,this.width), {hard:true, trim:false}).split('\n')
+    return wrapAnsi(this.logs.text(this.list[i]), Math.max(4,this.width), {hard:true, trim:false}).split('\n')
   }
   end() { return {i: this.list.length-1, j:-1} }
   scroll(n) {
@@ -129,8 +136,8 @@ export class Logs {
     this.page = Math.max(1,height)
     const rows = []
     let {i,j} = this.anchor || this.end()
-    if (!this.anchor && this.pending && this.filter === 1) {
-      const text = clean(this.pending)
+    if (!this.anchor && this.logs.pending && this.filter === 1) {
+      const text = clean(this.logs.pending)
       if (text) rows.push({time:clock(),tag:'RAW',text})
     }
     for (; i>=0 && rows.length<height; i--,j=-1) {

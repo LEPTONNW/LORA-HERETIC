@@ -287,8 +287,8 @@ function history(ui,w,height,score) {
 }
 function logRows(ui,w,rows,full) {
   if (rows<=0) return []
-  const log=ui.logs, t=ui.t
-  const n=full?log.list.length:log.events.length
+  const log=ui.tab===2 ? ui.logs.browser : ui.logs.live, t=ui.t
+  const n=full?log.list.length:ui.logs.events.length
   const count=n.toLocaleString(ui.language)
   const state=full && log.anchor ? (log.anchor.i+1).toLocaleString(ui.language)+' / '+count : t('live')
   const label=full ? t(filters[log.filter])+'   '+t('lines',count) : t('events')
@@ -296,11 +296,11 @@ function logRows(ui,w,rows,full) {
   const indent=compact?(w<44?0:7):17
   const suffix=full?state+(compact?'':'    F '+t('filter')):'3  '+t('logs')
   const lines=[inset(w,raised,split(w-4,title(label,soft),muted(suffix)))]
-  const entries=full ? log.rows(w-4-indent,rows-1) : rows>1 ? log.highlights.slice(-(rows-1)) : []
+  const entries=full ? log.rows(w-4-indent,rows-1) : rows>1 ? ui.logs.highlights.slice(-(rows-1)) : []
   const colors={INFO:blue,TRIAL:mint,TUI:gold,BEST:mint,STAGE:blue,SAVE:mint,GGML:faint,WARN:gold,ERROR:red,RAW:faint}
   for(const entry of entries) {
     const {tag,continuation}=entry
-    const text=full ? entry.text : log.text(entry)
+    const text=full ? entry.text : ui.logs.text(entry)
     const badge=['GGML','TUI'].includes(tag) ? tag : t(tag==='BEST'?'bestTag':tag.toLowerCase())
     const prefix=continuation?pad(indent):[compact?'':muted(entry.time+'  '),fit(Math.min(7,indent),piece(badge,colors[tag]))]
     lines.push(inset(w,bg,prefix,piece(text,['WARN','ERROR','GGML'].includes(tag)?colors[tag]:ink)))

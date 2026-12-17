@@ -98,6 +98,41 @@ test('measure, repair, fixed export, fast and balanced display only applicable s
   assert.equal(b.overall,100)
 })
 
+test('tab 5 follows new output without moving or filtering the tab 3 log view',async()=>{
+  const ui=session(), tool=ui.tools
+  const screen=(columns=130,rows=36)=>Screen({ui,columns,rows}).props.children
+    .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+  ui.setTab(4)
+  tool.launchQuant=()=>launcher()
+  await tool.quant(false)
+  const stdout=tool.job.stdout
+  for(let i=0;i<90;i++) stdout.write('history-'+i+'\n')
+  ui.input('3',{})
+  screen()
+  ui.input('',{pageUp:true})
+  const history=screen().split('\n').filter(line=>line.includes('history-'))
+  assert.ok(history.length && !history.at(-1).includes('history-89'))
+
+  ui.input('5',{})
+  // The last line is also echoed in the status area. Check the log pane itself.
+  stdout.write('new-batch-one\nstatus-one\n')
+  assert.ok(screen(98,26).includes('new-batch-one'))
+  stdout.write('new-batch-two\nstatus-two\n')
+  assert.ok(screen(166,50).includes('new-batch-two'))
+  ui.input('3',{})
+  assert.deepEqual(screen().split('\n').filter(line=>line.includes('history-')),history)
+  ui.input('f',{})
+  assert.ok(screen().includes(ui.t('alerts')))
+  ui.setTab(4)
+  stdout.write('new-batch-three\nstatus-three\n')
+  const live=screen()
+  assert.ok(live.includes(ui.t('allLogs')) && live.includes('new-batch-three'))
+  ui.setTab(2)
+  const alerts=screen()
+  assert.ok(alerts.includes(ui.t('alerts')) && !alerts.includes('new-batch-three'))
+  tool.job.emit('close',130)
+})
+
 test('tab 5 renders live vertical meter beside the logs at every supported size',async()=>{
   const ui=session(), tool=ui.tools
   ui.setTab(4)

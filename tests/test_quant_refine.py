@@ -34,6 +34,68 @@ def quality(value, report=None):
 
 
 class RefineTests(TestCase):
+    def test_phase_limits_allocator_and_cleans_up_after_interrupt(self):
+        from heretic import quant_memory as memory
+        gpu = torch.device("cuda:0")
+        budget = memory.Budget(20*scale.GIB, 3*scale.GIB, 0, 20*scale.GIB)
+        with (patch.object(torch.cuda, "is_available", return_value=True),
+              patch.object(torch.cuda, "get_per_process_memory_fraction", return_value=.8),
+              patch.object(torch.cuda, "set_per_process_memory_fraction") as limit,
+              patch.object(torch.cuda, "mem_get_info", return_value=(17*scale.GIB, budget.total)),
+              patch.object(torch.cuda, "memory_allocated", return_value=0),
+              patch.object(torch.cuda, "synchronize") as sync,
+              patch.object(torch.cuda, "empty_cache") as clear,
+              patch.object(memory, "_snapshot", return_value=budget)):
+            with self.assertRaises(KeyboardInterrupt), ref._vram_phase("test"):
+                limit.assert_called_once_with(.75, gpu)
+                raise KeyboardInterrupt
+            limit.assert_called_with(.8, gpu)
+            sync.assert_called_once_with(gpu)
+            clear.assert_called_once_with()
+
+    def test_physical_pressure_shrinks_batches_before_oom_and_can_recover(self):
+        model = NS(device=torch.device("cuda:0"), safe=False, prefetch_ok=lambda: True)
+        with (patch.object(scale, "device_room", return_value=19*scale.GIB),
+              patch.object(torch.cuda, "memory_reserved", return_value=10*scale.GIB),
+              patch.object(torch.cuda, "memory_allocated", return_value=7*scale.GIB),
+              patch.object(torch.cuda, "empty_cache") as clear,
+              patch.object(torch.cuda, "mem_get_info", side_effect=[
+                  (2*scale.GIB, 24*scale.GIB), (5*scale.GIB, 24*scale.GIB),
+                  (19*scale.GIB, 24*scale.GIB)])):
+            self.assertEqual(scale._refine_plan(model, 16), (2, 1, False))
+            clear.assert_called_once_with()
+            self.assertEqual(scale._refine_plan(model, 14, backward=True), (14, 4, True))
+
+    def test_teacher_oom_retries_only_unwritten_windows_and_preserves_logits(self):
+        with job_fixture() as (job, schedule), decoder() as (model, _):
+            indices = [0, 1, 2, 3]
+            schedule["batches"] = [indices]
+            cache = TeacherCache(job, schedule, 41).reuse_across_jobs(job.folder/"shared")
+            model.prepare_batch(indices)
+            expected = model.ref.clone()
+            model.ref = None
+            compute = model.teacher_logits
+            calls = []
+            def run(batch, **kwargs):
+                calls.append(list(batch))
+                if batch == [2, 3]:
+                    raise torch.cuda.OutOfMemoryError("simulated")
+                return compute(batch, **kwargs)
+            def plan(model, n):
+                return min(2,n), min(2,n), False
+            with (patch.object(scale, "_refine_plan", side_effect=plan),
+                  patch.object(model, "teacher_logits", side_effect=run),
+                  patch.object(resume, "progress") as updates):
+                scale._build_reference(model, cache, indices, 3)
+            self.assertEqual(calls, [[0,1], [2,3], [2], [3]])
+            self.assertTrue(model.safe)
+            self.assertIsNone(model.source_head)
+            self.assertIsNone(model.ref)
+            self.assertIsNone(model.x)
+            updates.assert_called_with(phase="Refine", done=2, total=32, detail="BF16 2/2")
+            result = scale.normalize_logits(cache.read(indices).float())
+            torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
     def test_dispatch_is_separate_only(self):
         meta = dict(source="output", profile="IQ2_S")
         args = ["--quality","refine","a"*32,"b"*64,"model-Refine"]

@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 
 import numpy as np
@@ -32,6 +33,35 @@ LAYERS = 6
 FRACTION = 16
 # Keep the existing precision and sign bits even for mixed IQ/K layouts.
 VECTOR_KINDS = {kind for kind, (_, width) in SPECS.items() if width > 1}
+
+
+@contextmanager
+def _vram_phase(label):
+    """Keep benchmark and optimizer pools separate, including on resume."""
+    if not torch.cuda.is_available():
+        yield
+        return
+    import gc
+    from .quant_memory import _snapshot
+
+    device = torch.device("cuda:0")
+    previous = torch.cuda.get_per_process_memory_fraction(device)
+    try:
+        budget = _snapshot(device)
+        limit = budget.allowance(90)
+        if limit <= torch.cuda.memory_allocated(device):
+            raise torch.cuda.OutOfMemoryError("Refine: no room within the current GPU memory budget")
+        # An explicit allocator limit lets the smaller-batch retry run even
+        # when the driver would otherwise keep allocating in shared memory.
+        torch.cuda.set_per_process_memory_fraction(min(previous, limit/budget.total), device)
+        print(f"Refine · {label} · CUDA limit {limit/GIB:.2f} GiB · "
+              f"free {torch.cuda.mem_get_info(device)[0]/GIB:.2f} GiB", flush=True)
+        yield
+    finally:
+        torch.cuda.set_per_process_memory_fraction(previous, device)
+        torch.cuda.synchronize(device)
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 def _check(path, expected):
@@ -252,7 +282,8 @@ def _fit(job, path, scratch, schedule, start, rate):
 
 def _measure(path, tag, reference):
     begin = time.monotonic()
-    quality = quality_report(path, label=tag, reference=reference)
+    with _vram_phase(tag):
+        quality = quality_report(path, label=tag, reference=reference)
     rank = _rank(quality)
     print(f"Refine · {tag} · KL {rank[1]:.6f} · P95 {rank[2]:.6f} · "
           f"Top-1 {100*(1-rank[3]):.3f}% · NMSE {rank[4]:.6g}", flush=True)
@@ -312,10 +343,11 @@ def refine(job, prior, tmp):
         tag = f"round-{round_id}-" + ("iq-scale" if discrete else "scale")
         incumbent = state["refine_best"]
         print(f"Refine · {tag} · LR {rate:.7f}", flush=True)
-        source = _proposal(job, parent, schedule, start, incumbent) if discrete else parent
         slot = job.other()
         scratch = job.path(slot+".part")
-        steps, digest = _fit(job, source, scratch, schedule, start, rate)
+        with _vram_phase("KL"):
+            source = _proposal(job, parent, schedule, start, incumbent) if discrete else parent
+            steps, digest = _fit(job, source, scratch, schedule, start, rate)
         quality, seconds = _measure(scratch, tag, reference)
         _compatible(baseline, quality)
         rank = _rank(quality)

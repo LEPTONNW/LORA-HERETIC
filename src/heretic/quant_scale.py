@@ -19,6 +19,49 @@ from .quant_teacher import TeacherCache
 LR = .001
 
 
+def _refine_room(model):
+    """Check physical headroom as well as the allocator's reusable capacity."""
+    device = model.device
+    free, _ = torch.cuda.mem_get_info(device)
+    idle = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    if free < 8*GIB and idle >= GIB:
+        torch.cuda.empty_cache()
+        free, _ = torch.cuda.mem_get_info(device)
+    return min(device_room(device, 85 if model.safe else 90), max(0, free - GIB//2))
+
+
+def _refine_plan(model, remaining, *, backward=False):
+    # A window holds activations and vocabulary scores. The microbatch
+    # separately bounds attention scratch while a layer stays resident.
+    if model.device.type != "cuda":
+        return remaining, 1 if model.safe else WINDOWS_PER_PASS, False
+    room = _refine_room(model)
+    limits = ((16, 16), (8, 8), (6, 4), (4, 2), (0, 1))
+    count = min(remaining, next(n for gib, n in limits if room >= gib*GIB))
+    prefetch = not model.safe and room >= 8*GIB and model.prefetch_ok()
+    width = 1 if model.safe or room < 8*GIB else WINDOWS_PER_PASS
+    if backward and prefetch and room >= 16*GIB:
+        width = 4
+    return count, min(width, count), prefetch
+
+
+def _layer_log(step, phase, first, stop, count):
+    from .quant_resume import progress
+    last = 0.
+
+    def report(layer, layers):
+        nonlocal last
+        now = time.monotonic()
+        if layer not in (1, layers) and layer % 10 and now - last < 5:
+            return
+        last = now
+        print(f"Refine · {phase} · step {step}/{STEPS} · windows {first+1}-{stop}/{count} · "
+              f"layer {layer}/{layers}", flush=True)
+        # The optimizer checkpoint advances only after the entire backward pass.
+        progress(phase="Refine", done=step-1, total=STEPS, detail=f"{phase} {layer}/{layers}")
+    return report
+
+
 def _packed(reader):
     import dense31 as d
     for i in range(60):
@@ -84,7 +127,7 @@ class ResidualSpill:
 
 
 @torch.no_grad()
-def gradients(model, indices, teacher, params, *, prefetch, width):
+def gradients(model, indices, teacher, params, *, prefetch, width, logs=None):
     """Offload residuals to RAM, stage one layer ahead in both directions."""
     inputs = [torch.as_tensor(a[indices], device=model.device, dtype=torch.long) for a in model.training]
     model.prepare_inputs(*inputs)
@@ -105,6 +148,8 @@ def gradients(model, indices, teacher, params, *, prefetch, width):
     with (pipeline if prefetch else nullcontext(pipeline)) as pipe:
         x = model.x
         for i, payload in pipe.layers(layers, load):
+            if logs:
+                logs[0](i+1, len(layers))
             with pipe.lane(0):
                 y = _forward(model, i, x, payload[0], payload[1], width)
             incoming[i] = x.cpu()
@@ -127,6 +172,8 @@ def gradients(model, indices, teacher, params, *, prefetch, width):
 
         result = {}
         for i, payload in pipe.layers(reversed(layers), backward):
+            if logs:
+                logs[1](len(layers)-i, len(layers))
             with pipe.lane(0):
                 adjoint, local = _backward(model, i, payload[2], payload[0], payload[1], width, adjoint)
                 result[i] = {name: g.cpu() for name, g in local.items()}
@@ -135,7 +182,7 @@ def gradients(model, indices, teacher, params, *, prefetch, width):
     return loss, result
 
 
-def train_step(model, indices, teacher, params, rows):
+def train_step(model, indices, teacher, params, rows, *, refine_step=None):
     # Budget for all saved decoder inputs, not just the currently loaded layer.
     per_window = (model.cfg.num_hidden_layers * model.cfg.hidden_size *
                   model.training[0].shape[1] * torch.empty((), dtype=model.dtype).element_size())
@@ -148,20 +195,20 @@ def train_step(model, indices, teacher, params, rows):
         chunk = min(len(indices), 1 if model.safe else 4)
         print(f"GGUF · RAM 부족 · SSD residuals · {chunk} window(s)", flush=True)
     width = 1 if model.safe else WINDOWS_PER_PASS
-    prefetch = model.prefetch_ok()
-    if spill and model.device.type == "cuda":
-        free = device_room(model.device, 85 if model.safe else 90)
-        chunk = min(chunk, 2 if free < 8*GIB else 8 if free < 16*GIB else len(indices))
-        if free < 8*GIB:
-            prefetch, width = False, 1
+    prefetch = refine_step is None and model.prefetch_ok()
     if prefetch and device_room(model.device) >= 16*GIB:
         width = min(4, chunk)
     total, start, retries = 0., 0, 0
+    chunk_limit = chunk
     while start < len(indices):
+        if refine_step is not None:
+            chunk, width, prefetch = _refine_plan(model, min(chunk_limit, len(indices)-start), backward=True)
         stop = min(len(indices), start+chunk)
+        logs = None if refine_step is None else tuple(
+            _layer_log(refine_step, phase, start, stop, len(indices)) for phase in ("FWD", "BWD"))
         try:
             loss, partial = gradients(model, indices[start:stop], teacher[start*rows:stop*rows],
-                                      params, prefetch=prefetch, width=width)
+                                      params, prefetch=prefetch, width=width, logs=logs)
         except (MemoryError, RuntimeError) as exc:
             if not recoverable(exc) or (not prefetch and width == 1 and chunk == 1 and (not spill or model.spill_path)):
                 raise
@@ -184,6 +231,7 @@ def train_step(model, indices, teacher, params, rows):
         if spill:
             model.spill_path = spill
         prefetch, width, chunk = False, 1, max(1, chunk//2)
+        chunk_limit = chunk
         retries += 1
         print(f"GGUF · scale KL · memory pressure · retry {start+1} with {chunk} window(s)", flush=True)
     if model.spill_path:
@@ -240,33 +288,36 @@ def _restore(job, shapes, signature):
     return params, moments, history
 
 
-def _build_reference(model, cache, indices):
-    """Reduce teacher batch on memory pressure, preserving the scheduled token order."""
-    from types import SimpleNamespace
-
-    width = len(indices)
-    if model.device.type == "cuda":
-        free = device_room(model.device)
-        width = min(width, 2 if free < 8*GIB else 8 if free < 16*GIB else 16)
-    while True:
-        write = cache.writer(indices, pieces=True)
-        model.teacher_cache = SimpleNamespace(writer=lambda _: write)
-        try:
-            for offset in range(0, len(indices), width):
-                model.prepare_batch(indices[offset:offset+width])
-                model.ref = None
-            return
-        except (MemoryError, RuntimeError) as exc:
-            if not recoverable(exc) or width == 1:
-                raise
-        finally:
-            model.teacher_cache = None
-            model.capture = None
-            model.source_head = None
-            model.ref = None
-        release(model)
-        width = max(1, width//2)
-        print(f"Refine · BF16 · retry with {width} windows", flush=True)
+def _build_reference(model, cache, indices, step):
+    """Only commit successful pieces, in schedule order, to the original cache slot."""
+    write = cache.writer(indices, pieces=True)
+    if write is None:
+        raise ValueError("Unknown BF16 reference batch")
+    offset, limit = 0, len(indices)
+    try:
+        while offset < len(indices):
+            chunk, width, prefetch = _refine_plan(model, min(limit, len(indices)-offset))
+            stop = offset+chunk
+            report = _layer_log(step, "BF16", offset, stop, len(indices))
+            print(f"Refine · BF16 · {chunk} windows · microbatch {width} · prefetch {prefetch}", flush=True)
+            try:
+                logits = model.teacher_logits(indices[offset:stop], prefetch=prefetch,
+                                              width=width, notify=report)
+            except (MemoryError, RuntimeError) as exc:
+                if not recoverable(exc) or (not prefetch and chunk == 1):
+                    raise
+            else:
+                write(logits)
+                del logits
+                offset = stop
+                continue
+            # Drop the failed traceback before clearing the allocator. Do not
+            # rewind the writer or recompute earlier successful windows.
+            release(model)
+            limit = max(1, chunk//2)
+            print(f"Refine · BF16 · retry window {offset+1} with up to {limit} windows", flush=True)
+    finally:
+        model.source_head = None
 
 
 def _train(model, cache, job, schedule, shapes, *, segment=None):
@@ -292,7 +343,7 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
         if not hit:
             print(f"GGUF · scale KL · rebuilding BF16 reference {start_step+index+1}/{STEPS}", flush=True)
             if segment:
-                _build_reference(model, cache, indices)
+                _build_reference(model, cache, indices, start_step+index+1)
             else:
                 model.teacher_cache = cache
                 model.prepare_batch(indices)
@@ -302,7 +353,8 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
             teacher = cache.read(indices)
             if teacher is None:
                 raise ValueError("Could not verify rebuilt RCO teacher")
-        stats = train_step(model, indices, teacher, params, cache.rows)
+        stats = train_step(model, indices, teacher, params, cache.rows,
+                           refine_step=start_step+index+1 if segment else None)
         del teacher
         # Scale-only Lion, no updates before every chunk has backpropagated.
         lr = rate * (1 - .9*index/max(1, count-1))

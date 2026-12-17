@@ -384,11 +384,12 @@ function quantLogRows(ui,w,height){
   const statusKey={done:'qpDone',kept:'qpKept',failed:'qpFailed',ready:'qpReady',paused:'qpPaused'}
   const step=t('qpStep',index+1,steps.length)
   const detail=p.count || (active?t('qpCurrent'):t(statusKey[status]))
+  const layer=active && p.phase==='Refine' && p.count.split(' · ')[1]
   const spare=height-1-steps.length
   if(spare>=2)contents.push(split(inside,muted(t('qpStages')),sub(active?step:t(statusKey[status]))))
   if(spare>=4)contents.push(rule(inside))
   // Keep the current step in view even in a short window.
-  const capacity=Math.min(steps.length,height-1-contents.length-(spare>=1?1:0))
+  const capacity=Math.min(steps.length,height-1-contents.length-(spare>=1 || layer?1:0))
   const first=clamp(index-Math.floor(capacity/2),0,steps.length-capacity)
   for(let i=first;i<first+capacity;i++){
     const done=i<index || complete
@@ -396,18 +397,20 @@ function quantLogRows(ui,w,height){
     const mark=done?'✓':!here?'·':status==='failed'?'!':status==='paused'?'Ⅱ':'›'
     const label=t(status==='kept' && i===index?'qpKept':'qp'+steps[i])
     const number=String(i+1).padStart(2,'0')
-    const pct=here && spare<1?' '+percent(p.fraction*100):''
+    const pct=here && spare<1 && !layer?' '+percent(p.fraction*100):''
     const lead=inside>=widthOf(label+pct)+5?[muted(number+' ')]:[]
     const stage=[lead,title(mark+' ',done?mint:here?color:line),
       piece(label,here?status==='failed'?red:gold:done?ink:faint,here)]
     contents.push(split(inside,stage,title(pct,color)))
   }
-  if(spare>=1){
+  if(spare>=1 || layer){
     if(spare>=3)contents.push(rule(inside))
     const current=percent(p.fraction*100)
     const text=complete?t(statusKey[status]):detail
     const short=spare>=5 || widthOf(text)+widthOf(current)+1>inside?text.split(' · ')[0]:text
-    contents.push(split(inside,sub(short),title(' '+current,color)))
+    if(layer && spare<5)contents.push(split(inside,sub(text.split(' · ')[0]),title(layer,color)))
+    else contents.push(split(inside,sub(short),title(' '+current,color)))
+    if(layer && spare>=5)contents.push(sub(layer))
     if(spare>=5 && active && p.count && p.phase==='Joint'){
       const lion=p.count.split(' · ')[1]
       if(lion)contents.push(split(inside,muted('Lion'),sub(lion)))
@@ -763,7 +766,9 @@ function toolRows(ui,w,space){
     if(rows.length<space)rows.push(inset(w,panel,sub('     '+t('qGateNmse'))))
     return rows
   }
-  if(q && tool.job && space<20){
+  // A running refinement has no editable settings. Use the live log view
+  // at every height, including after a checkpoint resume or a resize.
+  if(q && tool.job && (tool.refining || space<20)){
     const description=tool.jobOutput?fileTail(tool.jobOutput+'.gguf',Math.max(16,w-36)):t('qMeasure')
     const tight=space<=tool.displayedProgress.steps.length+2
     if(!tight || !tool.downloadStatus && !tool.confirming)
@@ -821,6 +826,8 @@ function toolRows(ui,w,space){
       line(4,'GGUF',tool.repair?t('qRefineStart')+'   →   '+p.sub:t('qRefineMissing'),tool.repair?mint:faint)
       if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineSafe'))))
       if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineInfo'))))
+      if(tool.progress?.config.quality==='refine' && space-rows.length>=3)
+        rows.push(...quantLogRows(ui,w,space-rows.length))
       return rows
     }
     line(2,t('qFilename'),tool.editing?tool.draft+'▏':filename,tool.editing?gold:ink)

@@ -177,11 +177,17 @@ def _logits(hidden, head, cap):
 
 
 @torch.no_grad()
-def _distribution(hidden, head, cap, chunk=8192, *, capture=None):
-    """One FP32 buffer per distribution. Normalize complete rows with bounded scratch."""
+def _raw_logits(hidden, head, cap, chunk=8192):
     logits = hidden.new_empty((len(hidden), len(head)), dtype=torch.float32)
     for dst, w in zip(logits.split(chunk, 1), head.split(chunk), strict=True):
         dst.copy_(_logits(hidden, w, cap))
+    return logits
+
+
+@torch.no_grad()
+def _distribution(hidden, head, cap, chunk=8192, *, capture=None):
+    """One FP32 buffer per distribution. Normalize complete rows with bounded scratch."""
+    logits = _raw_logits(hidden, head, cap, chunk)
     if capture is not None:
         capture(logits)
     return normalize_logits(logits)
@@ -290,7 +296,7 @@ class ModelKL:
         return dict(windows=indices, tokens=inputs[0].numel(), positions=int(self.used.sum()))
 
     @torch.no_grad()
-    def prepare_inputs(self, ids, pos, seg):
+    def prepare_inputs(self, ids, pos, seg, *, student=True):
         cfg = self.cfg
         if ids.shape[1] > cfg.sliding_window or cfg.num_kv_shared_layers:
             raise ValueError("Unsupported KL context")
@@ -308,45 +314,58 @@ class ModelKL:
             self.used = torch.where(seg[:, -1:] != 0, chat, self.used)
         scale = torch.tensor(cfg.hidden_size**.5, dtype=self.dtype)
         cpu_ids = ids.cpu()
-        self.x = (self.head[cpu_ids]*scale).to(self.device)
+        self.x = (self.head[cpu_ids]*scale).to(self.device) if student else None
         return cpu_ids, scale
 
     @torch.no_grad()
     def _reference(self, ids, pos, seg, *, prefetch=False):
+        hidden = self._teacher_hidden(ids, pos, seg, prefetch=prefetch)
+        self.ref = _distribution(hidden, self.source_head, self.cap, capture=self.capture)
+
+    @torch.no_grad()
+    def teacher_logits(self, indices, *, prefetch, width, notify):
+        """Refine needs only pre-softmax BF16 scores, with no student pass."""
+        inputs = [torch.as_tensor(a[indices], dtype=torch.long, device=self.device) for a in self.training]
+        hidden = self._teacher_hidden(*inputs, prefetch=prefetch, student=False, width=width, notify=notify)
+        return _raw_logits(hidden, self.source_head, self.cap)
+
+    def _teacher_hidden(self, ids, pos, seg, *, prefetch, student=True, width=WINDOWS_PER_PASS, notify=None):
         if self.source_head is None:
             import dense31 as d
             key = d.pre+"embed_tokens.weight"
             self.source_head = (self.reader.paged_head(key, True) if hasattr(self.reader, "paged_head")
                                 else d.read(key, "cpu"))
-        cpu_ids, scale = self.prepare_inputs(ids, pos, seg)
+        cpu_ids, scale = self.prepare_inputs(ids, pos, seg, student=student)
         cfg = self.cfg
         x = (self.source_head[cpu_ids]*scale).to(self.device)
+
+        def report(i):
+            if notify:
+                notify(i+1, cfg.num_hidden_layers)
+            elif i % 10 == 0:
+                suffix = " · prefetch" if prefetch else ""
+                print(f"RCO · KL reference · layer {i+1}/{cfg.num_hidden_layers}{suffix}", flush=True)
+
         if prefetch:
             from .quant_pipeline import Transfers
             with Transfers(self.device,1) as pipe:
                 def teacher(i,upload):
                     return self.read_layer(i, (), teacher=True, upload=upload)
                 for i, payload in pipe.layers(range(cfg.num_hidden_layers),teacher):
-                    if i % 10 == 0:
-                        print(f"RCO · KL reference · layer {i+1}/{cfg.num_hidden_layers} · prefetch", flush=True)
+                    report(i)
                     with pipe.lane(0):
-                        x = self.layer(i,x,teacher=True,prepared=payload)
-                        if i < self.first:
+                        x = self.layer(i,x,teacher=True,prepared=payload,width=width)
+                        if student and i < self.first:
                             self.x = self.layer(i,self.x)
                     pipe.join()
                     del payload
-            return self._finish_reference(x)
-        for i in range(cfg.num_hidden_layers):
-            if i % 10 == 0:
-                print(f"RCO · KL reference · layer {i+1}/{cfg.num_hidden_layers}", flush=True)
-            x = self.layer(i, x, teacher=True)
-            if i < self.first:
-                self.x = self.layer(i, self.x)
-        self._finish_reference(x)
-
-    def _finish_reference(self, x):
-        x = self.norm(x[self.used])
-        self.ref = _distribution(x, self.source_head, self.cap, capture=self.capture)
+        else:
+            for i in range(cfg.num_hidden_layers):
+                report(i)
+                x = self.layer(i, x, teacher=True, width=width)
+                if student and i < self.first:
+                    self.x = self.layer(i, self.x)
+        return self.norm(x[self.used])
 
     def prefetch_ok(self):
         from .quant_sampling import GIB, device_room, host_room
@@ -447,17 +466,16 @@ class ModelKL:
 
         return apply
 
-    def _spans(self):
+    def _spans(self, width=WINDOWS_PER_PASS):
         count = len(self.pos)
-        width = WINDOWS_PER_PASS
         for start in range(0, count, width):
             yield slice(start, min(start+width, count))
 
-    def layer(self, i, x, gates=None, *, teacher=False, prepared=None, choice=None):
+    def layer(self, i, x, gates=None, *, teacher=False, prepared=None, choice=None, width=WINDOWS_PER_PASS):
         apply = self._load_layer(i, gates, teacher=teacher, prepared=prepared, choice=choice)
         if self.training is None:
             return apply(x, slice(None))
-        return torch.cat([apply(x[span], span) for span in self._spans()])
+        return torch.cat([apply(x[span], span) for span in self._spans(width)])
 
     def _backward_layer(self, i, x, gates, adjoint, grad, *, prepared=None):
         if self.training is None:

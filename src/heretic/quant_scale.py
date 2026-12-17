@@ -52,15 +52,15 @@ def _layer_log(step, phase, first, stop, count, steps=STEPS):
 
     def report(layer, layers):
         nonlocal last
+        # Live positions are cheap pipe messages. They never advance the checkpoint.
+        progress(phase="Refine", done=step-1, total=steps,
+                 detail=f"{phase} {first+1}-{stop}/{count} · {layer}/{layers}")
         now = time.monotonic()
         if layer not in (1, layers) and layer % 10 and now - last < 5:
             return
         last = now
         print(f"Refine · {phase} · step {step}/{steps} · windows {first+1}-{stop}/{count} · "
               f"layer {layer}/{layers}", flush=True)
-        # The optimizer checkpoint advances only after the entire backward pass.
-        progress(phase="Refine", done=step-1, total=steps,
-                 detail=f"{phase} {first+1}-{stop}/{count} · {layer}/{layers}")
     return report
 
 

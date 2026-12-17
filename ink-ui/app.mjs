@@ -2,6 +2,7 @@
 import {createElement as h, useEffect, useReducer, useState} from 'react'
 import {render, useApp, useInput, usePaste, useWindowSize} from 'ink'
 import {Session} from './session.mjs'
+import {FPS} from './instruments.mjs'
 import {Screen, tabAt, exportActionAt} from './view.mjs'
 import {watchMouse} from './mouse.mjs'
 import {readLanguage, translator} from './i18n.mjs'
@@ -20,6 +21,10 @@ function App() {
     // Ink's key object currently omits function keys.
     function functionKeys(bytes) {
       const seq=String(bytes)
+      if (/^\x1b(?:OS|\[14~|\[\[D|\[S)$/.test(seq) && !ui.tools.exportPrompt && !ui.editing && !ui.tools.editing) {
+        ui.telemetry.mode=(ui.telemetry.mode+1)%3
+        refresh()
+      }
       if (/^\x1b(?:OQ|\[12~|\[\[B|\[Q)$/.test(seq)) ui.input('',{filterLog:true},exit)
       if (/^\x1b(?:OR|\[13~|\[\[C|\[R)$/.test(seq)) ui.input('',{expandLog:true},exit)
     }
@@ -59,7 +64,7 @@ function App() {
     if (ui.tab===4 && ui.tools.editing) {ui.tools.input(text,{});refresh();return}
     if (ui.editing && !ui.tab) {ui.edit(text,{}); refresh()}
   })
-  return h(Screen,{ui,columns,rows})
+  return h(Screen,{ui,columns,rows,animated:true})
 }
 
 if (!process.stdin.isTTY || !process.stdout.isTTY) {
@@ -67,7 +72,9 @@ if (!process.stdin.isTTY || !process.stdout.isTTY) {
   process.exitCode=1
 } else {
   const view=render(h(App),{
-    exitOnCtrlC:false, alternateScreen:true, incrementalRendering:true, maxFps:15,
+    // The plots own their 30 Hz clock. Allow an extra flush between frames
+    // for input and status changes, avoiding a second 34 ms rate limiter.
+    exitOnCtrlC:false, alternateScreen:true, incrementalRendering:true, maxFps:FPS*2,
     kittyKeyboard:{mode:'disabled'},
   })
   await view.waitUntilExit()

@@ -261,6 +261,8 @@ export class Workbench {
       events.on('line',line=>{
         let text=clean(line)
         if(!text)return
+        if(quant && this.job===child && /CUDA (?:error: )?out of memory|OutOfMemoryError|\b(?:CUDA|GPU) OOM\b|VRAM 부족/i.test(text))
+          this.ui.telemetry.pressureAt=performance.now()
         if(quant && stream===child.stdout){
           if(this.job!==child)return
           if(text.startsWith('HERETIC-REFINE-OUTPUT ')){
@@ -278,7 +280,7 @@ export class Workbench {
             return
           }
           if(text==='HERETIC-SAVED-SEPARATE'){child.savedSeparate=true;return}
-          if(this.progress?.observe(text)){this.ui.dirty=true;return}
+          if(this.progress?.observe(text,data=>this.ui.telemetry.quant(data))){this.ui.dirty=true;return}
           if(text.startsWith('HERETIC-DISK-LOW ')){
             this.diskStop(text.slice('HERETIC-DISK-LOW '.length))
             return
@@ -424,6 +426,7 @@ export class Workbench {
       output:this.outputName(),proceed:false
     } : null
     const job=this.job=this.launchQuant(args)
+    this.ui.telemetry.resetJob()
     this.progress=new QuantProgress({quality:this.quality,mixed:!!this.profile?.rco,
       measure:profile==='GSQ',repair:!!approved},card)
     this.progress.status='running'

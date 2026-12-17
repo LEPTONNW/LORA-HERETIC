@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -56,6 +57,25 @@ def progress(**data):
         print("HERETIC-QUANT " + json.dumps(data, separators=(",", ":")), flush=True)
 
 
+def report_point(tag, quality):
+    """Send only the three held-out metrics, including on checkpoint replay."""
+    if os.environ.get("HERETIC_INK_PROGRESS") != "1" or not isinstance(quality, dict):
+        return
+    metrics = quality.get("report_metrics") or quality.get("metrics")
+    if not isinstance(metrics, dict):
+        return
+    nmse = quality.get("report_mean_hidden_nmse")
+    if nmse is None:
+        layers = quality.get("layers")
+        if not layers or not all(isinstance(r, dict) and isinstance(r.get("hidden_state_nmse"),
+                                                                 (int, float)) for r in layers):
+            return
+        nmse = math.fsum(r["hidden_state_nmse"] for r in layers) / len(layers)
+    values = metrics.get("kl_divergence"), metrics.get("top1_agreement_pct"), nmse
+    if all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
+        progress(report=dict(tag=str(tag), kl=values[0], top1=values[1], nmse=values[2]))
+
+
 def pending():
     if not HOME.is_dir() or HOME.resolve() != HOME:
         return []
@@ -94,6 +114,13 @@ class Job:
                 self.state = json.loads(data)
             if self.state["version"] != VERSION or self.state["stage"] == "done":
                 raise ValueError("Incompatible or finished checkpoint")
+            if os.environ.get("HERETIC_INK_PROGRESS") == "1":
+                report_point("baseline", self.state.get("refine_initial"))
+                rows = self.state.get("refine_history") or self.state.get("records") or []
+                if isinstance(rows, list):
+                    for entry in rows[-64:]:
+                        if isinstance(entry, dict) and entry.get("report_metrics"):
+                            report_point(entry.get("tag", "GGUF"), entry)
         self.start = time.monotonic() - self.state["elapsed"]
 
     def path(self, name):
@@ -129,6 +156,8 @@ class Job:
                   replace="--replace-approved" in self.state["args"], status=self.state["stage"],
                   elapsed=int(self.state["elapsed"])))
         disk_guard.committed()
+        if "identity" in self.state:
+            progress(checkpoint=True)
 
     def bind(self, source, profile, name, signature, tokenizer, work, allocator, prior):
         identity = dict(source=source, profile=profile, name=name, signature=signature,

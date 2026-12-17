@@ -62,6 +62,41 @@ def decoder():
 
 
 class ScaleTests(TestCase):
+    def test_ink_checkpoint_wave_and_report_replay(self):
+        import os
+        metrics = dict(kl_divergence=.25, top1_agreement_pct=83.)
+        baseline = dict(metrics=metrics, layers=[dict(hidden_state_nmse=.2), dict(hidden_state_nmse=.4)])
+        history = [dict(tag="round-1-scale", report_metrics=metrics, report_mean_hidden_nmse=.1,
+                        selection_metrics=dict(kl_divergence=999))]
+        with patch.dict(os.environ, HERETIC_INK_PROGRESS="1"), patch.object(resume, "progress") as send:
+            with job_fixture() as (job, _):
+                send.reset_mock()
+                job.save("refine 4/8", refine_initial=baseline, refine_history=history)
+                send.assert_called_once_with(checkpoint=True)
+                send.reset_mock()
+                resume.Job(job.key)
+                points = [event.kwargs["report"] for event in send.call_args_list]
+                self.assertEqual([p["tag"] for p in points], ["baseline", "round-1-scale"])
+                self.assertAlmostEqual(points[0]["nmse"], .3)
+                self.assertEqual(points[1], dict(tag="round-1-scale", kl=.25, top1=83., nmse=.1))
+                send.reset_mock()
+                with patch.object(resume, "_json", side_effect=OSError("write failed")):
+                    with self.assertRaises(OSError):
+                        job.save("refine 5/8")
+                send.assert_not_called()
+
+    def test_layer_telemetry_is_independent_of_log_and_optimizer_cadence(self):
+        for kind in ("BF16", "FWD", "BWD"):
+            with patch.object(resume, "progress") as send, patch("builtins.print") as log, \
+                    patch.object(scale.time, "monotonic", return_value=90.):
+                notify = scale._layer_log(2, kind, 8, 16, 500, 8)
+                for n in range(1, 61):
+                    notify(n, 60)
+            self.assertEqual(log.call_count, 7)
+            self.assertEqual([call.kwargs for call in send.call_args_list], [
+                dict(phase="Refine", done=1, total=8, detail=f"{kind} 9-16/500 · {n}/60")
+                for n in range(1, 61)])
+
     def test_large_joint_cache_and_rebuild_match(self):
         outputs = []
         for full in (True,False):

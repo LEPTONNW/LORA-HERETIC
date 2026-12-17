@@ -160,6 +160,9 @@ class Hardware:
         self.device = C.c_void_p()
         self.gpu = self.vram = None
         self.ram = (0, 1)
+        self.cpu = None
+        self._cpu_ready = False
+        self.sensors = {}
         try:
             dll = C.WinDLL(str(Path(os.environ["SystemRoot"]) / "System32" / "nvml.dll"))
             if dll.nvmlInit_v2() == 0:
@@ -171,6 +174,11 @@ class Hardware:
             self.close()
 
     def sample(self):
+        cpu = psutil.cpu_percent(interval=None)
+        self.cpu = cpu if self._cpu_ready else None
+        self._cpu_ready = True
+        self.sensors = {}
+        self.gpu = self.vram = None
         vm = psutil.virtual_memory()
         self.ram = (vm.total - vm.available, vm.total)
         if self.nvml is None:
@@ -180,6 +188,25 @@ class Hardware:
             mem, util = (C.c_uint64 * 3)(), (C.c_uint32 * 2)()
             self.vram = None if self.nvml.nvmlDeviceGetMemoryInfo(self.device, mem) else (mem[2], mem[0])
             self.gpu = None if self.nvml.nvmlDeviceGetUtilizationRates(self.device, util) else util[0]
+            if self.gpu is not None:
+                self.sensors["memoryBusy"] = util[1]
+            # An unsupported optional sensor must not disable the other readings.
+            for key, name, args, scale in (
+                ("watts", "PowerUsage", (), 1000),
+                ("limit", "EnforcedPowerLimit", (), 1000),
+                ("temp", "Temperature", (0,), 1),
+                ("mhz", "ClockInfo", (1,), 1),
+                # Device-wide PCIe counters (KB/s), TX/RX from the GPU's perspective.
+                ("pcieTx", "PcieThroughput", (0,), 1),
+                ("pcieRx", "PcieThroughput", (1,), 1),
+            ):
+                try:
+                    value = C.c_uint()
+                    query = getattr(self.nvml, "nvmlDeviceGet" + name)
+                    if query(self.device, *args, C.byref(value)) == 0:
+                        self.sensors[key] = value.value / scale
+                except (AttributeError, OSError):
+                    continue
         except (AttributeError, OSError):
             self.close()
 

@@ -158,6 +158,7 @@ def run_draws(model, choices, width, prefetch):
 def evaluate(model, choices, *, check_memory=True):
     """Shared immutable endpoints, private streams, hidden states and gate gradients."""
     from .quant_kl import kl_adjoint
+    from .quant_resume import progress
 
     n = len(choices)
     device = model.device
@@ -170,6 +171,7 @@ def evaluate(model, choices, *, check_memory=True):
             return model.read_layer(i, choices, upload=upload)
 
         for i, payload in pipe.layers(layers,forward):
+            progress(layer=["FWD", i+1-model.first, len(layers)])
             if check_memory and n > 1 and host_room() < n*model.x.numel()*model.x.element_size():
                 raise Pressure("Insufficient RAM for parallel KL histories")
             outputs = []
@@ -207,6 +209,7 @@ def evaluate(model, choices, *, check_memory=True):
             return weights, inputs
 
         for i, payload in pipe.layers(reversed(layers),backward):
+            progress(layer=["BWD", model.cfg.num_hidden_layers-i, len(layers)])
             if i % 10 == 0:
                 print(f"RCO · KL backward · layer {i+1}/{model.cfg.num_hidden_layers} · {n} lane(s)",flush=True)
             weights, inputs = payload

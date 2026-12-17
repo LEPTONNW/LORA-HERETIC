@@ -243,6 +243,13 @@ def _examples():
 
 @torch.inference_mode()
 def quality_report(path, *, label="GGUF", reference=None):
+    from .quant_resume import report_point
+    quality = _quality_report(path, label=label, reference=reference)
+    report_point(label, quality)
+    return quality
+
+
+def _quality_report(path, *, label, reference):
     from .quant_resume import active
     if active is not None and "benchmark_recipe" in active.state:
         from .quant_bench import score

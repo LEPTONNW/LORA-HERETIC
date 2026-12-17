@@ -54,7 +54,8 @@ export class Logs {
   anchor = null
   page = 10
   width = 80
-  constructor(onPhase = () => {}, translate = () => translator('ko')) {
+  constructor(onPhase = () => {}, translate = () => translator('ko'), onLine) {
+    this.onLine = onLine
     this.onPhase = onPhase
     this.translate = translate
   }
@@ -81,6 +82,8 @@ export class Logs {
       }
     }
     const line = {time, text, tag, render}
+    // Journal replay at startup has a renderer. It is not live console traffic.
+    if(!render)this.onLine?.(tag)
     this.all.push(line)
     const isWarning = tag === 'ERROR' || tag === 'WARN'
     if (isWarning) this.alerts.push(line)

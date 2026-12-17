@@ -142,7 +142,10 @@ class Job:
             scale=bool(self.state.get("scale_kl_recipe")),
             second=bool(self.state.get("quality_policy")) and _quality(self.state["args"]) != "fast",
             repair=bool(prior),
-            lionSteps=(self.state.get("gsq_plus") or {}).get("steps")))
+            lionSteps=((self.state.get("gsq_plus") or {}).get("steps")
+                       or (self.state.get("block_schedule") or {}).get("steps")
+                       or ((self.state.get("joint_calibration") or {}).get("tokens", 0)+4095)//4096
+                       or None)))
 
     def open(self, stack, slot, *, keep=False):
         if slot not in ("a", "b"):

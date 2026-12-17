@@ -88,6 +88,38 @@ class ByteDP:
         return out
 
 
+def _chunked_draws(objective, choices, width, prefetch, indices, span, inputs, number):
+    """Reuse each hard assignment across chunks. Average by KL positions, not chunks."""
+    from .quant_pipeline import run_draws
+    totals = None
+    stats = dict(parallel=1, retry=False, prefetch=prefetch)
+    windows, tokens, positions = [], 0, 0
+    for start in range(0, len(indices), span):
+        chunk = indices[start:start+span]
+        data = objective.prepare_batch(chunk) if start else inputs
+        if data["windows"] != chunk or data["positions"] <= 0:
+            raise ValueError("Incomplete RCO KL chunk")
+        print(f"RCO · KL {number}/{STEPS} · windows {start+1}-{start+len(chunk)}/{len(indices)}", flush=True)
+        results, wave = run_draws(objective, choices, width, prefetch)
+        if wave["retry"]:
+            stats["retry"] = True
+            width, prefetch = 1, False
+        stats.update(unique_draws=wave["unique_draws"], prefetch=prefetch,
+                     parallel=max(stats["parallel"], wave["parallel"]))
+        n = data["positions"]
+        if totals is None:
+            totals = [(value*n, grad*n) for value, grad in results]
+        else:
+            totals = [(v+value*n, g.add_(grad, alpha=n))
+                      for (v, g), (value, grad) in zip(totals, results, strict=True)]
+        windows.extend(chunk)
+        positions += n
+        tokens += data["tokens"]
+    inputs.update(windows=windows, tokens=tokens, positions=positions,
+                  chunks=math.ceil(len(indices)/span))
+    return [(v/positions, g/positions) for v, g in totals], stats
+
+
 def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS,
              stop_at=None, offset=0, schedule=None, draw_limit=None):
     """objective returns actual forward KL and its derivative w.r.t. each alternative gate."""
@@ -111,13 +143,15 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
             break
         start = time.monotonic()
         inputs = {}
+        span = schedule.get("cache_windows") if schedule else None
         if schedule:
             # A global step, not a neighborhood-local Adam index. All
             # Gumbel draws use the same reference and the same input.
             indices = schedule["batches"][number-1]
-            inputs = objective.prepare_batch(indices)
-            print(f"RCO · KL {number}/{total} · {inputs['tokens']:,} input tokens · "
-                  f"{inputs['positions']:,} KL positions", flush=True)
+            inputs = objective.prepare_batch(indices[:span])
+            if not span:
+                print(f"RCO · KL {number}/{total} · {inputs['tokens']:,} input tokens · "
+                      f"{inputs['positions']:,} KL positions", flush=True)
         leaf = logits.detach().requires_grad_(True)
         values = []
         extra = {}
@@ -143,11 +177,21 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
                 rng = torch.Generator().manual_seed(714203 + draw_limit*(number-1) + j)
                 batch.append(sample(leaf,.01**(i/max(1,steps-1)),dp,rng))
             choices = [c for c,_ in batch]
-            scores,extra = run_draws(objective,choices,width,prefetch)
+            if span:
+                scores, extra = _chunked_draws(objective, choices, width, prefetch, indices,
+                                               span, inputs, number)
+            else:
+                scores,extra = run_draws(objective,choices,width,prefetch)
             extra.update(draws=draws,disagreement=disagreement(choices),
                          draw_seconds=round(time.monotonic()-started,6))
+        elif span:
+            batch = [sample(leaf, .01**(i/max(1, steps-1)), dp,
+                            torch.Generator().manual_seed(714203 + draws*(number-1) + j))
+                     for j in range(draws)]
+            scores, _ = _chunked_draws(objective, [c for c, _ in batch], 1, False, indices,
+                                       span, inputs, number)
         for j in range(draws):
-            if draw_limit:
+            if draw_limit or span:
                 _, z = batch[j]
                 value, grad = scores[j]
             else:
@@ -286,9 +330,9 @@ class ModelKL:
                              positions=int(self.used.sum()))
 
     @torch.no_grad()
-    def prepare_batch(self, indices):
+    def prepare_batch(self, indices, *, capture=None):
         self.ref = None  # Release the previous full-vocabulary distribution before rebuilding it.
-        self.capture = self.teacher_cache.writer(indices) if self.teacher_cache else None
+        self.capture = self.teacher_cache.writer(indices) if self.teacher_cache else capture
         inputs = [torch.as_tensor(a[indices], dtype=torch.long, device=self.device) for a in self.training]
         if self.adaptive and self.prefetch_ok():
             from .quant_pipeline import recoverable, release
@@ -694,7 +738,8 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
             model = (ModelKL(reader, options, job.kl_data, schedule["position_stride"],
                              schedule.get("chat_positions"))
                      if schedule else ModelKL(reader, options))
-            if schedule and job.state.get("scale_kl_recipe"):
+            if (schedule and job.state.get("scale_kl_recipe")
+                    and (not schedule.get("rolling") or job.state.get("full_joint_teacher"))):
                 from .quant_teacher import TeacherCache
                 model.teacher_cache = TeacherCache(job, schedule, model.cfg.vocab_size)
             if dynamic:

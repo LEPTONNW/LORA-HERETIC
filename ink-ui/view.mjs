@@ -700,8 +700,8 @@ function toolRows(ui,w,space){
     rows.push(inset(w,raised,title('‹  '+(tool.plus.draft||'_')+'%  ›   ',gold),title(t('qPlusTitle')+'   1–100%',mint)))
     if(plan){
       rows.push(inset(w,panel,title(num(plan.tokens)+' tokens  ·  '+num(plan.steps)+' Lion steps',blue)))
-      if(space>=8)rows.push(inset(w,panel,sub('100% = 16,777,216 × 20 = 335,544,320 tokens')))
-      if(space>=9)rows.push(inset(w,panel,sub(num(plan.windows)+' × 1,024 tokens')))
+      if(space>=8)rows.push(inset(w,panel,sub('1% = 4,096,000 · 100% = 335,544,320 tokens')))
+      if(space>=9)rows.push(inset(w,panel,sub(t('qPlusWindows').replace('{n}',num(plan.windows)))))
     }else rows.push(inset(w,raised,title(t('qPlusRange'),red)))
     rows.push(inset(w,panel,piece(t('qPlusSource'),mint)))
     rows.push(inset(w,panel,piece(t('qPlusWarning'),gold)))
@@ -839,7 +839,7 @@ function toolRows(ui,w,space){
     if(rows.length<room)rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
     if(rows.length<room && (tool.job || tool.detail))rows.push(inset(w,bg,title(tool.detail,blue)))
     if(rows.length<room){
-      const tokens={balanced:'262,144',high:'524,288'}[tool.quality]
+      const tokens={balanced:'2,048,000',high:'4,096,000'}[tool.quality]
       const hint=tool.repair?t('qRepairHint'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
         tokens?t('qMix')+' '+tokens+' tokens':tool.quality==='high_plus'?t('qPlusSource'):t('qCal')
       rows.push(inset(w,bg,sub(hint)))

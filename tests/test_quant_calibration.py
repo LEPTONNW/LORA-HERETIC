@@ -16,6 +16,40 @@ from heretic.quantization import TOOLS
 
 
 class CalibrationTests(TestCase):
+    def test_new_joint_and_kl_window_coverage(self):
+        from collections import Counter
+        from heretic import quant_plus_mix as mix, quant_plus as plus
+        from heretic.quant_teacher import required_bytes
+        for mode, count in (("balanced",2000),("high",4000)):
+            self.assertEqual(plus.JOINT_WINDOWS[mode],count)
+            budget = plus.SinglePass(count)
+            self.assertEqual(budget.steps,count//4)
+            self.assertEqual(budget.tokens,1024*count)
+            visited=[]
+            for step in range(budget.steps):
+                start,n,offset,sizes=budget.cohort(step)
+                self.assertLessEqual(n,128)
+                self.assertEqual(sizes,(1024,)*4)
+                visited.extend(range(start+offset,start+offset+len(sizes)))
+            self.assertEqual(visited,list(range(count)))
+            order=mix.schedule(count)
+            chats=mix._chat_rows(order)
+            self.assertEqual(len(chats),count//2)
+        info=dict(recipe=cal.LARGE,mode="high",tokens=4096000,tokens_per_window=1024,
+                  sha256="test",seed=cal.SEED,chat_windows=chats,chat_positions=cal.chat_positions(),
+                  chat_length=cal.CHAT_LENGTH,chat_prefix=cal.CHAT_PREFIX,languages=dict(Counter(order)),
+                  windows=dict(Counter("code" if k in mix.sources.CODE else k for k in order)))
+        schedule=cal.kl_schedule(info,32)
+        self.assertEqual(sorted(i for b in schedule["batches"] for i in b),list(range(count)))
+        self.assertTrue(all(len(b)==125 for b in schedule["batches"]))
+        self.assertEqual(len(set(schedule["comparison"])),16)
+        job=SimpleNamespace(state={"kl_calibration":info})
+        self.assertEqual(required_bytes(job,262144),512*2**20)
+        job.state["full_joint_teacher"]=True
+        self.assertEqual(required_bytes(job,262144),125*2**30)
+        with self.assertRaises(ValueError):
+            cal.kl_schedule(dict(info,chat_windows=chats[:-1]),32)
+
     def test_only_new_hq_and_balance(self):
         for mode, percent, old, enabled in (
                 ("balanced", None, False, True), ("high", None, False, True),
@@ -29,18 +63,19 @@ class CalibrationTests(TestCase):
                 self.assertNotIn("search_seconds", job.state)
             else:
                 self.assertEqual(job.state["search_seconds"], 18000 if mode == "balanced" else 36000)
-                self.assertEqual(job.state.get("joint_recipe",job.state.get("kl_recipe")), cal.ALIGNED)
+                self.assertEqual(job.state.get("joint_recipe",job.state.get("kl_recipe")), cal.LARGE)
 
     def test_preserve_old_joint_only_checkpoint_and_separate_plus(self):
         for percent, resumed in ((None, True), (None, False), (10, False)):
             state = dict(identity={}, joint_recipe=cal.RECIPE) if resumed else {}
             job = SimpleNamespace(state=state, save=state.update)
             cal.enable_for_new_job(job, "high", percent)
-            info = dict(sha256="abc", web_tokens=196608, tokens=266240)
+            state["identity"] = {"tokenizer":"test"}
+            info = dict(sha256="abc", web_tokens=196608, tokens=266240, tokenizer="test")
             with patch.object(cal, "build", return_value=(("data",), info)) as build:
                 cal.prepare(job, Path("."), "high")
                 build.assert_called_once()
-                self.assertEqual(build.call_args.kwargs["recipe"],cal.RECIPE if resumed else cal.ALIGNED)
+                self.assertEqual(build.call_args.kwargs["recipe"],cal.RECIPE if resumed else cal.LARGE)
                 self.assertEqual(hasattr(job, "kl_data"), not resumed)
                 self.assertEqual(hasattr(job, "joint_data"), percent is None)
                 if not resumed:

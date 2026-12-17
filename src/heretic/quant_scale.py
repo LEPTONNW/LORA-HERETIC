@@ -421,6 +421,41 @@ def _accumulate(model, cache, job, params, indices, step, signature, span):
     return stats, all(p["cache_hit"] for p in parts)
 
 
+def _joint_step(model, cache, indices, params, step, span):
+    """Accumulate every chunk before a single Lion update, even on the last short chunk."""
+    parts = []
+    for start in range(0, len(indices), span):
+        batch = indices[start:start+span]
+        teacher = None if cache.rolling else cache.read(batch)
+        hit = teacher is not None
+        print(f"GGUF · scale KL {step}/{STEPS} · windows {start+1}-{start+len(batch)}/{len(indices)}"
+              f" · {'RCO cache' if hit else 'BF16'}", flush=True)
+        if not hit:
+            # Generate only this batch. Without space for a full cache, it is
+            # consumed immediately, avoiding a second corpus-sized disk write.
+            model.teacher_cache = None if cache.rolling else cache
+            captured = []
+            def keep_latest(logits):
+                captured[:] = [logits.to(dtype=torch.bfloat16, device="cpu")]
+            model.prepare_batch(batch, capture=keep_latest if cache.rolling else None)
+            model.ref = None
+            model.capture = None
+            model.teacher_cache = None
+            if model.defer_teacher:
+                model.source_head = None
+            teacher = captured.pop() if cache.rolling else cache.read(batch)
+            if teacher is None:
+                raise ValueError("Could not verify rebuilt RCO teacher")
+        stats = train_step(model, batch, teacher, params, cache.rows,
+                           accumulation=(start, len(indices), None))
+        del teacher
+        parts.append(dict(stats, cache_hit=hit))
+    hits = sum(p["cache_hit"] for p in parts)
+    return dict(parts[-1], kl=math.fsum(p["kl"] for p in parts),
+                retries=sum(p["retries"] for p in parts), partial_batches=len(parts),
+                cache_hits=hits), hits == len(parts)
+
+
 def _train(model, cache, job, schedule, shapes, *, segment=None):
     steps = job.state.get("refine_steps", STEPS) if segment else STEPS
     start_step, count, rate = segment or (0, STEPS, LR)
@@ -438,7 +473,9 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
         if index < len(history):
             continue
         start = time.monotonic()
-        if segment and schedule.get("cache_windows"):
+        if not segment and schedule.get("cache_windows"):
+            stats, hit = _joint_step(model, cache, indices, params, index+1, schedule["cache_windows"])
+        elif segment and schedule.get("cache_windows"):
             stats, hit = _accumulate(model, cache, job, params, indices, start_step+index+1,
                                      signature, schedule["cache_windows"])
             job.state.pop("refine_partial", None)

@@ -62,6 +62,46 @@ def decoder():
 
 
 class ScaleTests(TestCase):
+    def test_large_joint_cache_and_rebuild_match(self):
+        outputs = []
+        for full in (True,False):
+            with job_fixture() as (job,schedule), decoder() as (model,shapes):
+                schedule.update(rolling=True, cache_windows=3, batches=[[0,1,2,3]])
+                job.state["full_joint_teacher"] = full
+                cache = TeacherCache(job,schedule,41)
+                self.assertEqual(cache.size,(4 if full else 3)*4*41*2)
+                if full:
+                    model.teacher_cache = cache
+                    for batch in ([0,1,2], [3]):
+                        model.prepare_batch(batch)
+                with patch.object(model,"prepare_batch",wraps=model.prepare_batch) as calls:
+                    params, history = scale._train(model,cache,job,schedule,shapes)
+                self.assertEqual(calls.call_count,0 if full else 2)
+                self.assertEqual(len(history),1)
+                self.assertEqual(history[0]["tokens"],64)
+                self.assertEqual(history[0]["positions"],16)
+                self.assertEqual(history[0]["cache_hit"],full)
+                outputs.append((params,history[0]["kl"]))
+        torch.testing.assert_close(*outputs)
+
+    def test_rco_same_assignments_weighted_by_chunk_positions(self):
+        class Objective:
+            def prepare_batch(self,batch):
+                self.batch = batch
+                return dict(windows=batch, tokens=len(batch)*1024, positions=len(batch)*64)
+            def __call__(self, choice):
+                mean = sum(self.batch)/len(self.batch)+choice[0]
+                return mean,torch.tensor([mean],dtype=torch.float64)
+        obj = Objective()
+        rows = list(range(125))
+        inputs = obj.prepare_batch(rows[:16])
+        scores, stats = kl._chunked_draws(obj, [[0],[1],[1]],1,False,rows,16,inputs,1)
+        self.assertEqual(inputs,dict(windows=rows,tokens=128000,positions=8000,chunks=8))
+        self.assertEqual(stats["unique_draws"],2)
+        for (value, gradient),expected in zip(scores,(62.,63.,63.),strict=True):
+            self.assertAlmostEqual(value,expected)
+            self.assertAlmostEqual(float(gradient[0]),expected)
+
     def test_output_patches_only_scale_bytes(self):
         raw = np.arange(68,dtype=np.uint8).reshape(1,2,34)
         raw[:,:,:2].view("<f2")[:] = .25

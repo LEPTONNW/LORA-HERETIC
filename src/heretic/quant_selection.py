@@ -300,8 +300,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     if job and job.state.get("joint_calibration") and not job.state.get("joint_finished"):
         from .quant_block import VALID
         data = job.state["joint_calibration"]
-        # Two alternating checkpoints, each with teacher and student BF16 streams.
-        positions = data["tokens"] + VALID * data["tokens_per_window"]
+        from .quant_calibration import LARGE
+        # Bounded cohorts replay training activations from the accepted prefix.
+        # Only validation must survive across blocks in those jobs.
+        positions = VALID * data["tokens_per_window"]
+        if data.get("recipe") != LARGE:
+            positions += data["tokens"]
         hidden = int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][1])
         streams = 2 * 2 * 2 * positions * hidden
         extra += sum(path.stat().st_size for slot in ("stream0.bin", "stream1.bin")
@@ -319,6 +323,17 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         streams = max(streams, 2*2*4*((elements+31)//32))
         extra += sum(path.stat().st_size for slot in ("scale-teacher.bin", "scale0.bin", "scale1.bin")
                      if (path := job.path(slot)).exists())
+        from .quant_calibration import LARGE
+        info = job.state.get("kl_calibration", {})
+        if info.get("recipe") == LARGE and "full_joint_teacher" not in job.state:
+            # Pin the storage decision before RCO. Resuming must never reinterpret
+            # a single rolling extent as a complete set of teacher distributions.
+            full = info["tokens"] // 16 * int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][0]) * 2
+            enough = shutil.disk_usage(work).free + extra >= 2*size + streams + full + 2*2**30
+            job.save(full_joint_teacher=enough)
+            if enough:
+                teacher_bytes = full
+            print(f"GGUF · BF16 teacher · {'full cache' if enough else 'rebuild per chunk'}", flush=True)
         print(f"GGUF · scale KL · {teacher_bytes/2**30:.2f} GiB temporary teacher cache", flush=True)
     needed = 2*size + streams + teacher_bytes + (2*2**30 if job else 256*2**20)
     if shutil.disk_usage(work).free + extra < needed:

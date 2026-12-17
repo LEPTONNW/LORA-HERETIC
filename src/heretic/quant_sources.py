@@ -46,7 +46,9 @@ MAX_BYTES = 49152
 
 def _groups(client, source, columns, limit):
     import pyarrow.parquet as pq
-    with _LimitedShard(client) as shard:
+    from .quant_calibration import _SequentialShard
+    reader = _SequentialShard if source.get("refine_stream") else _LimitedShard
+    with reader(client) as shard:
         shard.label = source["dataset"]
         shard.size = source["bytes"]
         shard.url = ("https://huggingface.co/datasets/" + shard.label + "/resolve/"
@@ -54,7 +56,7 @@ def _groups(client, source, columns, limit):
         with pq.ParquetFile(shard, pre_buffer=True) as table:
             if source.get("proportional"):
                 limit = table.num_row_groups
-                shard.limit = shard.size + 2**20
+                shard.limit = (2 if source.get("refine_stream") else 1) * shard.size + 2**20
             stop = table.num_row_groups if limit is None else min(limit, table.num_row_groups)
             for i in range(source.get("start_group", 0), stop):
                 group = table.read_row_group(i, columns=columns, use_threads=False)
@@ -88,12 +90,15 @@ def _language(client, source, tokenizer):
             if not host or host in hosts or len(row["text"] or "") < 700:
                 continue
             ids = _tokens(tokenizer, row["text"])
-            if not ids or tuple(ids) in seen:
+            if not ids:
+                continue
+            digest = hashlib.sha256(np.asarray(ids, dtype="<i4")).digest()
+            if digest in seen:
                 continue
             excerpt = tokenizer.decode(ids, skip_special_tokens=False)
             if len(LANG[label][1].findall(excerpt)) < (140 if label == "jpn_Jpan" else 300):
                 continue
-            seen.add(tuple(ids))
+            seen.add(digest)
             hosts.add(host)
             yield ids, dict(group=group, row=index, host=host, score=row["language_score"])
 

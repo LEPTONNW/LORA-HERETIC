@@ -19,7 +19,7 @@ from .quant_codes import SPECS, expand, repack
 from .quant_guard import metrics_vector, score_vector
 from .quant_kl import ModelKL, STEPS
 from .quant_report import _Weights, quality_report, report_line
-from .quant_refine_mix import RECIPE as MIX_RECIPE, MODES
+from .quant_refine_mix import RECIPE as MIX_RECIPE, RECIPES as MIX_RECIPES, MODES
 from .quant_sampling import GIB, host_room
 from .quant_resume import progress
 from .quant_scale import LR, _apply, _packed, _train
@@ -337,8 +337,9 @@ def refine(job, prior, tmp):
     from .quantization import resolve_model
 
     state = job.state
-    expanded = state.get("kl_recipe") == MIX_RECIPE
-    recipe = EXPANDED if expanded else RECIPE
+    expanded = state.get("kl_recipe") in MIX_RECIPES
+    unique = state.get("kl_recipe") == MIX_RECIPE
+    recipe = "refine-iq-v3" if unique else (EXPANDED if expanded else RECIPE)
     total = state["refine_steps"] if expanded else STEPS
     if expanded and total not in MODES.values():
         raise ValueError("Invalid refinement length")
@@ -353,8 +354,12 @@ def refine(job, prior, tmp):
         raise ValueError("Recorded GGUF layout or BPW differs from source")
     schedule = kl_schedule(state["kl_calibration"], total)
     if expanded:
+        if state["kl_calibration"]["recipe"] != state["kl_recipe"]:
+            raise ValueError("Refinement data recipe differs from the checkpoint")
+        epochs = schedule["epochs"]
+        tokens = state["kl_calibration"]["tokens"]
         print(f"Refine · {total//ROUND} rounds · {total} steps · "
-              f"{state['kl_calibration']['tokens'] * (total//ROUND):,} input tokens", flush=True)
+              f"{tokens:,} distinct-window tokens × {epochs} epoch(s) · {tokens*epochs:,} inputs", flush=True)
     reference = {} if host_room() >= 10*GIB else None
     if "refine_initial" not in state:
         print("Refine · ARA BF16 · baseline", flush=True)
@@ -464,11 +469,15 @@ def refine(job, prior, tmp):
                   kl_direction="source || gguf", optimizer="Lion", teacher="merged ARA BF16")
     if expanded:
         info = state["kl_calibration"]
-        report.update(requested_steps=total, epochs=total//ROUND, inputs_per_step=info["tokens"]//ROUND,
+        report.update(requested_steps=total, epochs=epochs, inputs_per_step=tokens*epochs//total,
+                      unique_windows=tokens//info["tokens_per_window"], unique_train_tokens=tokens,
+                      processed_train_tokens=report["tokens"], calibration_recipe=info["recipe"],
                       kl_positions=sum(s["positions"] for r in history for s in r["steps"]),
                       windows=info["windows"], languages=info["languages"], tasks=info["tasks"],
                       sources=info["sources"], iq_windows=16, last_six_lr_multiplier=.5,
                       code_weight=.25, report_code_guard=_code_safe(best, baseline, selection=False))
+        if unique:
+            report["source_sha256"] = info["source_sha256"]
         if report["tokens"] != info["tokens"] * report["epochs"]:
             raise ValueError("Incomplete refinement token coverage")
     progress(phase="Verify", done=1, total=1)

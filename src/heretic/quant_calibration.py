@@ -13,13 +13,15 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from .project_paths import ROOT
-from .quant_plus import DATASET, LENGTH, REVISION, SHARD, MIX_RECIPE, _RemoteShard, downloading
+from .quant_plus import (DATASET, LENGTH, REVISION, SHARD, UNIQUE_RECIPE, JOINT_WINDOWS,
+                         _RemoteShard, downloading)
 from .quant_resume import _path
 
 RECIPE = "fineweb-mix-v1"
 LEGACY_STACK = "fineweb-stack-v2"
 PUBLIC = "fineweb-stack-v3"
 ALIGNED = "fineweb-stack-chat-v4"
+LARGE = "fineweb-stack-chat-4m-v5"
 CHAT_LENGTH = 128
 CHAT_PREFIX = 40
 SENSITIVITY = "fineweb-stack-sensitivity-1024-v1"
@@ -69,18 +71,52 @@ class _LimitedShard(_RemoteShard):
         return data
 
 
+class _SequentialShard(_LimitedShard):
+    """Coalesce nearby parquet column reads, keeping at most one bounded range."""
+    buffer = b""
+    first = 0
+    span = 8 << 20
+
+    def needs_shard(self, pools, counts):
+        # When the last underfilled topic on this shard is full, a rarer
+        # topic may have already been scanned well into the next shard.
+        for label, goal in counts.items():
+            rows = pools[label]
+            if len(rows) < goal:
+                last = rows[-1][1] if rows else ()
+                if len(last) < 7 or last[6] <= self.shard_index:
+                    return True
+        return False
+
+    def read(self, size=-1):
+        if size < 0:
+            raise OSError("Expected a bounded parquet range")
+        end = min(self.size, self.pos + size)
+        if self.pos >= end:
+            return b""
+        if not (self.first <= self.pos and end <= self.first + len(self.buffer)):
+            start = self.pos
+            count = min(self.size-start, max(size, self.span))
+            self.buffer = super().read(count)
+            self.first = self.pos = start
+        result = self.buffer[self.pos-self.first:end-self.first]
+        self.pos = end
+        return result
+
+
 def _source_groups(source):
     import pyarrow.parquet as pq
     with pq.ParquetFile(source, pre_buffer=False) as table:
         # Deterministic, spread across the shard. Never fetch other columns.
         groups = list(range(table.num_row_groups))
-        random.Random(SEED).shuffle(groups)
+        if not isinstance(source, _SequentialShard):
+            random.Random(SEED).shuffle(groups)
         for i in groups[getattr(source, "start_group", 0):getattr(source, "stop_group", 64)]:
             chunk = table.read_row_group(i, columns=["text", "url", "score"], use_threads=False)
             yield i, chunk.to_pylist()
 
 
-def _select(tokenizer, source, counts=WEB, *, pools=None, checkpoint=None):
+def _select(tokenizer, source, counts=WEB, *, pools=None, checkpoint=None, accept=None):
     if pools is None:
         pools = {label: [] for label in counts}
     seen, hosts, fragments = set(), Counter(), set()
@@ -133,21 +169,31 @@ def _select(tokenizer, source, counts=WEB, *, pools=None, checkpoint=None):
                 record = [group, index, round(score, 4), digest]
                 if checkpoint:
                     record.extend([host, ordinal])
+                    if isinstance(source, _SequentialShard):
+                        record.append(source.shard_index)
                     tokens = np.asarray(tokens, dtype="<i4")
+                if accept is not None and not accept(label, tokens, record):
+                    continue
                 pools[label].append((tokens, record))
                 seen.add(digest)
                 hosts[host] += 1
                 fragments.update(pieces)
                 if checkpoint:
                     checkpoint(pools)
+                    if (isinstance(source, _SequentialShard) and len(pools[label]) == counts[label]
+                            and not source.needs_shard(pools, counts)):
+                        return pools, used
                     if all(len(pools[k]) >= n for k, n in counts.items()):
                         return pools, used
-            print(f"GSQ · FineWeb-Edu · {source.transferred/1e6:.1f} MB · " +
-                  " · ".join(f"{k} {len(pools[k])}/{v}" for k, v in counts.items()), flush=True)
+            if not isinstance(source, _SequentialShard) or ordinal % 16 == 0:
+                print(f"GSQ · FineWeb-Edu · {source.transferred/1e6:.1f} MB · " +
+                      " · ".join(f"{k} {len(pools[k])}/{v}" for k, v in counts.items()), flush=True)
             if all(len(pools[k]) == n for k, n in counts.items()):
                 return pools, used
     finally:
         groups.close()
+    if isinstance(source, _SequentialShard):
+        return pools, used
     raise ValueError("Insufficient distinct FineWeb-Edu excerpts for the requested topics.")
 
 
@@ -317,6 +363,13 @@ def fast_samples(segments):
 
 def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
     """Balance takes the first half of each subject and programming language."""
+    if recipe == LARGE and mode in JOINT_WINDOWS:
+        from .quant_plus_mix import joint_mix
+        from .quantization import tokenizer_hash
+        data, info = joint_mix(folder, cache, tokenizer_hash(folder), JOINT_WINDOWS[mode],
+                               f"GSQ · {mode}")
+        info.update(recipe=LARGE, mode=mode)
+        return data, info
     if mode not in ("balanced", "high") or recipe not in LAYOUTS:
         raise ValueError("Invalid calibration mix mode.")
     expanded = recipe != RECIPE
@@ -388,8 +441,10 @@ def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
 def kl_schedule(info, steps):
     """Recover train labels in build order without changing the v1 cache."""
     from . import quant_refine_mix
-    if info["recipe"] == quant_refine_mix.RECIPE:
+    if info["recipe"] in quant_refine_mix.RECIPES:
         return quant_refine_mix.schedule(info, steps)
+    if info["recipe"] == LARGE:
+        return _large_kl_schedule(info, steps)
     layout = LAYOUTS.get(info["recipe"])
     if (layout is None or info["mode"] != "high" or info["seed"] != SEED
             or info["windows"] != layout or info["tokens_per_window"] != LENGTH
@@ -435,6 +490,36 @@ def kl_schedule(info, steps):
                 position_stride=16)
 
 
+def _large_kl_schedule(info, steps):
+    from .quant_plus_mix import _chat_rows, schedule
+    from .quant_sources import CODE
+
+    order = schedule(JOINT_WINDOWS["high"])
+    labels = ["code" if k in CODE else k for k in order]
+    if (steps != 32 or info["mode"] != "high" or info["seed"] != SEED
+            or info["tokens_per_window"] != LENGTH or info["tokens"] != len(order)*LENGTH
+            or info["windows"] != Counter(labels) or info["languages"] != Counter(order)
+            or info["chat_windows"] != _chat_rows(order) or info["chat_positions"] != chat_positions()
+            or info["chat_length"] != CHAT_LENGTH or info["chat_prefix"] != CHAT_PREFIX):
+        raise ValueError("Invalid expanded KL calibration mix.")
+    chats = set(info["chat_windows"])
+    batches = [[] for _ in range(steps)]
+    comparison = []
+    offset = 0
+    for chat in (False, True):
+        for topic in dict.fromkeys(labels):
+            ix = [i for i, k in enumerate(labels) if k == topic and (i in chats) == chat]
+            comparison.append(ix[0])
+            for i in ix:
+                batches[offset % steps].append(i)
+                offset += 1
+    if any(len(b) != 125 or len(chats.intersection(b)) not in (62, 63) for b in batches):
+        raise ValueError("Incomplete KL coverage")
+    return dict(version=7, sha256=info["sha256"], batches=batches, comparison=comparison,
+                position_stride=16, chat_positions=info["chat_positions"],
+                rolling=True, cache_windows=16)
+
+
 def enable_for_new_job(job, mode, percent):
     # Register both stages before bind. A resumed joint-only mix must
     # retain the original KL protocol even if KL hasn't started yet.
@@ -444,11 +529,11 @@ def enable_for_new_job(job, mode, percent):
         from .quant_search import MODES
         job.state["search_seconds"] = MODES[mode]["seconds"]
     if mode in ("balanced", "high") and percent is None:
-        job.state["joint_recipe"] = ALIGNED
+        job.state["joint_recipe"] = LARGE
     if mode == "high":
-        job.state["kl_recipe"] = ALIGNED
+        job.state["kl_recipe"] = LARGE
         if percent is not None:
-            job.state["gsq_plus_recipe"] = MIX_RECIPE
+            job.state["gsq_plus_recipe"] = UNIQUE_RECIPE
         # High+ shares the High KL recipe. Preserve the stage list on resume.
         job.state["scale_kl_recipe"] = "ggml-scale-v1"
 
@@ -457,14 +542,19 @@ def prepare(job, folder, mode):
     from . import quant_refine_mix
     stages = [s for s in ("joint", "kl") if s + "_recipe" in job.state]
     recipes = {job.state[s + "_recipe"] for s in stages}
-    refining = stages == ["kl"] and recipes == {quant_refine_mix.RECIPE}
-    if not refining and (len(recipes) != 1 or not recipes <= LAYOUTS.keys()):
+    refining = stages == ["kl"] and job.state["kl_recipe"] in quant_refine_mix.RECIPES
+    if not refining and (len(recipes) != 1 or not recipes <= (LAYOUTS.keys() | {LARGE})):
         raise ValueError("Unsupported calibration recipe.")
     if "kl" in stages and mode != "high":
         raise ValueError("Full KL calibration requires High Quality.")
     if refining:
-        from .project_paths import ROOT
-        data, info = quant_refine_mix.build(folder, ROOT/"cache"/"gsq-plus", job.state["identity"]["tokenizer"])
+        data, info = quant_refine_mix.build(
+            folder, ROOT/"cache"/"gsq-plus", job.state["identity"]["tokenizer"],
+            steps=job.state["refine_steps"], recipe=job.state["kl_recipe"])
+    elif recipes == {LARGE}:
+        data, info = build(folder, mode, cache=ROOT/"cache"/"gsq-plus", recipe=LARGE)
+        if info.get("tokenizer") != job.state["identity"]["tokenizer"]:
+            raise ValueError("Tokenizer changed since starting calibration.")
     else:
         data, info = build(folder, mode, recipe=recipes.pop())
     records = {s + "_calibration": info for s in stages}
@@ -480,8 +570,9 @@ def prepare(job, folder, mode):
             rest += f" + {info['local_tokens']:,} legacy"
     else:
         rest = f"{info['tokens']-info['web_tokens']:,} local"
-    print(f"GSQ · {mode} · {info['web_tokens']:,} FineWeb-Edu + {rest} · "
+    title = f"Refine · {job.state['refine_steps']} steps" if refining else f"GSQ · {mode}"
+    print(f"{title} · {info['web_tokens']:,} FineWeb-Edu + {rest} · "
           f"{info['tokens']:,} tokens · {info['sha256'][:12]}", flush=True)
-    if info.get("recipe") == ALIGNED:
-        print(f"GSQ · {ALIGNED} · 한국어 {info['windows']['kor_Hang']} · 코드 {info['windows']['code']} · "
+    if info.get("recipe") in (ALIGNED, LARGE):
+        print(f"GSQ · {info['recipe']} · 한국어 {info['windows']['kor_Hang']} · 코드 {info['windows']['code']} · "
               f"대화 형식 {len(info['chat_windows'])}/{len(data[0])}구간", flush=True)

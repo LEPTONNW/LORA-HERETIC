@@ -26,6 +26,10 @@ FULL = 4096 * 4096 * EPOCHS
 # A bounded cohort replaces hundreds of GiB of simultaneous BF16 residuals.
 COHORT = 128
 MIX_RECIPE = "fineweb-stack-proportional-v1"
+GROW_RECIPE = "fineweb-stack-grow-v2"
+UNIQUE_RECIPE = "fineweb-stack-single-pass-v3"
+SEED_WINDOWS = 16_384
+JOINT_WINDOWS = {"balanced": 2000, "high": 4000}
 _event_lock = Lock()
 
 
@@ -47,9 +51,43 @@ def parse_percent(value):
     return int(value)
 
 
+def _pass(windows, tokens, step, *, repeat=False):
+    """Only v2 checkpoints wrap back to the beginning of the pool."""
+    left = min(BATCH, tokens - step * BATCH)
+    if step < 0 or left <= 0:
+        raise IndexError(step)
+    row = step * WIDTH
+    if repeat:
+        row %= windows
+    if row >= windows:
+        raise ValueError("Insufficient distinct GSQ windows")
+    start = row // COHORT * COHORT
+    sizes = tuple(min(LENGTH, n) for n in range(left, 0, -LENGTH))
+    return start, min(COHORT, windows-start), row-start, sizes
+
+
+@dataclass(frozen=True)
+class SinglePass:
+    windows: int
+    percent = None
+
+    @property
+    def tokens(self):
+        return self.windows * LENGTH
+
+    @property
+    def steps(self):
+        return (self.windows + WIDTH - 1) // WIDTH
+
+    def cohort(self, step):
+        return _pass(self.windows, self.tokens, step)
+
+
 @dataclass(frozen=True)
 class Budget:
     percent: int
+    legacy: bool = False
+    repeat: bool = False
 
     def __post_init__(self):
         if type(self.percent) is not int or not 1 <= self.percent <= 100:
@@ -57,6 +95,8 @@ class Budget:
 
     @property
     def tokens(self):
+        if not self.legacy and self.percent == 1:
+            return JOINT_WINDOWS["high"] * LENGTH
         return (FULL * self.percent + 50) // 100
 
     @property
@@ -65,10 +105,15 @@ class Budget:
 
     @property
     def windows(self):
+        if not self.legacy:
+            count = (self.tokens + LENGTH - 1) // LENGTH
+            return min(SEED_WINDOWS, count) if self.repeat else count
         return ((self.steps + EPOCHS - 1) // EPOCHS) * WIDTH
 
     def cohort(self, step):
         """Zero-based step -> contiguous group of windows, batch offset, active token counts."""
+        if not self.legacy:
+            return _pass(self.windows, self.tokens, step, repeat=self.repeat)
         if not 0 <= step < self.steps:
             raise IndexError(step)
         group, local = divmod(step, COHORT // WIDTH * EPOCHS)
@@ -173,25 +218,37 @@ def _encode(folder, size):
 
 @dataclass
 class Calibration:
-    budget: Budget
+    budget: Budget | SinglePass
     ids: np.ndarray
     metadata: dict
     job: object = None
+    positions: np.ndarray | None = None
+    segments: np.ndarray | None = None
 
     def __post_init__(self):
         if self.ids.shape != (self.budget.windows, LENGTH) or self.ids.dtype != np.int32:
             raise ValueError("Incorrect GSQ+ token cache dimensions")
+        if (self.positions is None) != (self.segments is None) or any(
+                a is not None and a.shape != self.ids.shape for a in (self.positions, self.segments)):
+            raise ValueError("Inconsistent GSQ context dimensions")
 
 
 def prepare(folder, cache, tokenizer, percent, job):
-    budget = Budget(percent)
+    recipe = job.state.get("gsq_plus_recipe") if job else None
+    budget = Budget(percent, legacy=recipe not in (GROW_RECIPE, UNIQUE_RECIPE),
+                    repeat=recipe == GROW_RECIPE)
     size = budget.windows * LENGTH
     # Cache just the token IDs, extending the same file for a larger request.
     # Pin the tokenizer, revision and ordered token digest for deterministic resume.
     if cache.resolve() != cache:
         raise ValueError("Unsafe GSQ+ cache directory")
     cache.mkdir(parents=True, exist_ok=True)
-    recipe = job.state.get("gsq_plus_recipe") if job else None
+    if recipe == UNIQUE_RECIPE:
+        from .quant_plus_unique import prepare_unique
+        return prepare_unique(folder, cache, tokenizer, budget, job)
+    if recipe == GROW_RECIPE:
+        from .quant_plus_mix import prepare_growing
+        return prepare_growing(folder, cache, tokenizer, budget, job)
     if recipe is not None:
         if recipe != MIX_RECIPE:
             raise ValueError("Unsupported GSQ+ data recipe")
@@ -266,19 +323,27 @@ class Cohorts:
         from .quant_block import NAMES, Packed, _context, forward
         from .quant_plus_state import check_pause
 
-        # Every independent 1024-token window has
-        # the same causal mask and positions, including the final masked loss.
-        pos = torch.arange(LENGTH)[None]
-        seg = torch.zeros_like(pos)
+        if hasattr(self.calibration, "read_batch"):
+            tokens, positions, segments = self.calibration.read_batch(start, count)
+            pos, seg = (torch.as_tensor(a,dtype=torch.long) for a in (positions,segments))
+        elif self.calibration.positions is None:
+            tokens = self.calibration.ids[start:start+count]
+            pos = torch.arange(LENGTH)[None].expand(count, -1)
+            seg = torch.zeros_like(pos)
+        else:
+            tokens = self.calibration.ids[start:start+count]
+            pos, seg = (torch.as_tensor(v[start:start+count], dtype=torch.long)
+                        for v in (self.calibration.positions, self.calibration.segments))
         cache = torch.device("cpu") if parts > 1 else device
-        ids = torch.from_numpy(self.calibration.ids[start:start+count]).long()
+        ids = torch.from_numpy(tokens).long()
         ref, inp = self.embeddings(ids, config)
-        print(f"GSQ+ · block {index+1} · windows {start+1}–{start+count}/"
+        label = "GSQ+" if self.calibration.budget.percent else "GSQ"
+        print(f"{label} · block {index+1} · windows {start+1}–{start+count}/"
               f"{self.calibration.budget.windows} · replay {index} layers", flush=True)
         for layer in range(index):
             check_pause()
             weights = d.layerweights(layer, "cpu")
-            prev, (ctx,) = _context(config, layer, weights, pos, seg, device)
+            prev, contexts = _context(config, layer, weights, pos, seg, device)
             keys = d.paths(layer)
             for dest in (ref, inp):
                 matrices = {}
@@ -293,16 +358,16 @@ class Cohorts:
                 del source
                 for j in range(count):
                     check_pause()
-                    dest[j:j+1].copy_(forward(prev, dest[j:j+1].to(device), matrices, None, *ctx, parts)[1])
+                    dest[j:j+1].copy_(forward(prev, dest[j:j+1].to(device), matrices, None, *contexts[j], parts)[1])
                 del matrices
-            del prev, ctx, weights
+            del prev, contexts, weights
             if (layer+1) % 5 == 0:
-                print(f"GSQ+ · block {index+1} · replay {layer+1}/{index}", flush=True)
-        _, (ctx,) = _context(config, index, state, pos, seg, device)
+                print(f"{label} · block {index+1} · replay {layer+1}/{index}", flush=True)
+        _, contexts = _context(config, index, state, pos, seg, device)
         original = {k: state[v].to(cache) for k, v in NAMES.items() if v in state}
         targets = []
         for j in range(count):
             check_pause()
             targets.append(tuple(y.cpu() for y in forward(
-                block, ref[j:j+1].to(device), original, None, *ctx, parts)))
-        return inp, targets, ctx
+                block, ref[j:j+1].to(device), original, None, *contexts[j], parts)))
+        return inp, targets, contexts

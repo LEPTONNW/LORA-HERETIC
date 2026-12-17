@@ -16,7 +16,7 @@ def required_bytes(job, vocabulary):
     from .quant_kl import STEPS
     schedule = kl_schedule(info, job.state.get("refine_steps", STEPS))
     stride = schedule["position_stride"]
-    if schedule.get("rolling"):
+    if schedule.get("rolling") and not job.state.get("full_joint_teacher"):
         windows = schedule.get("cache_windows", max(map(len, schedule["batches"])))
         return windows * (info["tokens_per_window"] // stride) * vocabulary * 2
     return (info["tokens"] // stride) * vocabulary * 2
@@ -37,6 +37,8 @@ class TeacherCache:
             raise ValueError("Incompatible teacher schedule")
         key = [state["scale_kl_recipe"], identity["signature"], identity["tokenizer"],
                self.vocab, info["tokens_per_window"], schedule]
+        if state.get("full_joint_teacher"):
+            key.append("full_joint_teacher")
         self.signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
         saved = state.setdefault("scale_teacher", dict(signature=self.signature, digests={}))
         if saved["signature"] != self.signature:
@@ -56,7 +58,7 @@ class TeacherCache:
         if len(self.batches) != len(batches) or offset != expected:
             raise ValueError("Incomplete scale KL cache layout")
         self.size = offset
-        self.rolling = schedule.get("rolling", False)
+        self.rolling = schedule.get("rolling", False) and not state.get("full_joint_teacher")
         if self.rolling:
             # One mapped extent per job. Reuse follows the optimizer/gradient
             # payload commit and atomic state.json update.

@@ -890,7 +890,7 @@ async function completedScan(quality='high',profile='Q4_K_M',code=0){
 test('quantization durations are estimates in all locales',()=>{
   for(const language of languages){
     const t=translator(language)
-    for(const [mode,hours] of [['Fast',4],['Balance',9],['High',18]]){
+    for(const [mode,hours] of [['Fast',4],['Balance',11],['High',20]]){
       const estimate=t('q'+mode+'Time')
       assert.ok(estimate.startsWith(String(hours)) && estimate.endsWith('+'))
       assert.ok(t('q'+mode+'Warning').includes(estimate))
@@ -1044,16 +1044,22 @@ test('High Quality+ offers an explicit 1–100% choice before launching the work
   press('return')
   assert.equal(tool.confirming,'plus')
   press('leftArrow')
+  assert.deepEqual(tool.plusPlan,{percent:1,tokens:4096000,steps:1000,windows:4000})
   for(let p=1;p<=100;p++){
     assert.equal(tool.plusPlan.percent,p)
+    const tokens=Math.max(4096000,Math.round(335544320*p/100))
+    assert.equal(tool.plusPlan.tokens,tokens)
+    assert.equal(tool.plusPlan.windows,Math.ceil(tokens/1024))
+    assert.equal(tool.plusPlan.steps,Math.ceil(tokens/4096))
+    assert.equal(tool.plusPlan.windows,Math.ceil(tokens/1024))
     press('rightArrow')
   }
-  assert.deepEqual(tool.plusPlan,{percent:100,tokens:335544320,steps:81920,windows:16384})
+  assert.deepEqual(tool.plusPlan,{percent:100,tokens:335544320,steps:81920,windows:327680})
   for(const language of languages){
     ui.t=translator(language)
     const screen=Screen({ui,columns:124,rows:32}).props.children
       .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
-    for(const part of ['335,544,320','81,920','FineWeb-Edu',ui.t('qPlusTitle')])assert.ok(screen.includes(part),part)
+    for(const part of ['335,544,320','327,680','81,920','FineWeb-Edu',ui.t('qPlusTitle')])assert.ok(screen.includes(part),part)
   }
   press('escape')
   assert.equal(calls.length,0)

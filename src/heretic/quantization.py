@@ -561,10 +561,10 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
             from .quant_calibration import ALIGNED
             if not (folder / "layerwise-ara.json").is_file():
                 raise ValueError("ARA 병합 기록이 없습니다.")
-            from .quant_refine_mix import RECIPE as refine_mix
+            from .quant_refine_mix import RECIPE as refine_mix, RECIPES as refine_mixes
             if "identity" not in job.state:
                 job.state.update(kl_recipe=refine_mix, refine_steps=REFINE_MODES[quality_mode])
-            elif job.state.get("kl_recipe") == refine_mix:
+            elif job.state.get("kl_recipe") in refine_mixes:
                 if job.state.get("refine_steps") != REFINE_MODES[quality_mode]:
                     raise ValueError("Refinement step count changed on resume")
             elif quality_mode == "refine":

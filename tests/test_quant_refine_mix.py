@@ -23,27 +23,30 @@ else:
     from test_quant_refine import quality
 
 
-def metadata():
-    order = quant_plus_mix.schedule(mix.WINDOWS)
-    return dict(recipe=mix.RECIPE, sha256="mix", languages=dict(Counter(order)), tokens=4096000,
+def metadata(steps, recipe=mix.RECIPE):
+    order = quant_plus_mix.schedule(mix.window_count(steps, recipe))
+    return dict(recipe=recipe, sha256="mix", source_sha256="raw", languages=dict(Counter(order)), tokens=len(order)*1024,
                 tokens_per_window=1024, sources=[], tasks={},
                 windows=dict(Counter("code" if k in quant_sources.CODE else k for k in order)))
 
 
 class MixTests(TestCase):
     def test_full_passes_and_distinct_slots(self):
-        order = quant_plus_mix.schedule(4000)
         for mode, steps in mix.MODES.items():
             with job_fixture() as (job, _):
-                info = metadata()
+                info = metadata(steps)
+                order = quant_plus_mix.schedule(steps*500)
                 job.state.update(kl_calibration=info, refine_steps=steps)
                 schedule = mix.schedule(info, steps)
                 batches = schedule["batches"]
                 self.assertEqual(len(batches), steps)
-                for i in range(0, steps, 8):
-                    self.assertEqual(sorted(sum(batches[i:i+8], [])), list(range(4000)))
+                self.assertEqual(schedule["epochs"],1)
+                self.assertEqual(info["tokens"], steps*512000)
+                self.assertEqual(sorted(i for batch in batches for i in batch), list(range(steps*500)))
+                self.assertEqual(info["windows"]["code"], steps*125)
                 for batch, iq in zip(batches, schedule["iq_batches"], strict=True):
                     self.assertEqual(len(batch), 500)
+                    self.assertEqual(sum(order[i] in quant_sources.CODE for i in batch),125)
                     self.assertEqual(len(set(iq)), 16)
                     self.assertTrue(set(iq).issubset(batch))
                     self.assertEqual({order[i] for i in iq}, set(order))
@@ -62,6 +65,17 @@ class MixTests(TestCase):
                     q._dispatch(args)
                     self.assertEqual(run.call_args.kwargs["quality_mode"], mode)
                     self.assertEqual(run.call_args.kwargs["save_mode"], "separate")
+
+    def test_legacy_refinement_replays_original_rounds_only(self):
+        for steps in mix.MODES.values():
+            info = metadata(steps, mix.REPEATED)
+            legacy = mix.schedule(info, steps)
+            self.assertEqual(legacy["version"],5)
+            self.assertEqual(legacy["epochs"],steps//8)
+            for i in range(0, steps, 8):
+                self.assertEqual(sorted(sum(legacy["batches"][i:i+8], [])), list(range(4000)))
+        with self.assertRaisesRegex(ValueError, "Invalid refinement schedule"):
+            mix.schedule(metadata(8), 32)
 
     def test_source_tasks_and_position_mask(self):
         text = 'def area(a, b):\n    """Return the area of a rectangle with the given sides."""\n    return a*b\nend = 0\n'
@@ -130,7 +144,7 @@ class MixTests(TestCase):
 
     def test_32_steps_ignore_plateau_and_keep_best_proposal(self):
         with job_fixture() as (job,_):
-            job.state.update(kl_recipe=mix.RECIPE, refine_steps=32, kl_calibration=metadata(),
+            job.state.update(kl_recipe=mix.RECIPE, refine_steps=32, kl_calibration=metadata(32),
                              scale_teacher={"signature":"test"})
             path = job.path("source.gguf")
             path.write_bytes(b"source")
@@ -163,5 +177,8 @@ class MixTests(TestCase):
             self.assertFalse(result["history"][1]["code_guard"])
             self.assertFalse(result["stopped_early"])
             self.assertEqual(result["tokens"],16384000)
+            self.assertEqual(result["unique_train_tokens"],16384000)
+            self.assertEqual(result["epochs"],1)
+            self.assertEqual(result["inputs_per_step"],512000)
             self.assertEqual(result["kl_positions"],1024000)
             self.assertTrue(result["passed"])

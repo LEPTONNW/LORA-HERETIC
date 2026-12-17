@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Fixed-size public calibration corpus for iterative refinement only."""
+"""Public calibration windows for refinement, including legacy repeated schedules."""
 from __future__ import annotations
 
 import ast
@@ -10,9 +10,18 @@ import textwrap
 from collections import Counter
 
 MODES = {"refine": 8, "refine16": 16, "refine24": 24, "refine32": 32}
-RECIPE = "refine-stack-4m-v1"
+REPEATED = "refine-stack-4m-v1"
+RECIPE = "refine-stack-unique-v2"
+RECIPES = (REPEATED, RECIPE)
 WINDOWS, LENGTH, STRIDE = 4000, 1024, 16
+PER_STEP = WINDOWS // 8
 ROWS = LENGTH // STRIDE
+
+
+def window_count(steps, recipe):
+    if steps not in MODES.values() or recipe not in RECIPES:
+        raise ValueError("Invalid refinement length or recipe")
+    return steps*PER_STEP if recipe == RECIPE else WINDOWS
 
 
 def _functions(text):
@@ -88,7 +97,7 @@ def _task_window(tok, row, label, preferred):
     return None
 
 
-def build(folder, cache, tokenizer_id):
+def build(folder, cache, tokenizer_id, *, steps=8, recipe=RECIPE):
     import numpy as np
     from . import quant_calibration as cal
     from .quant_plus_mix import collect_mix
@@ -97,13 +106,15 @@ def build(folder, cache, tokenizer_id):
     if cache.resolve() != cache:
         raise ValueError("Invalid refinement data directory")
     cache.mkdir(parents=True, exist_ok=True)
+    windows = window_count(steps, recipe)
     ids, tok, order, _, sources, topics, counts = collect_mix(
-        folder, cache, tokenizer_id, WINDOWS, "Refine · calibration")
-    if ids.shape != (WINDOWS, LENGTH) or len(order) != WINDOWS:
+        folder, cache, tokenizer_id, windows, "Refine · calibration", unique_refine=recipe == RECIPE)
+    if ids.shape != (windows, LENGTH) or len(order) != windows:
         raise ValueError("Incomplete refinement calibration")
-    pos = np.tile(np.arange(LENGTH, dtype="<i4"), (WINDOWS, 1))
+    raw_digest = hashlib.sha256(memoryview(ids).cast("B")).hexdigest()
+    pos = np.tile(np.arange(LENGTH, dtype="<i4"), (windows, 1))
     seg = np.zeros_like(pos)
-    scored = np.tile(np.arange(STRIDE-1, LENGTH, STRIDE, dtype="<i4"), (WINDOWS, 1))
+    scored = np.tile(np.arange(STRIDE-1, LENGTH, STRIDE, dtype="<i4"), (windows, 1))
     seen, tasks = Counter(), Counter()
     for i, label in enumerate(order):
         ordinal = seen[label]
@@ -123,17 +134,19 @@ def build(folder, cache, tokenizer_id):
         else:
             tasks["raw"] += 1
     if (np.any(np.diff(scored, axis=1) <= 0) or scored.min() < 0 or scored.max() >= LENGTH
-            or len({row.tobytes() for row in ids}) != WINDOWS):
+            or len({hashlib.sha256(row).digest() for row in ids}) != windows):
         raise ValueError("Invalid refinement windows or KL positions")
     data = ids, pos, seg, scored
     digest = hashlib.sha256()
     for a in data:
         digest.update(memoryview(a).cast("B"))
-    info = dict(recipe=RECIPE, tokenizer=tokenizer_id, sha256=digest.hexdigest(), sources=sources,
+    info = dict(recipe=recipe, tokenizer=tokenizer_id, sha256=digest.hexdigest(), sources=sources,
                 tokens_per_window=LENGTH, tokens=ids.size, windows=dict(topics), languages=dict(counts),
                 tasks=dict(tasks), web_tokens=sum(counts[k] for k in cal.WEB)*LENGTH,
                 stack_tokens=topics["code"]*LENGTH, local_tokens=0,
                 fineweb2_tokens=sum(counts[k] for k in ("kor_Hang", "jpn_Jpan", "cmn_Hani"))*LENGTH)
+    if recipe == RECIPE:
+        info.update(source_sha256=raw_digest, distinct_windows=windows)
     print(f"Refine · calibration · {ids.size:,} tokens · {dict(tasks)}", flush=True)
     return data, info
 
@@ -142,17 +155,19 @@ def schedule(info, steps):
     from .quant_plus_mix import schedule as mix_order
     from .quant_sources import CODE
 
-    order = mix_order(WINDOWS)
+    windows = window_count(steps, info["recipe"])
+    epochs = 1 if info["recipe"] == RECIPE else steps//8
+    order = mix_order(windows)
     domains = ["code" if label in CODE else label for label in order]
-    if (steps not in MODES.values() or info["recipe"] != RECIPE or info["tokens"] != WINDOWS * LENGTH
+    if (info["tokens"] != windows * LENGTH
             or info["tokens_per_window"] != LENGTH or info["languages"] != dict(Counter(order))
             or info["windows"] != dict(Counter(domains))):
         raise ValueError("Invalid refinement schedule")
-    # Each round covers the whole corpus. Shuffle within language strata,
-    # keeping the same source proportions at every step and across presets.
+    # Shuffle within each language across the full pool. Only legacy jobs
+    # repeat the same 4,000 rows with a different seed for each round.
     batches = []
-    for epoch in range(steps//8):
-        permutation = list(range(WINDOWS))
+    for epoch in range(epochs):
+        permutation = list(range(windows))
         rng = random.Random(314159 + epoch)
         for name in dict.fromkeys(order):
             group = [i for i, label in enumerate(order) if label == name]
@@ -160,7 +175,9 @@ def schedule(info, steps):
             rng.shuffle(shuffled)
             for i, idx in zip(group, shuffled, strict=True):
                 permutation[i] = idx
-        batches.extend(permutation[i:i+WINDOWS//8] for i in range(0, WINDOWS, WINDOWS//8))
+        batches.extend(permutation[i:i+PER_STEP] for i in range(0, windows, PER_STEP))
+    if len(batches) != steps or Counter(i for batch in batches for i in batch) != dict.fromkeys(range(windows), epochs):
+        raise ValueError("Incomplete refinement window coverage")
     iq = []
     for step, batch in enumerate(batches):
         groups = {name: [i for i in batch if order[i] == name] for name in dict.fromkeys(order)}
@@ -172,5 +189,6 @@ def schedule(info, steps):
         if len(set(sample)) != 16:
             raise ValueError("Incomplete IQ adjustment sample")
         iq.append(sample)
-    return dict(version=5, sha256=info["sha256"], batches=batches, domains=domains,
-                iq_batches=iq, position_stride=STRIDE, rolling=True, epochs=steps//8, cache_windows=125)
+    return dict(version=6 if info["recipe"] == RECIPE else 5, sha256=info["sha256"],
+                batches=batches, domains=domains, iq_batches=iq, position_stride=STRIDE,
+                rolling=True, epochs=epochs, cache_windows=125)

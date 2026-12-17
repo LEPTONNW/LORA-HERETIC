@@ -27,8 +27,8 @@ export class Workbench {
   get plusPlan(){
     const percent=Number(this.plus?.draft)
     if(!Number.isInteger(percent) || percent<1 || percent>100)return null
-    const tokens=Math.round(16777216*20*percent/100)
-    return {percent,tokens,steps:Math.ceil(tokens/4096),windows:Math.ceil(tokens/(20*4096))*4}
+    const tokens=Math.max(4_096_000,Math.round(335_544_320*percent/100))
+    return {percent,tokens,steps:Math.ceil(tokens/4096),windows:Math.ceil(tokens/1024)}
   }
   exportPrompt=null
   lowDisk=''
@@ -180,7 +180,7 @@ export class Workbench {
   get refining(){return !!refineSteps[this.quality]}
   get refineHint(){
     const steps=refineSteps[this.quality]
-    return this.ui.t('qRefineHint').replace('{steps}',steps).replace('{rounds}',steps/8)
+    return this.ui.t('qRefineHint').replace('{steps}',steps)
       .replace('{tokens}',(steps*512000).toLocaleString('en-US'))
   }
   get refinable(){

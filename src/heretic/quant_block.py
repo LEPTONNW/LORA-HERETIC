@@ -252,8 +252,8 @@ def sizing(config, index, packed, rows):
     # The logits, Lion state and BF16 tables are accounted separately by storage().
     variable = count*9 + heads*length*length*8 + length*config.intermediate_size*10
     if rows.public:
-        # Replay the prefix with one extra BF16 block and a single causal context.
-        fixed += count*2 + 2*length**2 + 4*length*spec.head_dim + 128*MIB
+        # Replaying a cohort uses at most a plain and a packed-chat context.
+        fixed += count*2 + 4*length**2 + 8*length*spec.head_dim + 128*MIB
     return fixed, variable, units
 
 
@@ -412,7 +412,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         draw_seed = seed + (k - 1) * accum + j
                         search.draw(base, temperature, draw_seed)
                         if public:
-                            mid, output = forward(block, cohort[i:i+1].to(device), base, gains, *ctx, parts)
+                            mid, output = forward(block, cohort[i:i+1].to(device), base, gains, *ctx[i], parts)
                             ref_mid, ref_output = (y.to(device) for y in targets_public[i])
                         else:
                             mid, output = run(inputs, i, base, gains)
@@ -508,7 +508,9 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         print(f"GSQ · block {index+1} · block validation NMSE original {before:.6g} · rows {comparison['rows']:.6g}"
               f" · full {comparison['full']:.6g} · selected {comparison['selected']}", flush=True)
     if public:
-        meta.update(validation_every=2, history_stride=stride, gsq_percent=budget.percent)
+        meta.update(validation_every=2, history_stride=stride)
+        if budget.percent is not None:
+            meta.update(gsq_percent=budget.percent)
     return proposed, ref, nxt, meta
 
 
@@ -609,13 +611,22 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     public = None
     total = steps*TRAIN*ids.shape[1]
     mixed = bool(job and job.state.get("joint_recipe"))
+    cohort_data = plus
     if mixed:
+        from .quant_calibration import LARGE
         if legacy or plus or (restored and not schedule):
             raise ValueError("Incompatible joint calibration checkpoint.")
         ids, pos, seg, count = mixed_windows(job, balanced, ids, pos, seg)
         indices = indices[-VALID:]
         steps, total = math.ceil(count / TRAIN), count * ids.shape[1]
         policy.update(steps=steps, indices=indices, calibration=job.state["joint_calibration"])
+        if job.state["joint_recipe"] == LARGE:
+            from .quant_plus import Calibration, SinglePass, COHORT
+            tokens, positions, segments = job.joint_data
+            cohort_data = Calibration(SinglePass(count), tokens, policy["calibration"],
+                                      job, positions, segments)
+            ids, pos, seg = (v[-VALID:].clone() for v in (ids, pos, seg))
+            policy["cohort_windows"] = COHORT
     if plus:
         from .quant_plus import LENGTH, WIDTH
         if legacy or ids.shape[1] != LENGTH or TRAIN != WIDTH or plus.job is not job:
@@ -631,12 +642,12 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     batching = f"{steps} steps × {TRAIN} windows"
     if mixed:
         batching = f"{steps} steps · {count} windows · {job.state['joint_recipe']}"
-    print(f"GSQ · {batching} · {count*ids.shape[1]:,} unique · "
+    print(f"GSQ · {batching} · {min(total, count*ids.shape[1]):,} unique · "
           f"{total:,} processed tokens/block", flush=True)
     reader = _Weights(handle, torch.device("cpu"), writable=True)
-    if plus:
+    if cohort_data:
         from .quant_plus import Cohorts
-        public = Cohorts(plus, reader)
+        public = Cohorts(cohort_data, reader)
     if restored:
         import hashlib
         from safetensors.torch import load_file
@@ -664,7 +675,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         for dest in embeds:
             dest.mul_(torch.tensor(config.hidden_size**.5, dtype=d.bf))
         del dest, matrix, pair
-    stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed,
+    stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed and not public,
                      guarded=bool(job and job.state.get("quality_policy")),
                      compare_full=bool(job and job.state.get("acceptance_policy") == ACCEPTANCE))
     del embeds
@@ -729,7 +740,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
                                                  and "layer" in r and not r.get("forward_only")]),
                 windows=indices, validation_windows=VALID, tokens_per_window=ids.shape[1],
                 train_windows=count, steps=steps, window_schedule="cyclic",
-                unique_train_tokens=min(count, steps*TRAIN)*ids.shape[1],
+                unique_train_tokens=min(total, count*ids.shape[1]),
                 processed_train_tokens=total,
                 layers=records, seconds=round(time.monotonic()-start, 3))
     if balanced:
@@ -741,7 +752,9 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
                       validation_indices=indices, windows=None, last_accumulation=count % TRAIN or TRAIN,
                       processed_train_tokens_total=total * (len(selected) if balanced else stop))
     if plus:
-        schedule = "proportional cohort replay" if plus.metadata.get("recipe") else "FineWeb-Edu cohort replay"
+        schedule = ("single pass" if not plus.budget.legacy and not plus.budget.repeat else
+                    "full passes before reuse" if not plus.budget.legacy else
+                    "proportional cohort replay" if plus.metadata.get("recipe") else "FineWeb-Edu cohort replay")
         report.update(gsq_plus=plus.metadata, window_schedule=schedule,
                       validation_indices=indices, windows=None)
     return report

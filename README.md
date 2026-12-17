@@ -37,6 +37,14 @@ I expect most people running models locally to use a quantized model in the end.
 
 **Double-click `Heretic_TUI.bat` in Windows File Explorer.** Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
 
+**Live charts.** Press `F4` to cycle through automatic sizing, a single row of readings, and hidden charts. A terminal of 130 columns by 36 rows or larger gives the graphs and logs more room. Smaller windows prioritize controls and logs.
+
+- The monitor samples hardware about four times a second. Numbers show the latest readings. Braille traces and heat strips show the last 12 seconds, with interpolated motion targeting 30 FPS. Missing readings appear as `—`.
+- Moving dots track log, progress, save and warning events from the last four seconds. On tab 5, the calibration loss is measured before a scale update. Use the separate report KL and Top-1 values to compare evaluated candidates.
+- On tab 5, the layer counter shows the worker’s latest position. The gold ◆ catches up one layer at a time. The blue forward sweep reverses and turns violet during backpropagation. In automatic mode, a dim sphere appears while waiting, a gold wave marks a completed checkpoint write, and the sphere settles into mint after a successful run. Red edges flag the VRAM threshold or a recent GPU memory error.
+- Work events light the CPU and VRAM links. Where NVIDIA telemetry is available, device-wide PCIe RX and TX rates influence particle speed and density. Other applications can contribute to those readings. Without those counters, only event timing and utilization drive the effect.
+- The quality charts show up to 64 candidate reports from this job, including available checkpoint history. Each chart has its own vertical scale. The arrows compare the latest two values. Lower KL and NMSE and higher Top-1 appear in mint. For the full sidebar, try a terminal of 140 columns by 42 rows.
+
 The first decision in a new search is **which weights to use for refusal scoring and the final LoRA merge**. Both paths start with the original BF16 checkpoint in `models\`.
 
 | Base | During the search | When you save the selected trial |

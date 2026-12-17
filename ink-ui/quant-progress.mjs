@@ -1,4 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+// The moving cursor always trails or matches an observed position. An optimizer
+// step and the live layer inside that step are independent counters.
+export function layerAt(motion,now){
+  if(!motion.ms || now>=motion.at+motion.ms)return motion.target
+  const x=Math.max(0,(now-motion.at)/motion.ms)
+  return motion.from+(motion.target-motion.from)*x*(1.4-.4*x)
+}
+
 // Track work units. A layer, candidate, or optimizer step is not a time estimate.
 function stages({mixed,measure,quality,repair,second,scale}){
   if(quality?.startsWith('refine'))return ['Prep','Refine','Verify','Save']
@@ -31,6 +39,11 @@ export class QuantProgress {
     return Math.min(99.9,Math.floor((this.index+this.fraction)*1000/this.steps.length)/10)
   }
   finish(code){
+    this.rotation=this.angle(performance.now())
+    this.endedAt=performance.now()
+    this.motion=null
+    this.pulses=[]
+    this.activity=null
     this.status=code===0?'done':code===3?'kept':code===130 || code===75?'paused':'failed'
     if(code===0 || code===3)this.move(this.steps.at(-1),1)
   }
@@ -77,13 +90,68 @@ export class QuantProgress {
     const c=this.candidate
     if(c && this.phase==='Search')this.move('Search',(c.n-1+fraction)/c.total,c.n+'/'+c.total)
   }
-  observe(text){
+  // Integrate motion from real worker timestamps. Each new event continues
+  // from the previous orientation, including when the pass changes direction.
+  angle(now){
+    if(!Number.isFinite(this.activity))return this.rotation??0
+    const dt=Math.max(0,Math.min(3400,now-this.activity))
+    return (this.rotation??0)+(this.direction??1)*1.33*(1-Math.exp(-dt/1150))
+  }
+  track(kind,target,total,key,at){
+    if(!Number.isInteger(target) || !Number.isInteger(total) || target<1 || target>total || total>4096)return
+    const prev=this.motion
+    const same=prev && prev.key===key && prev.kind===kind && prev.total===total && target>=prev.target
+    if(!same)this.pulses=[]
+    const from=same?layerAt(prev,at):target
+    const ms=from===target?0:Math.min(1100,Math.max(100,(target-from)*84,Math.min(260,(at-prev.at)*.8)))
+    this.motion={kind,key,at,total,from,target,ms}
+  }
+  observe(text,onEvent,at=performance.now()){
+    const phase=this.phase, count=this.count, fraction=this.fraction
+    const result=this.parse(text,data=>{
+      if(Array.isArray(data.layer)){
+        const [kind,n,total]=data.layer
+        if(['BF16','FWD','BWD'].includes(kind))this.track(kind,n,total,phase,at)
+      }
+      onEvent?.(data)
+    })
+    const changed=this.phase!==phase || this.count!==count || this.fraction!==fraction
+    let m
+    if((m=text.match(/^([^ ]+) KL · layer (\d+)\/(\d+)/))){
+      this.track('KL',+m[2],+m[3],m[1],at)
+    }else if(changed){
+      if(this.phase==='Refine' && (m=this.count.match(/^(.* · (BF16|FWD|BWD) .*?) · (\d+)\/(\d+)$/))){
+        this.track(m[2],+m[3],+m[4],m[1],at)
+      }else if(this.phase==='Joint' && (m=this.count.match(/^(\d+)\/(\d+)/))){
+        this.track('GSQ',+m[1],+m[2],this.phase,at)
+      }else this.motion=null
+    }else if(/^Bench · .* · logits |^Refine · .* · (selection|report) KL |^GGUF · scale KL /.test(text)){
+      this.motion=null
+    }
+    if(changed || this.motion?.at===at){
+      this.rotation=this.angle(at)%(Math.PI*2)
+      this.direction=this.motion?.kind==='BWD'?-1:1
+      this.activity=at
+      if(this.phase!==phase && !this.motion)this.pulses=[]
+      const pulses=this.pulses??=[]
+      // A closely spaced burst keeps an earlier packet in flight until it
+      // reaches the sphere. Never restart the same connector every frame.
+      if(!pulses.length || at-pulses.at(-1)>=150){
+        pulses.push(at)
+        while(at-pulses[0]>1050 || pulses.length>8)pulses.shift()
+      }
+    }
+    return result
+  }
+  parse(text,onEvent){
     let m
     const prefix='HERETIC-QUANT '
     if(text.startsWith(prefix)){
       let data
       try{data=JSON.parse(text.slice(prefix.length))}catch{return false}
       if(!data || typeof data!=='object')return false
+      onEvent?.(data)
+      if(data.calibration || data.report || data.layer || data.checkpoint)return true
       if(data.phase==='Save' && data.total>1)
         this.move('Save',data.done/data.total,data.done>data.total/2?'SHA-256':'GGUF')
       else if(data.phase==='Refine' && data.detail && data.total>0)
@@ -92,6 +160,13 @@ export class QuantProgress {
       else this.restore(data)
       return true
     }
+    // Only the held-out benchmark carries the "report" label. Keep calibration
+    // loss and selection metrics out of the benchmark display.
+    if(onEvent && text.includes('report KL ') &&
+      (m=text.match(/^Refine · ([a-z0-9-]+) · report KL ([\d.eE+-]+) nats .*? Top-1 ([\d.]+)% .*?mean layer NMSE ([\d.eE+-]+)/)))
+      onEvent({fromLog:true,report:{tag:m[1],kl:+m[2],top1:+m[3],nmse:+m[4]}})
+    if(onEvent && (m=text.match(/^GGUF · scale KL (\d+)\/\d+ · calibration loss \(pre-update\) ([\d.eE+-]+) nats/)))
+      onEvent({calibration:{step:+m[1],loss:+m[2]}})
     if(text.startsWith('GGUF · resume · '))this.restore({status:text.slice('GGUF · resume · '.length)})
     else if((m=text.match(/^GSQ · calibration(?: cache)? (\d+)\/(\d+)(?: · (\d+)\/(\d+) windows)?/))){
       const n=+m[1], total=+m[2]

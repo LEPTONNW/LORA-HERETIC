@@ -24,6 +24,7 @@ def _catalog():
                             for row in layers)):
                 item["lastScores"] = dict(kl=metrics.get("kl_divergence"), top1=metrics.get("top1_agreement_pct"),
                                           nmse=sum(row["hidden_state_nmse"] for row in layers)/60)
+                item["layerNmse"] = [row["hidden_state_nmse"] for row in layers]
         yield item
 
 
@@ -37,15 +38,28 @@ def monitor():
     formats = [dict(profile=name, sub=folder, bpw=TARGETS.get(name), rco=name in RCO,
                     bpwRange=MANUAL_LIMITS.get(name), gibPerBpw=MODELSIZE / 8 / 2**30)
                for name, folder in PROFILES.items()]
+    once = "--once" in sys.argv
+    next_catalog = 0.0
+    next_sample = time.monotonic()
     try:
         while True:
+            time.sleep(max(0, next_sample - time.monotonic()))
+            now = time.monotonic()
+            next_sample = now + 0.25
             hardware.sample()
+            sample = dict(gpu=hardware.gpu, vram=hardware.vram, ram=hardware.ram,
+                          cpu=hardware.cpu, **hardware.sensors)
+            if now < next_catalog:
+                print(json.dumps({"telemetry": sample}, allow_nan=False), flush=True)
+                continue
+            # Keep filesystem scans and journal reads off the fast sampling path.
+            next_catalog = now + 1
             missing = missing_model_file(MODEL)
             event = dict(
                 project=PROJECT_ID, formats=formats, quantResume=pending(), missingModel=missing,
                 sources=[s for s in sources() if not missing or s["folder"] != "models"],
                 ggufs=list(_catalog()),
-                gpu=hardware.gpu, vram=hardware.vram, ram=hardware.ram, busy=in_use(),
+                **sample, busy=in_use(),
                 model=str(MODEL), journal=str(STAGED), fresh=str(STAGED),
                 legacy=False, total=settings["n_trials"],
                 limits=[limits["vram_target_percent"], limits["ram_target_percent"]],
@@ -64,9 +78,8 @@ def monitor():
             except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
                 event["problem"] = f"체크포인트 확인 중  {exc}"
             print(json.dumps(event, allow_nan=False), flush=True)
-            if "--once" in sys.argv:
+            if once:
                 return
-            time.sleep(1)
     except (BrokenPipeError, KeyboardInterrupt):
         return
     finally:

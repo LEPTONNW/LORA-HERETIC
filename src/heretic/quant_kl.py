@@ -14,6 +14,7 @@ import torch
 from .quant_block import Packed
 from .quant_groups import GroupDP
 from .quant_rco import retract, sample, update
+from .quant_resume import progress
 
 STEPS = 32
 DRAWS = 2
@@ -401,7 +402,9 @@ class ModelKL:
         def report(i):
             if notify:
                 notify(i+1, cfg.num_hidden_layers)
-            elif i % 10 == 0:
+                return
+            progress(layer=["BF16", i+1, cfg.num_hidden_layers])
+            if i % 10 == 0:
                 suffix = " · prefetch" if prefetch else ""
                 print(f"RCO · KL reference · layer {i+1}/{cfg.num_hidden_layers}{suffix}", flush=True)
 
@@ -565,6 +568,7 @@ class ModelKL:
         gates = torch.as_tensor(choice, dtype=torch.float32, device=self.device)
         x = self.x
         for i in range(self.first, self.cfg.num_hidden_layers):
+            progress(layer=["FWD", i+1-self.first, self.cfg.num_hidden_layers-self.first])
             if incoming is not None:
                 incoming[i] = x.cpu()
             x = self.layer(i, x, gates)
@@ -587,6 +591,7 @@ class ModelKL:
             gates.requires_grad_(True)
             grad = torch.zeros_like(gates)
             for i in reversed(list(incoming)):
+                progress(layer=["BWD", self.cfg.num_hidden_layers-i, self.cfg.num_hidden_layers-self.first])
                 if i % 10 == 0:
                     print(f"RCO · KL backward · layer {i+1}/{self.cfg.num_hidden_layers}", flush=True)
                 adjoint = self._backward_layer(i, incoming.pop(i), gates, adjoint, grad)

@@ -1,73 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import {createElement as h} from 'react'
+import {createElement as h,createContext,useContext,useEffect,useState} from 'react'
 import {Box, Text} from 'ink'
+import chalk from 'chalk'
 import widthOf from 'string-width'
 import {clock, filters} from './logs.mjs'
 import {languages, names, stages, phaseText, translator} from './i18n.mjs'
 import {formatBpw} from './workbench.mjs'
 
-const bg='#0D131F', panel='#151F30', raised='#203047', ink='#EDF3FC', soft='#A6B7CB',
-      faint='#8094AD', line='#33455D', gold='#FFD274', mint='#54DFC2', violet='#B9AAFF',
-      blue='#81BDFF', red='#FF918B', black='#101928'
-const clamp = (v,min,max) => Math.max(min, Math.min(max,v))
-const pad = n => ' '.repeat(Math.max(0,n))
-const piece = (value, color=ink, bold=false, fill) => ({text:String(value), color, bold, fill})
-const parts = (...args) => args.flat(Infinity).filter(x=>x!=null && x!==false).map(x=>typeof x==='object'?x:piece(x))
-const size = a => a.reduce((n,s)=>n+widthOf(s.text),0)
-const sub = t=>piece(t,soft)
-const muted = t=>piece(t,faint)
-const title = (t,c=ink)=>piece(t,c,true)
-const chip = (t,c=gold)=>piece(' '+t+' ',black,true,c)
-const rule = n=>piece('─'.repeat(Math.max(0,n)),line)
-const time = n => {
-  if (!Number.isFinite(n) || n<0) return '—'
-  const sec = Math.floor(n)
-  return [Math.floor(sec/3600), Math.floor(sec/60)%60, sec%60].map(x=>String(x).padStart(2,'0')).join(':')
-}
-function trim(text,n) {
-  if (n<=0) return ''
-  if (widthOf(text)<=n) return text
-  if (widthOf(text.trimEnd())<=n) return text.trimEnd()+pad(n-widthOf(text.trimEnd()))
-  let out='',w=0
-  for (const c of text) {
-    w+=widthOf(c)
-    if (w>=n) break
-    out+=c
-  }
-  return out+'…'
-}
-function fileTail(text,n) {
-  if(widthOf(text)<=n)return text
-  let suffix='', used=1
-  for(const c of Array.from(text).reverse()){
-    used+=widthOf(c)
-    if(used>n)break
-    suffix=c+suffix
-  }
-  return '…'+suffix
-}
-function fit(w, ...content) {
-  let left = w
-  const out=[]
-  for (const part of parts(content)) {
-    if (left<=0) break
-    const text = trim(part.text,left)
-    out.push({...part,text})
-    left -= widthOf(text)
-  }
-  if (left>0) out.push(piece(pad(left)))
-  return out
-}
-function split(w,left,right) {
-  const r=parts(right)
-  return [...fit(Math.max(0,w-size(r)),left),...r]
-}
-function row(w,fill,...data) {return {fill,spans:fit(w,...data)}}
-function inset(w,fill,...data) {return row(w,fill,'  ',fit(w-4,...data),'  ')}
-function meter(n,value,c=mint) {
-  const marks = Math.round(n*clamp(value,0,1))
-  return [piece('━'.repeat(marks),c),piece('━'.repeat(n-marks),line)]
-}
+import {bg,panel,raised,ink,soft,faint,line,gold,mint,violet,blue,red,black,clamp,pad,piece,parts,size,sub,muted,title,chip,rule,time,trim,fileTail,fit,split,row,inset,meter} from './cells.mjs'
+import {scopeHeight,scopeRows,LiveScope,LiveLayers,frameClock} from './instruments.mjs'
+import {layerRows} from './layer-field.mjs'
 const number = s=>Number.parseInt(s,10)
 const percent = count=>{
   const [n,total] = String(count).split('/').map(Number)
@@ -367,12 +309,12 @@ function logRows(ui,w,rows,full) {
   return lines
 }
 
-function quantLogRows(ui,w,height){
+function quantLogRows(ui,w,height,menu=false){
   if(height<3)return logRows(ui,w,height,true)
   const t=ui.t, p=ui.tools.displayedProgress
-  const side=clamp(Math.round(w*.26),22,32)
+  const side=clamp(Math.round(w*.26),22,w>=140?38:32)
   const left=w-side-1
-  const logs=logRows(ui,left,height,true)
+  const logs=menu?toolRows(ui,left,height,true):logRows(ui,left,height,true)
   const {index,steps,status,overall}=p
   const complete=status==='done' || status==='kept'
   const active=status==='running'
@@ -383,11 +325,12 @@ function quantLogRows(ui,w,height){
   const inside=side-4
   const statusKey={done:'qpDone',kept:'qpKept',failed:'qpFailed',ready:'qpReady',paused:'qpPaused'}
   const step=t('qpStep',index+1,steps.length)
-  const detail=p.count || (active?t('qpCurrent'):t(statusKey[status]))
-  const layer=active && p.phase==='Refine' && p.count.split(' · ')[1]
+  const progressLabel=p.count || (active?t('qpCurrent'):t(statusKey[status]))
+  const layer=active && p.phase==='Refine' && p.count.split(' · ').slice(1).join(' · ')
   const spare=height-1-steps.length
-  if(spare>=2)contents.push(split(inside,muted(t('qpStages')),sub(active?step:t(statusKey[status]))))
-  if(spare>=4)contents.push(rule(inside))
+  const dense=(active || menu) && ui.telemetry.mode===0 && spare>=5 && spare<12
+  if(spare>=2 && (!dense || spare>=10))contents.push(split(inside,muted(t('qpStages')),sub(active?step:t(statusKey[status]))))
+  if(spare>=4 && !dense)contents.push(rule(inside))
   // Keep the current step in view even in a short window.
   const capacity=Math.min(steps.length,height-1-contents.length-(spare>=1 || layer?1:0))
   const first=clamp(index-Math.floor(capacity/2),0,steps.length-capacity)
@@ -404,27 +347,55 @@ function quantLogRows(ui,w,height){
     contents.push(split(inside,stage,title(pct,color)))
   }
   if(spare>=1 || layer){
-    if(spare>=3)contents.push(rule(inside))
+    if(spare>=3 && !dense)contents.push(rule(inside))
     const current=percent(p.fraction*100)
-    const text=complete?t(statusKey[status]):detail
+    const text=complete?t(statusKey[status]):progressLabel
     const short=spare>=5 || widthOf(text)+widthOf(current)+1>inside?text.split(' · ')[0]:text
-    if(layer && spare<5)contents.push(split(inside,sub(text.split(' · ')[0]),title(layer,color)))
+    const concise=spare<5 || dense && spare<=7
+    if(layer && concise)contents.push(split(inside,sub(text.split(' · ')[0]),title(layer.split(' · ').at(-1),color)))
     else contents.push(split(inside,sub(short),title(' '+current,color)))
-    if(layer && spare>=5)contents.push(sub(layer))
+    if(layer && !concise){
+      contents.push(sub(layer.split(' · ')[0]))
+      if(layer.includes(' · ') && contents.length<height-1)
+        contents.push(split(inside,muted(t('scopeLayer')),title(layer.split(' · ').at(-1),mint)))
+    }
     if(spare>=5 && active && p.count && p.phase==='Joint'){
       const lion=p.count.split(' · ')[1]
       if(lion)contents.push(split(inside,muted('Lion'),sub(lion)))
     }
   }
-  return Array.from({length:height},(_,i)=>{
+  // Only the unoccupied part of the sidebar may animate. Keep each original
+  // log row and its vertical progress track aligned across redraws and resizes.
+  const free=height-1-contents.length
+  const show=(menu || ui.tools.job && active || complete) && ui.telemetry.mode===0 &&
+    !ui.tools.confirming && !ui.tools.exportPrompt && (p.motion?free>=1:free>=4)
+  if(show && (free===3 || free>6))contents.push(rule(inside))
+  const compose=(i,body,edge=line,shine=-10)=>{
     const log=logs[i] || row(left,bg)
     const fill=i===0?raised:panel
     // A terminal cell has eight usable fill levels, from bottom to top.
     const level=clamp(Math.round(8*((height-1)*overall/100-(height-1-i))),0,8)
-    const track=piece('░▁▂▃▄▅▆▇█'[level],level?color:line)
-    const right=i===0?header:fit(side,' ',fit(inside,contents[i-1]),' ',track,' ')
-    return row(w,log.fill,log.spans,piece('│',line, false,fill),right.map(s=>({...s,fill})))
-  })
+    const light=Math.abs(i-shine)
+    const track=piece('░▁▂▃▄▅▆▇█'[level],level?(light<.7?ink:light<1.8?'#AAFFEA':color):line)
+    const right=i===0?header:fit(side,' ',fit(inside,body),' ',track,' ')
+    return row(w,log.fill,log.spans,piece('│',edge,false,fill),right.map(s=>({...s,fill})))
+  }
+  const result=Array.from({length:height},(_,i)=>compose(i,contents[i-1]))
+  if(show){
+    const length=Math.min(23,height-1-contents.length)
+    const start=contents.length+1
+    const bus=ui.telemetry
+    const limit=(ui.safe||ui.stats.limits)?.[0]
+    result[start].canvas={length,
+      quiet:time=>time-(p.activity??-Infinity)>3400 && time-bus.savedAt>1250 && !bus.pressure(time,limit),
+      draw:time=>{
+        const edge=bus.pressure(time,limit)?red:time-bus.savedAt<1100?gold:complete?mint:line
+        const shine=active && time-p.activity<3400
+          ? height-(time%2100)/2100*(height*overall/100+2):-10
+        return layerRows(p,bus,inside,length,time,limit).map((body,i)=>compose(start+i,body,edge,shine))
+      }}
+  }
+  return result
 }
 function entryField(ui,w) {
   const chars=Array.from(ui.text)
@@ -510,7 +481,7 @@ const logo=[
 ]
 function masthead(ui,w,height) {
   const s=ui.study, t=ui.t
-  const status=t(ui.issue?'attention':!ui.ready?'connecting':ui.observer?'observer':ui.question?'waiting':ui.worker?'running':s.finished?'done':'idle')
+  const status=t(ui.issue?'attention':!ui.ready?'connecting':ui.observer?'observer':ui.question?'waiting':ui.worker||ui.tools.job?'running':s.finished?'done':'idle')
   const state=title('● '+status,ui.issue?red:ui.observer?blue:mint)
   const mode=ui.safe?piece(t('safe')+' '+ui.safe[0]+'%',gold):''
   const model=title('Gemma 4 31B IT',soft)
@@ -555,7 +526,7 @@ function navigation(ui,w) {
     spans.push(ui.tab===i?piece(text,black,true,mint):sub(text))
     x=end
   }
-  const note=ui.observer?t('originalWindow'):ui.question?t('waiting'):(process.env.HERETIC_RTX_NAME||'RTX')
+  const note=ui.telemetry?.mode===2?'F4 '+t('scopeView'):ui.observer?t('originalWindow'):ui.question?t('waiting'):(process.env.HERETIC_RTX_NAME||'RTX')
   const right=x+widthOf(note)+4<=w?muted(note):''
   return {line:inset(w,raised,split(w-4,spans,right)),zones}
 }
@@ -665,8 +636,11 @@ export function exportActionAt(ui,columns,rows,x,y){
   return null
 }
 
-function toolRows(ui,w,space){
+function toolRows(ui,w,space,leftPane=false){
   const q=ui.tab===4, t=ui.t, tool=ui.tools, status=tool.server
+  if(q && !leftPane && !tool.job && !tool.editing && !tool.confirming && !tool.exportPrompt &&
+     ui.telemetry.mode===0 && ui.telemetry.samples.length && w>=100 && space>=15)
+    return quantLogRows(ui,w,space,true)
   const rows=[]
   const index=q?tool.qIndex:tool.webIndex
   const line=(i,label,content,color=ink)=>{
@@ -769,20 +743,22 @@ function toolRows(ui,w,space){
   }
   // A running refinement has no editable settings. Use the live log view
   // at every height, including after a checkpoint resume or a resize.
-  if(q && tool.job && (tool.refining || space<20)){
+  if(q && tool.job && (tool.refining || space<20 || ui.telemetry.samples.length && ui.telemetry.mode!==2)){
     const description=tool.jobOutput?fileTail(tool.jobOutput+'.gguf',Math.max(16,w-36)):t('qMeasure')
     const tight=space<=tool.displayedProgress.steps.length+2
+    const elapsed=time(nowSeconds(tool.since))
+    const units=tight && tool.displayedProgress.count.split(' · ')[0]
     if(!tight || !tool.downloadStatus && !tool.confirming)
-      banner(t('qMode_'+tool.quality)+'  ·  '+description,time(nowSeconds(tool.since)))
+      banner(t('qMode_'+tool.quality)+'  ·  '+description,units?units+'  '+elapsed:elapsed)
     if(tool.downloadStatus && !(tight && tool.confirming))rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
     if(tool.confirming)rows.push(inset(w,raised,title(t('qCancel'),gold)))
-    if(space-rows.length>=12)rows.push(inset(w,bg,title(tool.detail,blue)))
+    if(space-rows.length>=12 && tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
     return rows.concat(quantLogRows(ui,w,space-rows.length))
   }
   if(space>=(q?25:16))rows.push(row(w,bg))
   if(q){
     const p=tool.profile
-    const reserved=1+tool.displayedProgress.steps.length+(tool.confirming?1:0)+(tool.job?2:0)
+    const reserved=leftPane?1:1+tool.displayedProgress.steps.length+(tool.confirming?1:0)+(tool.job?2:0)
     const room=space-reserved
     const controls=6+Number(!!p?.rco)+Number(!!tool.checkpoint && !tool.job)
     if(tool.downloadStatus)rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
@@ -827,7 +803,8 @@ function toolRows(ui,w,space){
       line(4,'GGUF',tool.repair?t('qRefineStart')+'   →   '+p.sub:t('qRefineMissing'),tool.repair?mint:faint)
       if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineSafe'))))
       if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineInfo'))))
-      if(tool.progress?.config.quality?.startsWith('refine') && space-rows.length>=3)
+      if(leftPane && space-rows.length>=3)rows.push(...logRows(ui,w,space-rows.length,true))
+      else if(tool.progress?.config.quality?.startsWith('refine') && space-rows.length>=3)
         rows.push(...quantLogRows(ui,w,space-rows.length))
       return rows
     }
@@ -861,14 +838,14 @@ function toolRows(ui,w,space){
     if(rows.length<space-1)rows.push(inset(w,bg,sub(t('chatHint'))))
   }
   if(tool.confirming)rows.push(inset(w,raised,title(t(q?'qCancel':'chatShutdown'),gold)))
-  if(q && space-rows.length>=3)rows.push(...quantLogRows(ui,w,space-rows.length))
+  if(q && !leftPane && space-rows.length>=3)rows.push(...quantLogRows(ui,w,space-rows.length))
   else if(space-rows.length>=4)rows.push(...logRows(ui,w,space-rows.length,true))
   return rows
 }
 
 function nowSeconds(timestamp){return (Date.now()-timestamp)/1000}
 
-function frame(ui,{w,height,top},now) {
+function frame(ui,{w,height,top},now,scope) {
   const s=ui.study, t=ui.t, score={...scoreData(s),t}
   const ready=ui.ready && !ui.issue
   const space=height-top.length-1
@@ -892,7 +869,8 @@ function frame(ui,{w,height,top},now) {
     const question=ui.question || ui.stopping
     const tall=space>=25 && !question
     if (space>=23 && !question) body.push(row(w,bg))
-    body.push(...hero(ui,w,tall,now),usage(ui,w))
+    body.push(...hero(ui,w,tall,now))
+    if(!scope)body.push(usage(ui,w))
     if (ui.home || question) body.push(...menu(ui,w,space-body.length))
     if (!question) {
       const budget=space-body.length
@@ -926,15 +904,71 @@ function frame(ui,{w,height,top},now) {
   return all
 }
 
-function Line({data}) {
-  return h(Text,{wrap:'truncate',backgroundColor:data.fill},
-    ...data.spans.map((s,i)=>h(Text,{key:i,color:s.color,bold:s.bold,strikethrough:s.strike,backgroundColor:s.fill||data.fill},s.text)))
+// Fade only the incoming pane. Navigation and dialog hit areas never move.
+const Fade=createContext(5)
+function Incoming({children}){
+  const [level,setLevel]=useState(0)
+  useEffect(()=>{
+    const start=performance.now()
+    const stop=frameClock(time=>{
+      const next=Math.min(5,Math.round(5*(time-start)/170))
+      setLevel(next)
+      if(next===5)stop()
+    })
+    return stop
+  },[])
+  return h(Fade.Provider,{value:level},children)
 }
 
-export function Screen({ui,columns,rows,now=Date.now()/1000}) {
+function tint(hex,level){
+  if(level===5)return hex
+  const alpha=1-.68*(1-level/5)**2
+  return '#'+[1,3,5].map(i=>Math.round(parseInt(hex.slice(i,i+2),16)*alpha+
+    parseInt(bg.slice(i,i+2),16)*(1-alpha)).toString(16).padStart(2,'0')).join('')
+}
+
+// One Ink text node per line. Keep the style cache independent of user/log text.
+const paintStyles=new Map()
+function Line({data}) {
+  const level=useContext(Fade)
+  let text=''
+  for(const span of data.spans){
+    if(!span.text)continue
+    const fill=span.fill || data.fill
+    const key=span.color+fill+Number(!!span.bold)+Number(!!span.strike)+level
+    let style=paintStyles.get(key)
+    if(!style){
+      style=chalk.hex(tint(span.color,level)).bgHex(tint(fill,level))
+      if(span.bold)style=style.bold
+      if(span.strike)style=style.strikethrough
+      paintStyles.set(key,style)
+    }
+    text+=style(span.text)
+  }
+  return h(Text,{wrap:'truncate'},text)
+}
+
+export function Screen({ui,columns,rows,now=Date.now()/1000,animated=false,frameTime}) {
   const screen=layout(ui,columns,rows)
   if (!screen) return h(Text,{color:gold},ui.t('small'))
-  const lines=frame(ui,screen,now)
+  const {w,height,top}=screen
+  const scope=scopeHeight(ui,w,height-top.length-1)
+  const lines=frame(ui,{...screen,height:height-scope},now,scope)
+  if(scope && !animated)lines.splice(top.length,0,...scopeRows(ui,w,scope,frameTime))
+  const content=lines.map((data,i)=>h(Line,{key:i,data}))
+  const at=lines.findIndex(data=>data.canvas)
+  if(at>=0){
+    const canvas=lines[at].canvas
+    if(animated)content.splice(at,canvas.length,h(LiveLayers,{key:'layers',canvas,Line}))
+    else content.splice(at,canvas.length,...canvas.draw(frameTime??performance.now())
+      .map((data,i)=>h(Line,{key:at+i,data})))
+  }
+  if(scope && animated)content.splice(top.length,0,h(LiveScope,{key:'scope',ui,w,height:scope,Line}))
+  if(animated && ui.telemetry.mode===0 && !ui.tools.exportPrompt && !ui.tools.confirming &&
+     !ui.question && !ui.stopping && !ui.editing && !ui.tools.editing){
+    const pane=content.splice(top.length)
+    content.push(h(Incoming,{key:'tab-'+ui.tab},...pane))
+  }
   return h(Box,{width:screen.w,height:screen.height,flexDirection:'column',backgroundColor:bg},
-    ...lines.map((data,i)=>h(Line,{key:i,data})))
+    ...content)
 }

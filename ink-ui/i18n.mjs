@@ -23,6 +23,18 @@ export function saveLanguage(language) {
 // Keep the four translations of each label together, in languages order.
 // Format variables are positional so translations can change the word order.
 const strings = {
+  scopeLive:['실측','Live','实时','実測'],
+  scopeWait:['수집 대기','No signal','等待采样','計測待ち'],
+  scopeEvents:['이벤트','Events','事件','イベント'],
+  scopeReport:['평가','Report','评估','評価'],
+  scopeLoss:['갱신 전 KL','Pre-update KL','更新前 KL','更新前 KL'],
+  scopeBus:['메모리 활동','Memory busy','显存活动','メモリ稼働'],
+  scopeLayers:['층별 NMSE','Layer NMSE','分层 NMSE','層別 NMSE'],
+  scopeLayer:['레이어','Layer','层','層'],
+  scopeTraffic:['진행','Progress','进度','進捗'],
+  scopeView:['차트','Charts','图表','グラフ'],
+  scopeLimit:['전력 한도','Power cap','功率上限','電力上限'],
+  scopeRecent:['최근 12초','Last 12 s','最近 12 秒','直近 12 秒'],
   missingModel:['원본 모델을 models 폴더에 넣어 주세요.','Place the original model in the models folder.','请将原始模型放入 models 文件夹。','元のモデルを models フォルダーに入れてください。'],
   checkModelFile:['확인할 파일','Check file','请检查文件','確認するファイル'],
   qResume:['양자화 재개','Resume export','恢复量化','量子化を再開'],

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {Workbench} from './workbench.mjs'
+import {Telemetry} from './telemetry.mjs'
 import {spawn} from 'node:child_process'
 import {readdirSync} from 'node:fs'
 import {homedir} from 'node:os'
@@ -29,6 +30,7 @@ function lines(stream, callback, invalid) {
 function expand(path) { return path.trim().replace(/^"|"$/g,'').replace(/^~(?=[\\/]|$)/,homedir()) }
 
 export class Session {
+  telemetry = new Telemetry()
   tools = new Workbench(this,python,childOptions)
   language = readLanguage()
   t = translator(this.language)
@@ -59,7 +61,8 @@ export class Session {
   closing = false
   stopping = false
   page = 8
-  logs = new Logs(name => {this.phase = name; this.speed = ''}, () => this.t)
+  logs = new Logs(name => {this.phase = name; this.speed = ''}, () => this.t,
+    tag => this.telemetry.pulse(tag==='ERROR'||tag==='WARN'?'alert':tag==='SAVE'?'save':'log'))
   dirty = true
   get observer() { return !this.worker && !!this.stats.busy }
   get home() { return !this.worker && !this.observer && this.ready }
@@ -138,6 +141,7 @@ export class Session {
     monitor.stdin.end()
     monitor.stderr.setEncoding('utf8').on('data', data => this.logs.feed(data))
     lines(monitor.stdout, msg => {
+      if (msg.telemetry) {this.telemetry.sample(msg.telemetry);return}
       const first = !this.ready
       this.accept(msg)
       if (this.closing || !first || !this.home || this.issue) return
@@ -157,6 +161,7 @@ export class Session {
   }
   accept(msg) {
     const {study, ...stats} = msg
+    this.telemetry.sample(stats)
     const before = this.observer
     if (this.stats.missingModel && !stats.missingModel && this.notice===this.t('missingModel')) this.notice=''
     this.stats = stats
@@ -257,6 +262,7 @@ export class Session {
   }
   event(msg) {
     this.dirty = true
+    if (msg.event==='generation' || msg.event==='phase') this.telemetry.pulse('progress')
     if(msg.event==='disk_low')this.tools.diskStop(msg.drive)
     if(msg.event==='disk_path')this.tools.diskPath(msg,checkpoint=>this.send({checkpoint}))
     if (msg.event === 'phase') {this.phase = msg.text; this.speed = ''}

@@ -605,7 +605,7 @@ test('refinement locks the selected GGUF, hides rescan and BPW and always saves 
   assert.equal(tool.sources.length,1)
   assert.equal(tool.outputName(),'Model-ffffffff-Refine')
   assert.deepEqual(tool.quantRows,[0,1,6,2,4])
-  const screen=()=>Screen({ui,columns:130,rows:36}).props.children
+  const screen=(columns=130,rows=36)=>Screen({ui,columns,rows}).props.children
     .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
   tool.qIndex=4
   for(const lang of languages){
@@ -628,13 +628,37 @@ test('refinement locks the selected GGUF, hides rescan and BPW and always saves 
   assert.deepEqual(calls,[['--quality','refine',file.id,file.receipt,tool.outputName()]])
   const p=tool.progress
   assert.deepEqual(p.steps,['Prep','Refine','Verify','Save'])
-  p.observe('baseline KL · layer 30/60')
+  tool.job.stdout.write('baseline KL · layer 30/60 · 128k + 128k\n')
+  for(const lang of languages){
+    ui.t=translator(lang)
+    for(const [w,h] of [[94,20],[130,36],[176,55]]){
+      const text=screen(w,h)
+      assert.ok(text.includes('baseline KL'),lang+' '+w+'x'+h+' missing live log')
+      assert.ok(text.includes(ui.t('qpOverall')))
+      assert.ok(!text.includes(ui.t('qRefineStart')))
+    }
+  }
   assert.equal(p.phase,'Prep')
-  p.observe('HERETIC-QUANT {"phase":"Refine","done":4,"total":32}')
-  p.observe('round-1-scale KL · layer 30/60')
+  tool.job.stdout.write('HERETIC-QUANT {"phase":"Refine","done":0,"total":32,"detail":"BF16 7/60"}\n')
+  assert.equal(p.count,'0/32 · BF16 7/60')
+  assert.equal(p.fraction,0)
+  for(const [w,h] of [[94,20],[130,36],[176,55]]){
+    assert.ok(screen(w,h).includes('BF16 7/60'),w+'x'+h+' missing layer')
+  }
+  tool.job.stdout.write('HERETIC-QUANT {"phase":"Refine","done":4,"total":32}\n')
+  assert.equal(p.count,'4/32')
+  tool.job.stdout.write('round-1-scale KL · layer 30/60\n')
   assert.equal(p.phase,'Refine')
+  assert.ok(screen().includes('round-1-scale KL'))
+  assert.ok(screen().includes('4/32'))
+  tool.input('c',{})
+  assert.ok(screen().includes(ui.t('qCancel')))
+  tool.input('',{escape:true})
+  assert.ok(screen().includes('round-1-scale KL'))
   tool.job.emit('close',3)
   assert.equal(tool.jobStatus,'qKept')
+  assert.ok(screen().includes(ui.t('qRefineStart')))
+  assert.ok(screen().includes('round-1-scale KL'))
   const saved={id:'b'.repeat(32),quality:'refine',name:tool.outputName(),prior:file.id,source:'output',
     status:'refine 12/32',profile:file.profile,replace:false}
   ui.stats.quantResume=[saved]
@@ -642,6 +666,10 @@ test('refinement locks the selected GGUF, hides rescan and BPW and always saves 
   assert.deepEqual(calls[1],['--resume',saved.id])
   assert.equal(tool.progress.count,'12/32')
   assert.equal(tool.source,file)
+  tool.job.stderr.write('refinement resumed\n')
+  assert.ok(screen().includes('refinement resumed'))
+  assert.ok(!screen().includes(ui.t('qRefineStart')))
+  assert.ok(screen().includes('12/32'))
   tool.job.emit('close',0)
 })
 

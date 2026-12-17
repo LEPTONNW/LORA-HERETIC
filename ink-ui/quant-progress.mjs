@@ -86,6 +86,8 @@ export class QuantProgress {
       if(!data || typeof data!=='object')return false
       if(data.phase==='Save' && data.total>1)
         this.move('Save',data.done/data.total,data.done>data.total/2?'SHA-256':'GGUF')
+      else if(data.phase==='Refine' && data.detail && data.total>0)
+        this.move('Refine',data.done/data.total,data.done+'/'+data.total+' · '+data.detail)
       else if(data.phase)this.units(data.phase,data.done,data.total)
       else this.restore(data)
       return true

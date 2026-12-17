@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import time
+from collections import Counter
 from contextlib import nullcontext
 
 import torch
@@ -45,7 +46,7 @@ def _refine_plan(model, remaining, *, backward=False):
     return count, min(width, count), prefetch
 
 
-def _layer_log(step, phase, first, stop, count):
+def _layer_log(step, phase, first, stop, count, steps=STEPS):
     from .quant_resume import progress
     last = 0.
 
@@ -55,10 +56,11 @@ def _layer_log(step, phase, first, stop, count):
         if layer not in (1, layers) and layer % 10 and now - last < 5:
             return
         last = now
-        print(f"Refine · {phase} · step {step}/{STEPS} · windows {first+1}-{stop}/{count} · "
+        print(f"Refine · {phase} · step {step}/{steps} · windows {first+1}-{stop}/{count} · "
               f"layer {layer}/{layers}", flush=True)
         # The optimizer checkpoint advances only after the entire backward pass.
-        progress(phase="Refine", done=step-1, total=STEPS, detail=f"{phase} {layer}/{layers}")
+        progress(phase="Refine", done=step-1, total=steps,
+                 detail=f"{phase} {first+1}-{stop}/{count} · {layer}/{layers}")
     return report
 
 
@@ -127,7 +129,7 @@ class ResidualSpill:
 
 
 @torch.no_grad()
-def gradients(model, indices, teacher, params, *, prefetch, width, logs=None):
+def gradients(model, indices, teacher, params, *, prefetch, width, logs=None, weights=None, observed=None):
     """Offload residuals to RAM, stage one layer ahead in both directions."""
     inputs = [torch.as_tensor(a[indices], device=model.device, dtype=torch.long) for a in model.training]
     model.prepare_inputs(*inputs)
@@ -158,7 +160,12 @@ def gradients(model, indices, teacher, params, *, prefetch, width, logs=None):
             del y, payload
 
         ref = normalize_logits(teacher.to(model.device, dtype=torch.float32))
-        loss, seed = kl_adjoint(model.norm(x[model.used]), model.head, model.cap, ref)
+        factors = None
+        if weights is not None:
+            factors = torch.tensor(weights, device=model.device, dtype=torch.float32)
+            factors = factors.repeat_interleave(len(teacher)//len(indices))
+        loss, seed = kl_adjoint(model.norm(x[model.used]), model.head, model.cap, ref,
+                                row_weights=factors, observations=observed)
         del ref
         if not math.isfinite(loss):
             raise ValueError("Non-finite scale KL loss")
@@ -182,7 +189,16 @@ def gradients(model, indices, teacher, params, *, prefetch, width, logs=None):
     return loss, result
 
 
-def train_step(model, indices, teacher, params, rows, *, refine_step=None):
+def _domain_weights(labels):
+    """Retain a quarter for code. Balance the other seven topics independently."""
+    counts = Counter(labels)
+    if "code" not in counts or len(counts) < 2:
+        raise ValueError("Incomplete refinement domains")
+    targets = {k: .25 if k == "code" else .75/(len(counts)-1) for k in counts}
+    return [len(labels)*targets[k]/counts[k] for k in labels]
+
+
+def train_step(model, indices, teacher, params, rows, *, refine_step=None, accumulation=None):
     # Budget for all saved decoder inputs, not just the currently loaded layer.
     per_window = (model.cfg.num_hidden_layers * model.cfg.hidden_size *
                   model.training[0].shape[1] * torch.empty((), dtype=model.dtype).element_size())
@@ -199,30 +215,44 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None):
     if prefetch and device_room(model.device) >= 16*GIB:
         width = min(4, chunk)
     total, start, retries = 0., 0, 0
+    labels = [model.refine_domains[i] for i in indices] if getattr(model, "refine_domains", None) else []
+    if accumulation is not None:
+        offset, full_count, weights = accumulation
+    else:
+        offset, full_count = 0, len(indices)
+        weights = _domain_weights(labels) if labels else None
+    domain_sum = Counter()
     chunk_limit = chunk
     while start < len(indices):
         if refine_step is not None:
             chunk, width, prefetch = _refine_plan(model, min(chunk_limit, len(indices)-start), backward=True)
         stop = min(len(indices), start+chunk)
         logs = None if refine_step is None else tuple(
-            _layer_log(refine_step, phase, start, stop, len(indices)) for phase in ("FWD", "BWD"))
+            _layer_log(refine_step, phase, offset+start, offset+stop, full_count, getattr(model, "refine_steps", STEPS))
+            for phase in ("FWD", "BWD"))
+        observed = []
+        options = dict(weights=weights[start:stop], observed=observed) if labels else {}
         try:
             loss, partial = gradients(model, indices[start:stop], teacher[start*rows:stop*rows],
-                                      params, prefetch=prefetch, width=width, logs=logs)
+                                      params, prefetch=prefetch, width=width, logs=logs, **options)
         except (MemoryError, RuntimeError) as exc:
             if not recoverable(exc) or (not prefetch and width == 1 and chunk == 1 and (not spill or model.spill_path)):
                 raise
         else:
             # Every window has LEN/stride scored positions, even in chat mode.
-            fraction = (stop-start)/len(indices)
+            fraction = (stop-start)/full_count
             for i, layer in partial.items():
                 for name, g in layer.items():
                     p = params[i][name]
-                    if start == 0:
+                    if offset+start == 0:
                         p.grad = g.mul_(fraction)
                     else:
                         p.grad.add_(g, alpha=fraction)
             total += loss*fraction
+            if labels:
+                values = observed[0].view(stop-start, rows).mean(1).tolist()
+                for key, value in zip(labels[start:stop], values, strict=True):
+                    domain_sum[key] += value
             start = stop
             del partial
             continue
@@ -237,8 +267,14 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None):
     if model.spill_path:
         with model.spill_path.open("wb"):
             pass
-    return dict(kl=total, windows_per_chunk=chunk, microbatch=width, prefetch=prefetch,
-                residuals="ssd" if model.spill_path else "ram", retries=retries)
+    stats = dict(kl=total, windows_per_chunk=chunk, microbatch=width, prefetch=prefetch,
+                 residuals="ssd" if model.spill_path else "ram", retries=retries)
+    if labels:
+        counts = Counter(labels)
+        stats.update(domain_kl={k: domain_sum[k]/n for k, n in counts.items()}, domain_windows=dict(counts))
+        print("Refine · calibration KL · " + " · ".join(
+            f"{k} {v:.5f}" for k, v in stats["domain_kl"].items()), flush=True)
+    return stats
 
 
 def _state_path(job, step):
@@ -288,7 +324,7 @@ def _restore(job, shapes, signature):
     return params, moments, history
 
 
-def _build_reference(model, cache, indices, step):
+def _build_reference(model, cache, indices, step, base=0, full_count=None):
     """Only commit successful pieces, in schedule order, to the original cache slot."""
     write = cache.writer(indices, pieces=True)
     if write is None:
@@ -298,7 +334,8 @@ def _build_reference(model, cache, indices, step):
         while offset < len(indices):
             chunk, width, prefetch = _refine_plan(model, min(limit, len(indices)-offset))
             stop = offset+chunk
-            report = _layer_log(step, "BF16", offset, stop, len(indices))
+            report = _layer_log(step, "BF16", base+offset, base+stop, full_count or len(indices),
+                                getattr(model, "refine_steps", STEPS))
             print(f"Refine · BF16 · {chunk} windows · microbatch {width} · prefetch {prefetch}", flush=True)
             try:
                 logits = model.teacher_logits(indices[offset:stop], prefetch=prefetch,
@@ -320,7 +357,72 @@ def _build_reference(model, cache, indices, step):
         model.source_head = None
 
 
+def _accumulate(model, cache, job, params, indices, step, signature, span):
+    """Commit partial gradients, keeping one teacher extent and one Lion update per step."""
+    from safetensors.torch import load_file
+    from . import disk_guard
+
+    key = [*signature, step, span]
+    previous = job.state.get("refine_partial")
+    parts = []
+    flat = {f"{i}.{name}": p for i, layer in params.items() for name, p in layer.items()}
+    if previous:
+        parts = list(previous["parts"])
+        if previous["key"] != key or not 0 < len(parts)*span < len(indices):
+            raise ValueError("Partial gradient schedule changed")
+        path = disk_guard.payload(job, job.path(f"refine-grad{len(parts)%2}.bin"))
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != previous["sha256"]:
+                raise ValueError("Damaged partial refinement gradients")
+        saved = load_file(str(path), device="cpu")
+        if flat.keys() != saved.keys():
+            raise ValueError("Partial refinement matrices changed")
+        for name, p in flat.items():
+            g = saved.pop(name)
+            if g.shape != p.shape or g.dtype != p.dtype or not torch.isfinite(g).all():
+                raise ValueError("Invalid partial refinement tensor")
+            p.grad = g.clone()
+        del saved, g
+        model.safe |= any(p["retries"] for p in parts)
+
+    labels = [model.refine_domains[i] for i in indices]
+    weights = _domain_weights(labels)
+    for start in range(len(parts)*span, len(indices), span):
+        disk_guard.check()
+        begin = time.monotonic()
+        batch = indices[start:start+span]
+        print(f"Refine · step {step}/{model.refine_steps} · windows {start+1}-{start+len(batch)}/{len(indices)}",
+              flush=True)
+        teacher = cache.read(batch)
+        hit = teacher is not None
+        if not hit:
+            _build_reference(model, cache, batch, step, start, len(indices))
+            teacher = cache.read(batch)
+            if teacher is None:
+                raise ValueError("Failed to verify rolling BF16 reference")
+        part = train_step(model, batch, teacher, params, cache.rows, refine_step=step,
+                          accumulation=(start, len(indices), weights[start:start+span]))
+        del teacher
+        part.update(cache_hit=hit, seconds=time.monotonic()-begin)
+        parts.append(part)
+        if start+len(batch) < len(indices):
+            path = job.path(f"refine-grad{len(parts)%2}.bin")
+            digest = disk_guard.save_tensors(job, path, {k:p.grad for k,p in flat.items()})
+            job.save(f"refine {step-1}/{model.refine_steps} · {start+len(batch)}/{len(indices)}",
+                     refine_partial=dict(key=key, parts=list(parts), sha256=digest))
+
+    counts = Counter(labels)
+    by_topic = {k: math.fsum(p["domain_kl"].get(k, 0)*p["domain_windows"].get(k, 0)
+                             for p in parts)/n for k,n in counts.items()}
+    stats = dict(parts[-1], domain_kl=by_topic, domain_windows=dict(counts),
+                 kl=math.fsum(p["kl"] for p in parts), retries=sum(p["retries"] for p in parts),
+                 seconds=round(sum(p["seconds"] for p in parts), 3),
+                 cache_hits=sum(p["cache_hit"] for p in parts), partial_batches=len(parts))
+    return stats, all(p["cache_hit"] for p in parts)
+
+
 def _train(model, cache, job, schedule, shapes, *, segment=None):
+    steps = job.state.get("refine_steps", STEPS) if segment else STEPS
     start_step, count, rate = segment or (0, STEPS, LR)
     signature = [job.state["digest"], cache.signature, rate, count]
     if segment:
@@ -330,47 +432,60 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
     model.adaptive = True
     if len(history) > count:
         raise ValueError("Invalid scale checkpoint length")
-    print(f"GGUF · scale KL · {start_step+len(history)}/{STEPS} · {len(shapes)} matrices · "
+    print(f"GGUF · scale KL · {start_step+len(history)}/{steps} · {len(shapes)} matrices · "
           f"{len(cache.digests)} RCO batches available", flush=True)
     for index, indices in enumerate(schedule["batches"][start_step:start_step+count]):
         if index < len(history):
             continue
         start = time.monotonic()
-        teacher = cache.read(indices)
-        hit = teacher is not None
-        print(f"GGUF · scale KL {start_step+index+1}/{STEPS} · "
-              f"{'RCO cache' if hit else 'BF16'} · forward + backward", flush=True)
-        if not hit:
-            print(f"GGUF · scale KL · rebuilding BF16 reference {start_step+index+1}/{STEPS}", flush=True)
-            if segment:
-                _build_reference(model, cache, indices, start_step+index+1)
-            else:
-                model.teacher_cache = cache
-                model.prepare_batch(indices)
-                model.ref = None
-                if model.defer_teacher:
-                    model.source_head = None
+        if segment and schedule.get("cache_windows"):
+            stats, hit = _accumulate(model, cache, job, params, indices, start_step+index+1,
+                                     signature, schedule["cache_windows"])
+            job.state.pop("refine_partial", None)
+        else:
             teacher = cache.read(indices)
-            if teacher is None:
-                raise ValueError("Could not verify rebuilt RCO teacher")
-        stats = train_step(model, indices, teacher, params, cache.rows,
-                           refine_step=start_step+index+1 if segment else None)
-        del teacher
+            hit = teacher is not None
+            print(f"GGUF · scale KL {start_step+index+1}/{steps} · "
+                  f"{'RCO cache' if hit else 'BF16'} · forward + backward", flush=True)
+            if not hit:
+                print(f"GGUF · scale KL · rebuilding BF16 reference {start_step+index+1}/{steps}", flush=True)
+                if segment:
+                    _build_reference(model, cache, indices, start_step+index+1)
+                else:
+                    model.teacher_cache = cache
+                    model.prepare_batch(indices)
+                    model.ref = None
+                    if model.defer_teacher:
+                        model.source_head = None
+                teacher = cache.read(indices)
+                if teacher is None:
+                    raise ValueError("Could not verify rebuilt RCO teacher")
+            stats = train_step(model, indices, teacher, params, cache.rows,
+                               refine_step=start_step+index+1 if segment else None)
+            del teacher
         # Scale-only Lion, no updates before every chunk has backpropagated.
         lr = rate * (1 - .9*index/max(1, count-1))
         for i in params:
-            lion_step(params[i], moments[i], lr)
-        stats.update(step=index+1, lr=lr, cache_hit=hit, positions=len(indices)*cache.rows,
-                     tokens=len(indices)*model.training[0].shape[1], seconds=round(time.monotonic()-start, 3))
+            late = getattr(model, "refine_domains", None) and i >= model.cfg.num_hidden_layers-6
+            lion_step(params[i], moments[i], lr*.5 if late else lr)
+        if getattr(model, "refine_domains", None):
+            stats.update(last_six_lr=lr*.5)
+        # step stays segment-local for checkpoint compatibility. This is the
+        # objective before the Lion update, not a score of the repacked file.
+        stats.update(step=index+1, global_step=start_step+index+1,
+                     kl_scope="calibration_pre_update", lr=lr, cache_hit=hit, positions=len(indices)*cache.rows,
+                     tokens=len(indices)*model.training[0].shape[1],
+                     seconds=stats.get("seconds", round(time.monotonic()-start, 3)))
         history.append(stats)
-        stage = f"refine {start_step+index+1}/{STEPS}" if segment else None
+        stage = f"refine {start_step+index+1}/{steps}" if segment else None
         if not segment:
             _checkpoint(job, params, moments, history, signature)
         else:
             _checkpoint(job, params, moments, history, signature, stage)
             from .quant_resume import progress
-            progress(phase="Refine", done=start_step+index+1, total=STEPS)
-        print(f"GGUF · scale KL {start_step+index+1}/{STEPS} · KL {stats['kl']:.6f} · "
+            progress(phase="Refine", done=start_step+index+1, total=steps)
+        print(f"GGUF · scale KL {start_step+index+1}/{steps} · calibration loss (pre-update) "
+              f"{stats['kl']:.6f} nats · {stats['positions']:,} positions / {stats['tokens']:,} tokens · "
               f"teacher {'cached' if hit else 'rebuilt'} · {stats['seconds']:.1f}s", flush=True)
     return params, history
 

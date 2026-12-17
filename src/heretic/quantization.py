@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from .project_paths import MODEL, OUTPUT, QUANTIZATION, QUANT_TOOLS, ROOT
 from .quant_budget import IQ2_TARGET, IQ2_S_M_TARGET, MATRIXSIZE, MODELSIZE, parse_bpw
+from .quant_refine_mix import MODES as REFINE_MODES
 
 TOOLS = QUANT_TOOLS / "gsq31"
 CACHE = ROOT / "cache" / "gsq31"
@@ -30,8 +31,9 @@ TARGETS = {"IQ2_XS": 2.50, "IQ2_S": IQ2_TARGET, "IQ2_S_M": IQ2_S_M_TARGET,
            "Q4_K_M": 4.85, "NVFP4": 4.50, "Q6_K": 6.5625, "Q8_0": 8.50}
 RCO = ("IQ2_XS", "IQ2_S", "IQ2_S_M", "IQ3_XS", "IQ3_S", "Q4_K_M")
 CALIBRATED = RCO
-QUALITY_SUFFIX = {"fast": "Fast", "balanced": "Balance", "high": "HQ", "high_plus": "Ultra", "refine": "Refine"}
-_QUALITY_END = re.compile(r"(?:-(?:Fast|Balance|HQ|Ultra|Refine))+\Z", re.ASCII | re.IGNORECASE)
+QUALITY_SUFFIX = {"fast": "Fast", "balanced": "Balance", "high": "HQ", "high_plus": "Ultra",
+                  **{mode: mode.capitalize() for mode in REFINE_MODES}}
+_QUALITY_END = re.compile(r"(?:-(?:Fast|Balance|HQ|Ultra|Refine(?:16|24|32)?))+\Z", re.ASCII | re.IGNORECASE)
 TOKEN_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json",
                "chat_template.jinja", "generation_config.json")
 
@@ -101,6 +103,19 @@ def destination(name, profile):
         if path.resolve() != path or (path.exists() and (not plain(path) or not path.is_dir())):
             raise ValueError(f"일반 폴더가 필요합니다. {path}")
     return folder / (name + ".gguf")
+
+
+def refine_target(name, profile):
+    """Never reuse an existing model name, even if only its manifest remains."""
+    target = destination(name, profile)
+    stem = base_name(name)
+    suffix = name[len(stem):]
+    number = 1
+    while os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json")):
+        number += 1
+        ending = f"-{number}" + suffix
+        target = destination(stem[:128-len(ending)] + ending, profile)
+    return target
 
 
 def file_key(path):
@@ -477,8 +492,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         quality_mode = "high"
     elif gsq_percent is not None:
         raise ValueError("--gsq-percent requires --quality high_plus")
-    refining = quality_mode == "refine"
-    if quality_mode not in ("fast", "balanced", "high", "refine") or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
+    refining = quality_mode in REFINE_MODES
+    if quality_mode not in ("fast", "balanced", "high", *REFINE_MODES) or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
         raise ValueError("Choose Fast for fixed formats.")
     if fresh and not prior and profile != "GSQ":
         raise ValueError("새로 하기는 민감도 측정 또는 재측정에서만 선택할 수 있습니다.")
@@ -505,9 +520,16 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     recover = bool(job and job.state.get("publication"))
     if profile != "GSQ":
         name = output_name(name, "high_plus" if gsq_percent is not None else quality_mode)
+        if refining and job and "identity" in job.state:
+            # The initial name may have been numbered after the command was recorded.
+            name = job.state["identity"]["name"]
+        elif refining:
+            name = refine_target(name, profile).stem
         target = destination(name, profile)
-        if not recover and (os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json"))):
+        if not refining and not recover and (os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json"))):
             raise FileExistsError(f"같은 이름의 결과물이 있습니다. 다른 이름을 입력하세요. {target}")
+        if refining and os.environ.get("HERETIC_INK_SAVE") == "1":
+            print(f"HERETIC-REFINE-OUTPUT {name}", flush=True)
         print(f"GGUF · {target.name}", flush=True)
     if refining and (not prior or save_mode != "separate" or fresh or target_bpw is not None
                      or profile not in RCO or source == "models"):
@@ -539,7 +561,16 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
             from .quant_calibration import ALIGNED
             if not (folder / "layerwise-ara.json").is_file():
                 raise ValueError("ARA 병합 기록이 없습니다.")
-            job.state.setdefault("kl_recipe", ALIGNED)
+            from .quant_refine_mix import RECIPE as refine_mix
+            if "identity" not in job.state:
+                job.state.update(kl_recipe=refine_mix, refine_steps=REFINE_MODES[quality_mode])
+            elif job.state.get("kl_recipe") == refine_mix:
+                if job.state.get("refine_steps") != REFINE_MODES[quality_mode]:
+                    raise ValueError("Refinement step count changed on resume")
+            elif quality_mode == "refine":
+                job.state.setdefault("kl_recipe", ALIGNED)
+            else:
+                raise ValueError("Incompatible refinement checkpoint")
             job.state.setdefault("scale_kl_recipe", "ggml-scale-v1")
         elif profile != "GSQ":
             enable_for_new_job(job, quality_mode, gsq_percent)
@@ -716,7 +747,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
             os.fsync(file.fileno())
         if job:
             from .quant_decision import final, needs_decision
-            if needs_decision(result):
+            if refining or needs_decision(result):
                 return final(job, result)
             job.save("manifest", publication=result)
         tmp.rename(target)
@@ -739,6 +770,10 @@ def _publish_manifest(target, manifest, result, *, recovering=False):
             f.flush()
             os.fsync(f.fileno())
         manifest.rename(side)
+    quality = result.get("quality") or {}
+    if quality.get("layers") and "kl_p95" in quality.get("metrics", {}):
+        from .quant_report import report_line
+        print(f"GGUF · saved · {quality['input_set']} · {report_line(quality)}", flush=True)
     print(f"GGUF OK · {target} · {result['size']/2**30:.2f} GiB")
     return result
 
@@ -824,10 +859,10 @@ def _dispatch(args):
             raise ValueError("Invalid measurement arguments")
         quality_mode, args = args[1], args[2:]
     if args[:1] == ["--quality"]:
-        if len(args) < 2 or args[1] not in ("fast", "balanced", "high", "high_plus", "refine"):
-            raise ValueError("--quality fast | balanced | high | high_plus | refine")
+        if len(args) < 2 or args[1] not in QUALITY_SUFFIX:
+            raise ValueError("--quality " + " | ".join(QUALITY_SUFFIX))
         quality_mode, args = args[1], args[2:]
-    if quality_mode == "refine":
+    if quality_mode in REFINE_MODES:
         from .quant_repair import _approved_pair, _idle
         if len(args) != 3:
             raise ValueError("Expected GGUF id, receipt and a separate output name")
@@ -835,7 +870,7 @@ def _dispatch(args):
         _, _, prior = _approved_pair(key, receipt)
         _idle(key)
         if not run(prior["source"], prior["profile"], name, prior=prior,
-                   save_mode="separate", quality_mode="refine"):
+                   save_mode="separate", quality_mode=quality_mode):
             raise SystemExit(3)
         return
     options = {}

@@ -8,8 +8,10 @@ import {QuantProgress} from './quant-progress.mjs'
 
 const next=(items,index,delta)=>items.length ? (index+delta+items.length)%items.length : 0
 const local='http://127.0.0.1:18761'
-const qualitySuffix={fast:'Fast',balanced:'Balance',high:'HQ',high_plus:'Ultra',refine:'Refine'}
-const baseName=name=>name.replace(/(?:-(?:Fast|Balance|HQ|Ultra|Refine))+$/i,'')
+const refineSteps={refine:8,refine16:16,refine24:24,refine32:32}
+const qualitySuffix={fast:'Fast',balanced:'Balance',high:'HQ',high_plus:'Ultra',
+  refine:'Refine',refine16:'Refine16',refine24:'Refine24',refine32:'Refine32'}
+const baseName=name=>name.replace(/(?:-(?:Fast|Balance|HQ|Ultra|Refine(?:16|24|32)?))+$/i,'')
 
 export const formatBpw=value=>value.toFixed(4).replace(/(\.\d{2})0+$/,'$1').replace(/(\.\d{3})0$/,'$1')
 
@@ -175,7 +177,12 @@ export class Workbench {
   get downloadStatus(){
     return this.downloads.size?this.ui.t('qDownloading')+'  ·  '+[...this.downloads].join(' + '):''
   }
-  get refining(){return this.quality==='refine'}
+  get refining(){return !!refineSteps[this.quality]}
+  get refineHint(){
+    const steps=refineSteps[this.quality]
+    return this.ui.t('qRefineHint').replace('{steps}',steps).replace('{rounds}',steps/8)
+      .replace('{tokens}',(steps*512000).toLocaleString('en-US'))
+  }
   get refinable(){
     return this.files.filter(f=>f.folder && f.receipt && f.source?.split('/')[0]==='output' &&
       this.formats.some(p=>p.rco && p.profile===f.profile) &&
@@ -205,7 +212,15 @@ export class Workbench {
     if(!this.name)return ''
     if(this.refining){
       const stem=this.filename || baseName(this.repair?.name||'').slice(0,105)+'-'+this.repair?.id.slice(0,8)
-      return baseName(stem).slice(0,121)+'-Refine'
+      const suffix='-'+qualitySuffix[this.quality]
+      const base=Array.from(baseName(stem))
+      const existing=new Set(this.files.filter(f=>f.profile===this.format && f.name)
+        .map(f=>f.name.toLowerCase()))
+      for(let index=1; ; index++){
+        const end=(index===1?'':'-'+index)+suffix
+        const name=base.slice(0,128-end.length).join('')+end
+        if(!existing.has(name.toLowerCase()))return name
+      }
     }
     if(bpw==null && this.repair)bpw=this.profile?.bpw
     const bits=bpw!=null && !this.filename?'-'+formatBpw(bpw)+'bpw':''
@@ -248,6 +263,11 @@ export class Workbench {
         if(!text)return
         if(quant && stream===child.stdout){
           if(this.job!==child)return
+          if(text.startsWith('HERETIC-REFINE-OUTPUT ')){
+            this.jobOutput=text.slice('HERETIC-REFINE-OUTPUT '.length)
+            this.ui.dirty=true
+            return
+          }
           if(text.startsWith('HERETIC-SAVE ')){
             const decision=JSON.parse(text.slice('HERETIC-SAVE '.length))
             if(!/^[a-f0-9]{32}$/.test(decision.id))return
@@ -324,7 +344,7 @@ export class Workbench {
        file.receipt!==this.repair.receipt || file.id!==this.repair.id || file.output!==this.outputName()){
       ui.notice=ui.t('qSelectionChanged');ui.dirty=true;return
     }
-    this.runQuant(['--quality','refine',file.id,file.receipt,file.output],file.profile,null,null,true)
+    this.runQuant(['--quality',this.quality,file.id,file.receipt,file.output],file.profile,null,null,true)
   }
   launchQuant(args){
     return spawn(this.python,['-u','-m','heretic.quantization',...args],
@@ -388,7 +408,7 @@ export class Workbench {
       ['id','replace','quality','gsq_percent','name','profile','source','prior','save_only'].every(k=>c[k]===saved[k]))){
       this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
     }
-    this.selectedQuality=['fast','balanced','high_plus','refine'].includes(saved.quality)?saved.quality:'high'
+    this.selectedQuality=Object.hasOwn(qualitySuffix,saved.quality)?saved.quality:'high'
     if(saved.gsq_percent)this.plusPercent=saved.gsq_percent
     if(saved.profile!=='GSQ')this.format=saved.profile
     this.sourcePath=this.refining?(this.refinable.find(f=>f.id===saved.prior)?.folder||''):saved.source
@@ -605,7 +625,7 @@ export class Workbench {
         return true
       }
       if(i===this.qualityRow){
-        const modes=['fast','balanced','high','high_plus','refine']
+        const modes=Object.keys(qualitySuffix)
         if(this.profile?.rco){
           const previous=this.sourcePath
           this.selectedQuality=modes[next(modes,modes.indexOf(this.quality),delta)]

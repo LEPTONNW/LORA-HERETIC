@@ -40,7 +40,7 @@ def _ask(offer):
                 continue
             if key is None or key == offer["id"]:
                 return reply
-    print(f"개선 기준 미충족 · {info['stage']} · KL {info['kl']:.7f} · "
+    print(f"개선 기준 미충족 · {info['stage']} · report KL {info['kl']:.7f} · "
           f"Top-1 {info['matches']}/{info['positions']}\n{info['output']}.gguf", flush=True)
     if sys.stdin is None or not sys.stdin.isatty():
         return "later"
@@ -59,8 +59,7 @@ def _ask(offer):
 
 def needs_decision(result):
     return (result.get("same_bpw_comparison", {}).get("passed") is False
-            or result.get("repair", {}).get("comparison", {}).get("meets_quality_gate") is False
-            or result.get("refinement", {}).get("passed") is False)
+            or result.get("repair", {}).get("comparison", {}).get("meets_quality_gate") is False)
 
 
 def _offer(name, stage, slot, result, terminal):
@@ -119,7 +118,9 @@ def resolve(job):
 
     offer = job.state["save_offer"]
     terminal = offer["terminal"]
-    reply = offer.get("reply") or _ask(offer)
+    result = offer["result"]
+    automatic = terminal and "refinement" in result
+    reply = "yes" if automatic else (offer.get("reply") or _ask(offer))
     if reply not in ("yes", "no"):
         print("GGUF · 저장 결정 보류 · 양자화 재개에서 다시 선택", flush=True)
         raise SystemExit(130)
@@ -134,11 +135,19 @@ def resolve(job):
     if slot != ("publish" if terminal else job.other()):
         raise ValueError("Invalid pending GGUF slot")
     identity = job.state["identity"]
-    result = offer["result"]
     if (result["signature"] != identity["signature"] or result["profile"] != identity["profile"]
             or result["tokenizer"] != identity["tokenizer"]):
         raise ValueError("Pending GGUF does not match the original checkpoint")
     source = job.path(slot+".part")
+    if automatic and source.is_file():
+        # A collision may also appear during evaluation or after a pause.
+        # Persist the exact destination before moving the sealed candidate.
+        available = q.refine_target(offer["name"], identity["profile"])
+        if available.stem != offer["name"]:
+            offer["name"] = available.stem
+            offer.pop("reply", None)
+        if os.environ.get("HERETIC_INK_SAVE") == "1":
+            print(f"HERETIC-REFINE-OUTPUT {available.stem}", flush=True)
     target = q.destination(offer["name"], result["profile"])
     side = target.with_suffix(".gguf.json")
     if not offer.get("reply"):
@@ -158,12 +167,13 @@ def resolve(job):
             raise ValueError("Pending GGUF checksum mismatch")
     if q.retain_tokenizer(q.ROOT / identity["source"]) != identity["tokenizer"]:
         raise ValueError("Tokenizer changed")
-    result["save_decision"] = dict(choice="yes", mode="separate", stage=offer["stage"])
+    result["save_decision"] = dict(choice="automatic" if automatic else "yes",
+                                   mode="separate", stage=offer["stage"])
     if "repair" in result:
         result["repair"]["save_mode"] = "separate"
         if "comparison" in result["repair"]:
             result["repair"]["comparison"]["accepted"] = False
-    if "refinement" in result:
+    if automatic:
         result["refinement"]["published"] = True
     if "same_bpw_comparison" in result:
         result["same_bpw_comparison"]["separate"] = True
@@ -174,6 +184,12 @@ def resolve(job):
         source.rename(target)
     q._publish_manifest(target, job.path("publish.partial.json"), result, recovering=True)
     if terminal:
+        if automatic:
+            # The session may release its scratch buffers only after both
+            # files can be read back from the final catalog location.
+            if (not target.is_file() or target.stat().st_size != result["size"]
+                    or not side.is_file() or json.loads(side.read_bytes()) != json.loads(json.dumps(result))):
+                raise ValueError("Refined GGUF or manifest verification failed")
         job.save("saved separately", save_published=True, save_offer=offer)
         if os.environ.get("HERETIC_INK_SAVE") == "1":
             print("HERETIC-SAVED-SEPARATE", flush=True)

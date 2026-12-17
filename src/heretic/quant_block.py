@@ -505,7 +505,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         meta["accepted_rows"] = retained
     if comparison is not None:
         meta["block_comparison"] = comparison
-        print(f"GSQ · block {index+1} · NMSE original {before:.6g} · rows {comparison['rows']:.6g}"
+        print(f"GSQ · block {index+1} · block validation NMSE original {before:.6g} · rows {comparison['rows']:.6g}"
               f" · full {comparison['full']:.6g} · selected {comparison['selected']}", flush=True)
     if public:
         meta.update(validation_every=2, history_stride=stride, gsq_percent=budget.percent)
@@ -524,7 +524,7 @@ def run_layer(config, index, state, packed, rows, device, *, force_split=False, 
     print(f"GSQ · joint {index+1}/{config.num_hidden_layers} · {last['device']} × {last['parts']} "
           f"· codes {info['code_search']['changed_codes']} · "
           f"{'RAM → GPU' if info['code_search']['streaming'] else 'resident'} "
-          f"· peak {peak/2**30:.2f} GiB · NMSE {info['before_nmse']:.6g} → {info['after_nmse']:.6g}",
+          f"· peak {peak/2**30:.2f} GiB · block validation NMSE {info['before_nmse']:.6g} → {info['after_nmse']:.6g}",
           flush=True)
     return proposed, info
 

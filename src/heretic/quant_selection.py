@@ -549,7 +549,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 state.pop("encoding", None)
                 job.save("selection", records=copy.deepcopy(records), solutions=search.solutions if search else [])
             if balanced or guarded or dual or bounded:
-                print(f"GGUF · {tag} · KL P95 {selection['metrics']['kl_p95']:.6f} · score {rank[0]:.6f}", flush=True)
+                print(f"GGUF · {tag} · selection P95 {selection['metrics']['kl_p95']:.6f} · score {rank[0]:.6f}", flush=True)
             print(f"GGUF · {tag} · selection KL {selection['metrics']['kl_divergence']:.6f} · "
                   f"top-1 {selection['metrics']['top1_agreement_pct']:.2f}%",flush=True)
 
@@ -842,7 +842,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                                    actual_bpw=result["actual_bpw"],comparison=gate,
                                                    plan_selection=result["plan_selection"]))
             a,b = before["metrics"],after["metrics"]
-            print(f"GGUF · KL {a['kl_divergence']:.6f} → {b['kl_divergence']:.6f} · "
+            print(f"GGUF · report KL {a['kl_divergence']:.6f} → {b['kl_divergence']:.6f} · "
                   f"top-1 {a['top1_matches']} → {b['top1_matches']} / {a['positions']} "
                   f"({a['top1_agreement_pct']:.2f}% → {b['top1_agreement_pct']:.2f}%)",flush=True)
             if mode == "replace" and not replacement_allowed(result, prior["id"]):

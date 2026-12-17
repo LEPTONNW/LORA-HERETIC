@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import tempfile
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 
@@ -29,6 +30,73 @@ def bind(job, folder):
     if "benchmark_hashes" not in job.state:
         job.save(benchmark_hashes=hashes)
     job.benchmark = (sets, hashes)
+    _validate_resume(job)
+
+
+def _check_split(job, split, fingerprint, metrics, groups=None):
+    """A KL loss or a different suite must never be used as a benchmark score."""
+    from .quant_selection import _valid
+
+    sets, hashes = job.benchmark
+    rows = sets[split]
+    positions = data.BUDGET - len(rows)
+    if (not fingerprint or fingerprint != hashes[split]
+            or hashes["SELECTION"] == hashes["REPORT"]
+            or metrics.get("positions") != positions or not _valid(metrics)
+            or not 0 <= metrics["kl_p95"] <= metrics["kl_max"] < math.inf):
+        raise ValueError(f"Invalid {split} benchmark identity, positions or metrics")
+    if groups is None:
+        return
+    # These groups partition the prompt positions. First-token, tool body and
+    # late-context statistics are overlapping slices and must not be added.
+    counts = Counter(row["label"] for row in rows)
+    if (groups.keys() != data.QUOTAS.keys()
+            or any(m["positions"] != data.QUOTAS[key] - counts[key] or not _valid(m)
+                   for key, m in groups.items())
+            or sum(m["top1_matches"] for m in groups.values()) != metrics["top1_matches"]
+            or not math.isclose(math.fsum(m["kl_divergence"] * m["positions"] for m in groups.values())
+                                / positions, metrics["kl_divergence"], rel_tol=1e-9, abs_tol=1e-12)):
+        raise ValueError(f"Inconsistent {split} benchmark group totals")
+
+
+def _check_result(job, quality):
+    if (quality["benchmark"]["version"] != data.VERSION or quality["source_dtype"] != "BF16"
+            or quality["benchmark"]["tokens_per_split"] != data.BUDGET):
+        raise ValueError("Unexpected full-prompt benchmark protocol")
+    for split, item in (("SELECTION", quality["selection"]), ("REPORT", quality)):
+        if (item["input_set"] != f"{data.VERSION}.{split}" or item["input_tokens"] != data.BUDGET
+                or item["sequences"] != len(job.benchmark[0][split]) or item["sequence_length"] != data.LIMIT):
+            raise ValueError(f"Unexpected {split} input layout")
+        _check_split(job, split, item["token_ids_sha256"], item["metrics"], item["by_group"])
+
+
+def _check_rank(rank, metrics, nmse):
+    """Replay must rank by the selection benchmark, never a train loss or report score."""
+    from .quant_guard import score_vector
+
+    expected = score_vector((metrics["kl_divergence"], metrics["kl_p95"],
+                             1 - metrics["top1_matches"]/metrics["positions"], nmse))
+    if len(rank) != len(expected) or any(not math.isclose(x, y, rel_tol=1e-10, abs_tol=1e-12)
+                                         for x, y in zip(rank, expected)):
+        raise ValueError("Saved rank differs from selection benchmark")
+
+
+def _validate_resume(job):
+    # Check candidates restored without a new forward pass, before ranking.
+    state = job.state
+    for quality in (state.get("baseline"), state.get("refine_initial"), state.get("refine_best"),
+                    state.get("winner", {}).get("quality"), state.get("refine_last", {}).get("quality")):
+        if quality is not None:
+            _check_result(job, quality)
+    for row in state.get("records", []):
+        _check_split(job, "SELECTION", row["token_ids_sha256"], row["metrics"], row["by_group"])
+        _check_split(job, "REPORT", row["report_token_ids_sha256"], row["report_metrics"], row["report_by_group"])
+        if len(row.get("rank", ())) == 5:
+            _check_rank(row["rank"], row["metrics"], row["mean_hidden_nmse"])
+    for row in state.get("refine_history", []):
+        _check_split(job, "SELECTION", row["selection_hash"], row["selection_metrics"])
+        _check_split(job, "REPORT", row["report_hash"], row["report_metrics"])
+        _check_rank(row["selection"], row["selection_metrics"], row["selection"][-1])
 
 
 class Layout:
@@ -328,6 +396,7 @@ def _score(path, label, job, device, safe):
         w.end(60)
         del states
     result = _summary(sets, hashes, layout, values, drift, w, device)
+    _check_result(job, result)
     for split, item in (("selection", result["selection"]), ("report", result)):
         m = item["metrics"]
         print(f"Bench · {label} · {split} KL {m['kl_divergence']:.7f} · P95 {m['kl_p95']:.6f} · "

@@ -181,6 +181,16 @@ def _metrics(distributions, mask):
                 confident_top1_pct=float(matches[confident].double().mean()*100) if confident.any() else None)
 
 
+def report_line(quality):
+    """The public summary always uses the held-out split of the measured bytes."""
+    metrics = quality["metrics"]
+    layers = quality["layers"]
+    nmse = math.fsum(layer["hidden_state_nmse"] for layer in layers) / len(layers)
+    return (f"report KL {metrics['kl_divergence']:.7f} nats · P95 {metrics['kl_p95']:.6f} · "
+            f"Top-1 {metrics['top1_agreement_pct']:.3f}% "
+            f"({metrics['top1_matches']:,}/{metrics['positions']:,}) · mean layer NMSE {nmse:.6g}")
+
+
 def _sets():
     from quality_data31 import SELECTION, REPORT
     if not aligned():
@@ -335,7 +345,7 @@ def quality_report(path, *, label="GGUF", reference=None):
     dev_groups = dict(by_group=by_group(selection_set, ~report)) if aligned() else {}
     layers = [dict(w.report(i),hidden_state_nmse=drift[i]["report"],
                    selection_hidden_state_nmse=drift[i]["selection"]) for i in range(60)]
-    print(f"{label} · KL {metrics['kl_divergence']:.7f} · answer top-1 "
+    print(f"{label} · report KL {metrics['kl_divergence']:.7f} · answer top-1 "
           f"{metrics['top1_agreement_pct']:.2f}% ({metrics['top1_matches']}/{metrics['positions']})",flush=True)
     return dict(schema=2,measured_utc=datetime.now(timezone.utc).isoformat(),
                 source_files=sorted({e.file.name for e in w.store.entries.values()}),

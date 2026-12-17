@@ -61,6 +61,7 @@ test('quantization timeline follows actual phases, ignores nested counters and r
     ['GGUF · scale KL · 2/32 · 411 matrices','Scale',2/32],
     ['GGUF · scale KL 3/32 · RCO cache · forward + backward','Scale',2/32],
     ['GGUF · scale KL 3/32 · KL 0.01','Scale',3/32],
+    ['GGUF · scale KL 4/32 · calibration loss (pre-update) 0.981173 nats','Scale',4/32],
     ['HERETIC-QUANT {"phase":"Save","done":200,"total":200}','Save',1]
   ]){
     const before=p.overall
@@ -563,7 +564,10 @@ test('tab 5 quality preset is localized and reaches export only for mixed profil
   tool.qIndex=1
   tool.input('',{downArrow:true})
   assert.equal(tool.qIndex,tool.qualityRow)
-  for(const [quality,key] of [['balanced','rightArrow'],['high','return'],['high_plus','rightArrow'],['refine','rightArrow'],['fast','rightArrow'],['refine','leftArrow'],['high_plus','leftArrow'],['high','leftArrow']]){
+  const refinements=['refine','refine16','refine24','refine32']
+  for(const [quality,key] of [['balanced','rightArrow'],['high','return'],['high_plus','rightArrow'],
+    ...refinements.map(q=>[q,'rightArrow']),['fast','rightArrow'],
+    ...[...refinements].reverse().map(q=>[q,'leftArrow']),['high_plus','leftArrow'],['high','leftArrow']]){
     tool.input('',{[key]:true})
     assert.equal(tool.quality,quality)
     for(const language of languages){
@@ -588,6 +592,34 @@ test('tab 5 quality preset is localized and reaches export only for mixed profil
   await tool.quant(false)
   assert.ok(!calls[2].includes('--quality'))
   tool.job.emit('close',0)
+})
+
+test('refinement presets keep the selected parent and start independent runs',async()=>{
+  for(const [mode,steps,suffix] of [['refine',8,'Refine'],['refine16',16,'Refine16'],
+    ['refine24',24,'Refine24'],['refine32',32,'Refine32']]){
+    const ui=session(), tool=ui.tools, calls=[]
+    const file={...ui.stats.ggufs[0],folder:'quantization/Q4/Model.gguf',source:'output',
+      receipt:'1'.repeat(64),bpw:4.85}
+    ui.stats.ggufs=[file]
+    ui.setTab(4)
+    tool.selectedQuality=mode
+    tool.launchQuant=args=>{calls.push(args);return launcher()}
+    tool.confirmRepair(file)
+    const originalName=tool.outputName()
+    ui.stats.ggufs.push({...file,id:'9'.repeat(32),name:originalName,folder:'quantization/Q4/'+originalName+'.gguf'})
+    tool.confirmRepair(file)
+    assert.equal(tool.outputName(),originalName.replace('-'+suffix,'-2-'+suffix))
+    for(const lang of languages){
+      ui.t=translator(lang)
+      assert.ok(tool.refineHint.includes((steps*512000).toLocaleString('en-US')))
+      assert.ok(tool.refineHint.includes(String(steps)))
+    }
+    assert.ok(tool.outputName().endsWith('-'+suffix))
+    await tool.startRefine(tool.approval)
+    assert.deepEqual(calls,[['--quality',mode,file.id,file.receipt,tool.outputName()]])
+    assert.deepEqual(tool.progress.steps,['Prep','Refine','Verify','Save'])
+    tool.job.emit('close',0)
+  }
 })
 
 test('refinement locks the selected GGUF, hides rescan and BPW and always saves separately',async()=>{
@@ -810,7 +842,7 @@ test('rejected GGUFs require an explicit answer in every locale, even on the log
       for(const [columns,rows] of [[59,15],[90,21]]){
         const lines=Screen({ui,columns,rows}).props.children.map(r=>r.props.data.spans.map(s=>s.text).join(''))
         const text=lines.join('\n')
-        for(const label of ['qSaveGate','qStageJoint','qSaveAsk','qSaveProtect',
+        for(const label of ['qSaveGate','qStageJoint','qReportSplit','qSaveAsk','qSaveProtect',
                             terminal?'qSaveNoFinal':'qSaveNoStage','qSaveGateKeys'])
           assert.ok(text.includes(ui.t(label)),lang+' '+columns+' '+label)
         assert.ok(text.includes('1169/1344') && text.includes('0.3349695'))

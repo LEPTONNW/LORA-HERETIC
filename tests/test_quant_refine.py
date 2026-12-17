@@ -34,6 +34,16 @@ def quality(value, report=None):
 
 
 class RefineTests(TestCase):
+    def test_summary_uses_report_and_ranking_uses_selection(self):
+        item = quality(.125, report=.875)
+        with (patch.object(ref, "quality_report", return_value=item),
+              patch.object(torch.cuda, "is_available", return_value=False),
+              patch("builtins.print") as log):
+            measured, _ = ref._measure("unused", "round-1-scale", {})
+        self.assertIn("report KL 0.8750000", log.call_args.args[0])
+        self.assertIn("mean layer NMSE 0.875", log.call_args.args[0])
+        self.assertEqual(ref._rank(measured)[1], .125)
+
     def test_phase_limits_allocator_and_cleans_up_after_interrupt(self):
         from heretic import quant_memory as memory
         gpu = torch.device("cuda:0")
@@ -92,7 +102,7 @@ class RefineTests(TestCase):
             self.assertIsNone(model.source_head)
             self.assertIsNone(model.ref)
             self.assertIsNone(model.x)
-            updates.assert_called_with(phase="Refine", done=2, total=32, detail="BF16 2/2")
+            updates.assert_called_with(phase="Refine", done=2, total=32, detail="BF16 4-4/4 · 2/2")
             result = scale.normalize_logits(cache.read(indices).float())
             torch.testing.assert_close(result, expected, rtol=0, atol=0)
 
@@ -182,6 +192,8 @@ class RefineTests(TestCase):
             with patch.object(scale,"host_room",return_value=1<<40):
                 ram, history = scale._train(model,cache,resumed,schedule,shapes,segment=(0,2,.001))
             self.assertTrue(all(h["cache_hit"] for h in history))
+            self.assertTrue(all(h["kl_scope"] == "calibration_pre_update" for h in history))
+            self.assertEqual([h["global_step"] for h in history], [1, 2])
             for layer in ram:
                 for name,p in ram[layer].items():
                     self.assertTrue(torch.equal(p,ssd[layer][name]))

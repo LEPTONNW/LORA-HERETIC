@@ -17,6 +17,7 @@ VERSION = 1
 active = None
 FILES = ("lion0.bin", "lion1.bin", "a.part", "b.part", "stream0.bin", "stream1.bin", "options.bin", "encoder.json", "publish.part", "publish.partial.json")
 FILES += ("scale-teacher.bin", "scale0.bin", "scale1.bin", "codes.part", "residuals.bin")
+FILES += ("refine-grad0.bin", "refine-grad1.bin")
 
 
 def _path(folder, name):
@@ -39,7 +40,8 @@ def _resumable(args):
     if len(args) < 3:
         return False
     if args[0] == "--quality":
-        return args[1] in ("fast", "balanced", "high", "high_plus", "refine")
+        from .quant_refine_mix import MODES
+        return args[1] in ("fast", "balanced", "high", "high_plus", *MODES)
     return not args[0].startswith("--") or args[0] in (
         "--measure-quality", "--bpw", "--fresh-measurements", "--replace-approved", "--save-separate")
 

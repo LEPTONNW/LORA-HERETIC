@@ -130,6 +130,13 @@ class QuantizationTests(TestCase):
                 existing.write_bytes(b"existing")
                 for name in ("Trial-096", target.stem):
                     options = {"gsq_percent": 1} if mode == "high_plus" else {}
+                    if mode in q.REFINE_MODES:
+                        actual = q.refine_target(q.output_name(name, mode), "IQ2_S")
+                        self.assertEqual(actual, target.with_name("Trial-096-2-" + label + ".gguf"))
+                        # Automatic naming does not bypass the source/receipt requirement.
+                        with self.assertRaisesRegex(ValueError, "ARA"):
+                            q.run("output", "IQ2_S", name, quality_mode=mode)
+                        continue
                     with self.assertRaises(FileExistsError) as err:
                         q.run("output", "IQ2_S", name, quality_mode=mode, **options)
                     self.assertIn(target.name, str(err.exception))

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Track work units. A layer, candidate, or optimizer step is not a time estimate.
 function stages({mixed,measure,quality,repair,second,scale}){
-  if(quality==='refine')return ['Prep','Refine','Verify','Save']
+  if(quality?.startsWith('refine'))return ['Prep','Refine','Verify','Save']
   if(!mixed && !measure && !repair)return ['Prep','Encode','Verify','Save']
   const steps=['Cal','Scan',repair?'Repair':'Alloc']
   if(second ?? quality!=='fast')steps.push('Second')
@@ -117,7 +117,7 @@ export class QuantProgress {
       const logits=text.startsWith('Bench · ')
       const fraction=logits ? (60+m[2]/m[3])/61 : +m[2]/(+m[3]+Number(text.includes('128k + 128k')))
       const count=logits?'logits '+Math.round(100*m[2]/m[3])+'%':m[2]+'/'+m[3]
-      if(this.config.quality==='refine'){
+      if(this.config.quality?.startsWith('refine')){
         if(m[1]==='baseline')this.move('Prep',fraction,count)
       }else if(this.steps.includes('Verify'))this.move('Verify',fraction,count)
       else if(m[1]===this.candidate?.tag)this.candidatePart(.5+.5*fraction)
@@ -135,7 +135,8 @@ export class QuantProgress {
         this.move('Joint',(n-1+part)/total,n+'/'+total+(m[3]?' · '+m[3]+'/'+m[4]:''))
       }else this.units('Joint',n,total)
     }else if((m=text.match(/^GGUF · scale KL (· )?(\d+)\/(\d+) · (.*)/))){
-      this.units('Scale',+m[2]-(m[1] || m[4].startsWith('KL ')?0:1),+m[3])
+      const completed=m[1] || m[4].startsWith('KL ') || m[4].startsWith('calibration loss ')
+      this.units('Scale',+m[2]-(completed?0:1),+m[3])
     }else if(/^GGUF · (?:선택한 파일 저장 중|저장한 파일 SHA-256)/.test(text))this.move('Save')
     return false
   }

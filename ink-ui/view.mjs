@@ -595,7 +595,7 @@ function exportDialog(ui,w,height){
     line(title('!  '+t('qSaveGate'),gold))
     line(title(stage?t(stage):d.stage,blue))
     line(sub(fileTail(output+'.gguf',inner)))
-    line(piece('KL '+Number(d.kl).toFixed(7)+'   ·   Top-1 '+d.matches+'/'+d.positions+' ('+(100*d.matches/d.positions).toFixed(2)+'%)',ink))
+    line(piece(t('qReportSplit')+' KL '+Number(d.kl).toFixed(7)+' · Top-1 '+d.matches+'/'+d.positions+' ('+(100*d.matches/d.positions).toFixed(2)+'%)',ink))
     if(roomy)line()
     line(title(t('qSaveAsk'),mint))
     line(piece(t('qSaveProtect'),soft))
@@ -736,10 +736,11 @@ function toolRows(ui,w,space){
   }
   if(q && tool.confirming==='refine'){
     const file=tool.approval
-    banner(t('qMode_refine'),file.profile+' · '+formatBpw(file.bpw)+' bpw')
+    banner(t('qMode_'+tool.quality),file.profile+' · '+formatBpw(file.bpw)+' bpw')
     rows.push(inset(w,panel,sub(fileTail(file.folder,w-6))))
     rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-9),blue)))
-    for(const key of ['qRefineHint','qRefineInfo','qRefineDisk','qRefineSafe'])
+    rows.push(inset(w,panel,piece(tool.refineHint,mint)))
+    for(const key of ['qRefineInfo','qRefineDisk','qRefineSafe'])
       rows.push(inset(w,panel,piece(t(key),key==='qRefineDisk'?gold:ink)))
     rows.push(inset(w,raised,title(t('qRefineConfirm'),mint)))
     return rows
@@ -803,7 +804,7 @@ function toolRows(ui,w,space){
     if(p?.rco){
       const mode=tool.quality
       const goal={fast:t('qFastTime'),balanced:t('qBalanceTime'),high:t('qHighTime')}[mode]
-      line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(mode==='refine'?t('qRefineHint'):mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
+      line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(tool.refining?tool.refineHint:mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
     }
     if(space>=15 && !tool.refining && !tool.repair && room-rows.length>6){
       let choices=[], used=0
@@ -826,7 +827,7 @@ function toolRows(ui,w,space){
       line(4,'GGUF',tool.repair?t('qRefineStart')+'   →   '+p.sub:t('qRefineMissing'),tool.repair?mint:faint)
       if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineSafe'))))
       if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineInfo'))))
-      if(tool.progress?.config.quality==='refine' && space-rows.length>=3)
+      if(tool.progress?.config.quality?.startsWith('refine') && space-rows.length>=3)
         rows.push(...quantLogRows(ui,w,space-rows.length))
       return rows
     }

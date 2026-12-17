@@ -163,11 +163,13 @@ def optimize(dp, objective, saved, commit, deadline, *, steps=STEPS, draws=DRAWS
             logits, moments = dp.update(logits, leaf.grad, moments, i+1, .15)
         else:
             logits, moments = update(logits, leaf.grad, moments, costs, dp.budget, allowed, i+1, .15)
-        history.append(dict(step=number, kl=values, grad_norm=float(leaf.grad.norm()), **inputs, **extra,
+        history.append(dict(step=number, kl=values, kl_scope="calibration_gumbel_pre_update",
+                            grad_norm=float(leaf.grad.norm()), **inputs, **extra,
                             seconds=round(time.monotonic()-start, 3)))
         commit(dict(logits=logits.tolist(), m=moments[0].tolist(), v=moments[1].tolist(),
                     history=history))
-        print(f"RCO · KL backward {number}/{total} · {sum(values)/draws:.6g} nats", flush=True)
+        print(f"RCO · KL backward {number}/{total} · calibration loss (pre-update) "
+              f"{math.fsum(values)/draws:.6g} nats · mean of {draws} draws", flush=True)
     return dp(-logits.log_softmax(1)), history
 
 
@@ -200,7 +202,7 @@ def normalize_logits(logits):
 
 
 @torch.no_grad()
-def _divergence(reference, logq, *, gradient=False):
+def _divergence(reference, logq, *, gradient=False, row_weights=None, observations=None):
     # With 17 windows a single distribution exceeds 1 GiB. Reuse the
     # candidate buffer for dKL/dlogits, normalized over the entire step.
     if reference.shape != logq.shape:
@@ -211,14 +213,23 @@ def _divergence(reference, logq, *, gradient=False):
         losses.append((p*(ref-q)).sum(-1))
         if gradient:
             q.exp_().sub_(p).div_(len(logq))
-    return torch.cat(losses).mean()
+    losses = torch.cat(losses)
+    if observations is not None:
+        observations.append(losses.detach())
+    if row_weights is not None:
+        if row_weights.shape != losses.shape:
+            raise ValueError("KL row weight count differs from the calibration mask")
+        if gradient:
+            logq.mul_(row_weights[:, None])
+        losses = losses * row_weights
+    return losses.mean()
 
 
 @torch.no_grad()
-def kl_adjoint(hidden, head, cap, reference, chunk=8192):
+def kl_adjoint(hidden, head, cap, reference, chunk=8192, *, row_weights=None, observations=None):
     """Full vocabulary KL and dKL/dhidden. Keep one tied-head shard live at a time."""
     gradient = _distribution(hidden, head, cap, chunk)
-    loss = _divergence(reference, gradient, gradient=True)
+    loss = _divergence(reference, gradient, gradient=True, row_weights=row_weights, observations=observations)
     adjoint = torch.zeros_like(hidden, dtype=torch.float32)
     with torch.enable_grad():
         x = hidden.detach().requires_grad_(True)
@@ -296,7 +307,7 @@ class ModelKL:
         return dict(windows=indices, tokens=inputs[0].numel(), positions=int(self.used.sum()))
 
     @torch.no_grad()
-    def prepare_inputs(self, ids, pos, seg, *, student=True):
+    def prepare_inputs(self, ids, pos, seg, scored=None, *, student=True):
         cfg = self.cfg
         if ids.shape[1] > cfg.sliding_window or cfg.num_kv_shared_layers:
             raise ValueError("Unsupported KL context")
@@ -308,7 +319,11 @@ class ModelKL:
         self.angles = {kind:self.rope(self.mask, pos, kind) for kind in set(cfg.layer_types)}
         self.used = torch.zeros_like(ids, dtype=torch.bool)
         self.used[:, self.stride-1::self.stride] = True
-        if self.chat_positions is not None:
+        if scored is not None:
+            if scored.shape != (len(ids), length//self.stride):
+                raise ValueError("Unexpected refinement position count")
+            self.used.zero_().scatter_(1, scored, True)
+        elif self.chat_positions is not None:
             chat = torch.zeros_like(self.used[0])
             chat[self.chat_positions] = True
             self.used = torch.where(seg[:, -1:] != 0, chat, self.used)
@@ -329,13 +344,13 @@ class ModelKL:
         hidden = self._teacher_hidden(*inputs, prefetch=prefetch, student=False, width=width, notify=notify)
         return _raw_logits(hidden, self.source_head, self.cap)
 
-    def _teacher_hidden(self, ids, pos, seg, *, prefetch, student=True, width=WINDOWS_PER_PASS, notify=None):
+    def _teacher_hidden(self, ids, pos, seg, scored=None, *, prefetch, student=True, width=WINDOWS_PER_PASS, notify=None):
         if self.source_head is None:
             import dense31 as d
             key = d.pre+"embed_tokens.weight"
             self.source_head = (self.reader.paged_head(key, True) if hasattr(self.reader, "paged_head")
                                 else d.read(key, "cpu"))
-        cpu_ids, scale = self.prepare_inputs(ids, pos, seg, student=student)
+        cpu_ids, scale = self.prepare_inputs(ids, pos, seg, scored, student=student)
         cfg = self.cfg
         x = (self.source_head[cpu_ids]*scale).to(self.device)
 

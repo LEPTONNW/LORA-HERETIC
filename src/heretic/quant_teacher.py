@@ -14,7 +14,11 @@ def required_bytes(job, vocabulary):
     info = job.state["kl_calibration"]
     from .quant_calibration import kl_schedule
     from .quant_kl import STEPS
-    stride = kl_schedule(info, STEPS)["position_stride"]
+    schedule = kl_schedule(info, job.state.get("refine_steps", STEPS))
+    stride = schedule["position_stride"]
+    if schedule.get("rolling"):
+        windows = schedule.get("cache_windows", max(map(len, schedule["batches"])))
+        return windows * (info["tokens_per_window"] // stride) * vocabulary * 2
     return (info["tokens"] // stride) * vocabulary * 2
 
 
@@ -41,13 +45,24 @@ class TeacherCache:
         self.rows = info["tokens_per_window"] // schedule["position_stride"]
         self.batches = {}
         offset = 0
-        for step, indices in enumerate(schedule["batches"]):
+        batches = schedule["batches"]
+        if span := schedule.get("cache_windows"):
+            batches = [batch[i:i+span] for batch in batches for i in range(0, len(batch), span)]
+        for step, indices in enumerate(batches):
             size = len(indices)*self.rows*self.vocab*2
             self.batches[tuple(indices)] = (str(step), offset, size)
             offset += size
-        if len(self.batches) != len(schedule["batches"]) or offset != info["tokens"]//schedule["position_stride"]*self.vocab*2:
+        expected = info["tokens"]//schedule["position_stride"]*self.vocab*2*schedule.get("epochs", 1)
+        if len(self.batches) != len(batches) or offset != expected:
             raise ValueError("Incomplete scale KL cache layout")
         self.size = offset
+        self.rolling = schedule.get("rolling", False)
+        if self.rolling:
+            # One mapped extent per job. Reuse follows the optimizer/gradient
+            # payload commit and atomic state.json update.
+            self.batches = {idx: (k, 0, size) for idx, (k, _, size) in self.batches.items()}
+            self.size = max(size for _, _, size in self.batches.values())
+            self._index(job.path("scale-teacher.json"))
 
     def reuse_across_jobs(self, folder):
         """One shared, checksummed logit file under the exclusive quantization lease."""
@@ -56,7 +71,11 @@ class TeacherCache:
             raise ValueError("Invalid teacher cache directory")
         folder.mkdir(parents=True, exist_ok=True)
         self.path = _path(folder, "teacher.bin")
-        self.index = _path(folder, "teacher.json")
+        self._index(_path(folder, "teacher.json"))
+        return self
+
+    def _index(self, path):
+        self.index = path
         self.digests.clear()
         if self.index.is_file() and self.path.is_file() and self.index.stat().st_size < 65536:
             try:
@@ -65,7 +84,6 @@ class TeacherCache:
                     self.digests.update(meta["digests"])
             except (KeyError, ValueError, TypeError):
                 pass
-        return self
 
     def writer(self, indices, *, pieces=False):
         extent = self.batches.get(tuple(indices))
@@ -89,6 +107,9 @@ class TeacherCache:
             raw = memoryview(data.view(torch.uint8).numpy()).cast("B")
             from .quant_resume import _json, _path
             path = _path(self.path.parent, self.path.name)
+            if self.rolling and done == 0:
+                self.digests.clear()
+                _json(self.index, dict(signature=self.signature, digests={}))
             with path.open("r+b" if path.exists() else "x+b") as f:
                 additional = max(0, offset + size - os.fstat(f.fileno()).st_size)
                 if shutil.disk_usage(path.parent).free < additional + 256*2**20:

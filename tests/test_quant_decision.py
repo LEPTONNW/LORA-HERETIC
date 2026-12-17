@@ -43,9 +43,9 @@ class DecisionTests(TestCase):
 
     def test_failed_gates_and_explicit_separate(self):
         for key, value in (("same_bpw_comparison",dict(passed=False,separate=True)),
-                           ("repair",dict(comparison=dict(meets_quality_gate=False))),
-                           ("refinement",dict(passed=False))):
+                           ("repair",dict(comparison=dict(meets_quality_gate=False)))):
             self.assertTrue(decision.needs_decision({key:value}))
+        self.assertFalse(decision.needs_decision(dict(refinement=dict(passed=False))))
         self.assertFalse(decision.needs_decision(self.info))
         self.info["repair"]=dict(save_mode="replace",comparison=dict(meets_quality_gate=False,accepted=False))
         with patch.object(decision,"_ask",return_value="yes"):
@@ -54,6 +54,46 @@ class DecisionTests(TestCase):
         self.assertEqual(self.target.read_bytes(),self.data)
         self.assertEqual(saved["repair"]["save_mode"], "separate")
         self.assertFalse(saved["repair"]["comparison"]["accepted"])
+        self.assertEqual(self.previous.read_bytes(),b"unchanged")
+
+    def test_refinement_always_saves_one_final_pair_without_overwriting(self):
+        self.job.state["identity"]["name"] = "Test-Refine32"
+        original = self.target.with_name("Test-Refine32.gguf")
+        original.write_bytes(b"existing model")
+        original.with_suffix(".gguf.json").write_bytes(b"existing manifest")
+        occupied = original.with_name("Test-2-Refine32.gguf.json")
+        occupied.write_bytes(b"reserved")
+        self.info.pop("plan_selection")
+        self.info.update(quality_mode="refine32",refinement=dict(passed=False,selected="round-1-scale"))
+        with patch.object(decision,"_ask",side_effect=AssertionError("automatic save")):
+            decision.final(self.job,self.info)
+        self.job.finish()
+        candidate = original.with_name("Test-3-Refine32.gguf")
+        self.assertEqual(candidate.read_bytes(),self.data)
+        meta = json.loads(candidate.with_suffix(".gguf.json").read_bytes())
+        self.assertEqual(meta["save_decision"],dict(choice="automatic",mode="separate",stage="round-1-scale"))
+        self.assertFalse(meta["refinement"]["passed"])
+        self.assertTrue(meta["refinement"]["published"])
+        self.assertEqual(original.read_bytes(),b"existing model")
+        self.assertEqual(original.with_suffix(".gguf.json").read_bytes(),b"existing manifest")
+        self.assertEqual(occupied.read_bytes(),b"reserved")
+        self.assertEqual(q.resolve_model(meta["id"])[0],candidate)
+
+    def test_refinement_resume_after_rename_does_not_create_duplicate(self):
+        self.job.state["identity"]["name"] = "Test-Refine"
+        self.info.update(quality_mode="refine", refinement=dict(passed=True,selected="round-1-scale"))
+        target = self.target.with_name("Test-Refine.gguf")
+        with patch.object(decision,"_ask",side_effect=AssertionError("automatic save")):
+            with patch.object(q,"_publish_manifest",side_effect=OSError("disk full")),self.assertRaises(OSError):
+                decision.final(self.job,self.info)
+            self.assertEqual(target.read_bytes(),self.data)
+            paused=resume.Job(self.job.key)
+            with self.assertRaises(RuntimeError):
+                paused.finish()
+            decision.resolve(paused)
+            paused.finish()
+        self.assertTrue(target.with_suffix(".gguf.json").is_file())
+        self.assertFalse(target.with_name("Test-2-Refine.gguf").exists())
         self.assertEqual(self.previous.read_bytes(),b"unchanged")
 
     def test_defer_and_resume_no_inference(self):

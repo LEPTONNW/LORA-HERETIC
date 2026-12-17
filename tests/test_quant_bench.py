@@ -14,6 +14,45 @@ from heretic import quant_guard, quant_report, quant_resume
 
 
 class BenchTests(TestCase):
+    def test_same_logits_give_same_kl_for_optimizer_and_benchmark(self):
+        from heretic import quant_kl
+        torch.manual_seed(36)
+        hidden = torch.randn(2, 11, 7)
+        heads = torch.randn(2, 67, 7)
+        def pair(key, layer, *, rows):
+            start, count = rows
+            return heads[:, start:start+count]
+        reader = SimpleNamespace(pair=pair, store=SimpleNamespace(entries={"h":SimpleNamespace(shape=(67, 7))}))
+        ids = torch.tensor([1, 4, 7, 10])
+        for cap in (None, 3.):
+            ref = quant_kl._distribution(hidden[0, ids], heads[0], cap, chunk=13)
+            loss, _ = quant_kl.kl_adjoint(hidden[1, ids], heads[1], cap, ref, chunk=13)
+            values, _, _, _ = bench._head(reader, hidden, "h", cap, torch.device("cpu"), vt=7, pt=3)
+            self.assertAlmostEqual(loss, float(values[ids].mean()), places=5)
+
+    def test_resumed_candidates_require_both_splits_and_weighted_totals(self):
+        def metrics(n, hits, kl):
+            return dict(positions=n, top1_matches=hits, top1_agreement_pct=100*hits/n,
+                        kl_divergence=kl, kl_p95=kl, kl_max=2., vocabulary=262144,
+                        kl_direction="source || gguf", unit="nats")
+        sets = {k:[dict(label="ko"),dict(label="code")] for k in data.SPLITS}
+        row = dict(token_ids_sha256="a", report_token_ids_sha256="b",
+                   metrics=metrics(4,2,.5), report_metrics=metrics(4,3,1.5),
+                   by_group={"ko":metrics(1,1,2.), "code":metrics(3,1,0.)},
+                   report_by_group={"ko":metrics(1,0,0.), "code":metrics(3,3,2.)})
+        state = dict(records=[row])
+        job = SimpleNamespace(state=state, benchmark=(sets, dict(SELECTION="a", REPORT="b")))
+        with patch.object(data, "BUDGET", 6), patch.object(data, "QUOTAS", {"ko":2,"code":4}):
+            row.update(rank=quant_guard.score_vector((.5, .5, .5, .2)), mean_hidden_nmse=.2)
+            bench._validate_resume(job)
+            for override in (dict(token_ids_sha256="b"), dict(report_token_ids_sha256="a"),
+                             dict(rank=quant_guard.score_vector((1.5, 1.5, .25, .2))),
+                             dict(metrics=metrics(1,1,.5)), dict(report_metrics=metrics(4,3,1.)),
+                             dict(report_metrics=metrics(4,2,1.5))):
+                with self.subTest(override=override), self.assertRaises(ValueError):
+                    state["records"] = [{**row, **override}]
+                    bench._validate_resume(job)
+
     def test_tool_call_respects_required_and_optional_arguments(self):
         fn = dict(name="add", parameters=dict(required=["x"], properties={"x":{}, "y":{}}))
         row = dict(id="test", function=[fn], question=[[dict(role="user",content="test")]])
@@ -129,7 +168,8 @@ class BenchTests(TestCase):
     def test_new_jobs_route_all_candidate_tags(self):
         job = SimpleNamespace(state={"benchmark_recipe":data.VERSION})
         with patch.object(quant_resume, "active", job), patch.object(bench,"score",return_value="ok") as mock:
-            for tag in ("baseline","previous","fast_q3_k","fast_drift","rco","actual_kl","block_joint","scale_kl"):
+            for tag in ("baseline","previous","fast_q3_k","fast_drift","rco","actual_kl","block_joint","scale_kl",
+                        "round-1-scale","round-1-iq-scale"):
                 self.assertEqual(quant_report.quality_report(None,label=tag),"ok")
                 mock.assert_called_with(None,tag,job)
 

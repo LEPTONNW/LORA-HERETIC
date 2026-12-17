@@ -387,6 +387,9 @@ def build(folder, mode, cache=CACHE, *, recipe=PUBLIC):
 
 def kl_schedule(info, steps):
     """Recover train labels in build order without changing the v1 cache."""
+    from . import quant_refine_mix
+    if info["recipe"] == quant_refine_mix.RECIPE:
+        return quant_refine_mix.schedule(info, steps)
     layout = LAYOUTS.get(info["recipe"])
     if (layout is None or info["mode"] != "high" or info["seed"] != SEED
             or info["windows"] != layout or info["tokens_per_window"] != LENGTH
@@ -451,13 +454,19 @@ def enable_for_new_job(job, mode, percent):
 
 
 def prepare(job, folder, mode):
+    from . import quant_refine_mix
     stages = [s for s in ("joint", "kl") if s + "_recipe" in job.state]
     recipes = {job.state[s + "_recipe"] for s in stages}
-    if len(recipes) != 1 or not recipes <= LAYOUTS.keys():
+    refining = stages == ["kl"] and recipes == {quant_refine_mix.RECIPE}
+    if not refining and (len(recipes) != 1 or not recipes <= LAYOUTS.keys()):
         raise ValueError("Unsupported calibration recipe.")
     if "kl" in stages and mode != "high":
         raise ValueError("Full KL calibration requires High Quality.")
-    data, info = build(folder, mode, recipe=recipes.pop())
+    if refining:
+        from .project_paths import ROOT
+        data, info = quant_refine_mix.build(folder, ROOT/"cache"/"gsq-plus", job.state["identity"]["tokenizer"])
+    else:
+        data, info = build(folder, mode, recipe=recipes.pop())
     records = {s + "_calibration": info for s in stages}
     if any(job.state.get(k, info) != info for k in records):
         raise ValueError("Calibration data differs from the checkpoint.")

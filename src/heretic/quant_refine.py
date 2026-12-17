@@ -18,7 +18,8 @@ from .quant_calibration import kl_schedule
 from .quant_codes import SPECS, expand, repack
 from .quant_guard import metrics_vector, score_vector
 from .quant_kl import ModelKL, STEPS
-from .quant_report import _Weights, quality_report
+from .quant_report import _Weights, quality_report, report_line
+from .quant_refine_mix import RECIPE as MIX_RECIPE, MODES
 from .quant_sampling import GIB, host_room
 from .quant_resume import progress
 from .quant_scale import LR, _apply, _packed, _train
@@ -26,6 +27,7 @@ from .quant_selection import _publish_bytes, comparable
 from .quant_teacher import TeacherCache
 
 RECIPE = "refine-iq-v1"
+EXPANDED = "refine-iq-v2"
 ROUND = 8
 HALF = ROUND // 2
 PATIENCE = 2
@@ -78,6 +80,14 @@ def better(new, old):
     """Require an actual KL decrease without trading away tail, top-1 or layer fidelity."""
     return (all(math.isfinite(x) for x in (*new, *old)) and new[0] < old[0]
             and new[1] < old[1] and all(a <= b for a, b in zip(new[2:], old[2:], strict=True)))
+
+
+def _code_safe(new, old, *, selection=True):
+    def code_scores(quality):
+        return (quality["selection"] if selection else quality)["by_group"]["code"]
+    a, b = code_scores(new), code_scores(old)
+    return (a["positions"] == b["positions"] > 0 and a["kl_divergence"] <= b["kl_divergence"]
+            and a["top1_matches"] >= b["top1_matches"])
 
 
 def _targets(quality):
@@ -139,14 +149,22 @@ def _codes(model, path, output, indices, targets):
     """Collect channel power from training windows only. Write a private proposal."""
     import dense31 as d
 
-    powers = {}
+    powers, samples = {}, {}
     def observe(i, layer):
         if i not in targets:
             return
         def capture(name):
             def before(module, args):
                 x = args[0].detach().reshape(-1, args[0].shape[-1])
-                powers[name] = x.float().square_().mean(0)
+                if len(indices) == 2:  # Preserve the original one-pass IQ recipe.
+                    powers[name] = x.float().square_().mean(0)
+                    return
+                energy = x.float().square_().sum(0)
+                if name in powers:
+                    powers[name].add_(energy)
+                else:
+                    powers[name] = energy
+                samples[name] = samples.get(name, 0) + len(x)
             return before
         for name in NAMES.values():
             if name in d.paths(i):
@@ -168,19 +186,25 @@ def _codes(model, path, output, indices, targets):
             dest.write(chunk)
         for i in range(max(matrices, default=-1)+1):
             powers.clear()
+            samples.clear()
             x = model.layer(i, x)
             for name, block in matrices.get(i, ()):
                 key = d.paths(i)[name]
                 tensor = model.reader.tensors[model.reader.names[key]]
                 if name not in powers:
                     raise ValueError(f"Missing input statistics: {key}")
+                if len(indices) != 2:
+                    if samples[name] != inputs[0].numel():
+                        raise ValueError(f"Incomplete microbatch IQ statistics: {key}")
+                    powers[name].div_(samples[name])
                 teacher = (model.reader.mapped(key) if isinstance(model.reader, _PagedWeights)
                            else d.read(key, "cpu"))
                 dest.seek(int(tensor.data_offset))
                 for start, data, changed, examined in _adjust(block, teacher, powers[name]):
                     dest.write(memoryview(data).cast("B"))
                 del teacher
-                details.append(dict(layer=i, matrix=name, changed=changed, examined=examined))
+                details.append(dict(layer=i, matrix=name, changed=changed, examined=examined,
+                                    windows=len(indices), tokens=inputs[0].numel()))
             if i in matrices:
                 print(f"Refine · IQ · {i+1}/60 · {sum(r['changed'] for r in details):,} codes", flush=True)
         dest.flush()
@@ -243,8 +267,11 @@ def _model(path, job, schedule):
     if reader_type is _PagedWeights:
         print("Refine · SSD · embedding rows", flush=True)
     reader = reader_type(path, torch.device("cpu"))
-    return ModelKL(reader, {}, job.kl_data, schedule["position_stride"],
-                   schedule.get("chat_positions"), defer_teacher=True, adaptive=True)
+    model = ModelKL(reader, {}, job.kl_data, schedule["position_stride"],
+                    schedule.get("chat_positions"), defer_teacher=True, adaptive=True)
+    model.refine_domains = schedule.get("domains")
+    model.refine_steps = job.state.get("refine_steps", STEPS)
+    return model
 
 
 def _proposal(job, parent, schedule, start, quality):
@@ -254,9 +281,9 @@ def _proposal(job, parent, schedule, start, quality):
     else:
         before = time.monotonic()
         indices = schedule["batches"][start]
-        # One plain and one chat window from this step, outside both evaluation sets.
+        sample = schedule["iq_batches"][start] if "iq_batches" in schedule else [indices[0], indices[-1]]
         model = _model(parent, job, schedule)
-        details = _codes(model, parent, path, [indices[0], indices[-1]], _targets(quality))
+        details = _codes(model, parent, path, sample, _targets(quality))
         del model
         with path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
@@ -269,7 +296,8 @@ def _fit(job, path, scratch, schedule, start, rate):
     model = _model(path, job, schedule)
     model.spill_file = job.path("residuals.bin")
     cache = TeacherCache(job, schedule, model.cfg.vocab_size)
-    cache.reuse_across_jobs(ROOT / "cache" / "quant-refine")
+    if not schedule.get("rolling"):
+        cache.reuse_across_jobs(ROOT / "cache" / "quant-refine")
     shapes = [(i, name, b.data.shape[:2]) for i, name, b in _packed(model.reader)]
     if len(shapes) != 410 or len({i for i, _, _ in shapes}) != 60:
         raise ValueError("Expected 60 Gemma 4 layers and 410 decoder projections")
@@ -284,9 +312,7 @@ def _measure(path, tag, reference):
     begin = time.monotonic()
     with _vram_phase(tag):
         quality = quality_report(path, label=tag, reference=reference)
-    rank = _rank(quality)
-    print(f"Refine · {tag} · KL {rank[1]:.6f} · P95 {rank[2]:.6f} · "
-          f"Top-1 {100*(1-rank[3]):.3f}% · NMSE {rank[4]:.6g}", flush=True)
+    print(f"Refine · {tag} · {report_line(quality)}", flush=True)
     return quality, round(time.monotonic()-begin, 3)
 
 
@@ -311,8 +337,13 @@ def refine(job, prior, tmp):
     from .quantization import resolve_model
 
     state = job.state
+    expanded = state.get("kl_recipe") == MIX_RECIPE
+    recipe = EXPANDED if expanded else RECIPE
+    total = state["refine_steps"] if expanded else STEPS
+    if expanded and total not in MODES.values():
+        raise ValueError("Invalid refinement length")
     original, record = resolve_model(prior["id"])
-    if record != prior or state.get("refine_recipe", RECIPE) != RECIPE:
+    if record != prior or state.get("refine_recipe", recipe) != recipe:
         raise ValueError("Refinement input or recipe changed")
     _check(original, prior["sha256"])
     # The parent may predate the current allocation policy. Check its actual layout.
@@ -320,22 +351,27 @@ def refine(job, prior, tmp):
                               existing_plan=prior["plan"])
     if result["plan"] != prior["plan"] or not math.isclose(result["actual_bpw"], prior["actual_bpw"]):
         raise ValueError("Recorded GGUF layout or BPW differs from source")
-    schedule = kl_schedule(state["kl_calibration"], STEPS)
+    schedule = kl_schedule(state["kl_calibration"], total)
+    if expanded:
+        print(f"Refine · {total//ROUND} rounds · {total} steps · "
+              f"{state['kl_calibration']['tokens'] * (total//ROUND):,} input tokens", flush=True)
     reference = {} if host_room() >= 10*GIB else None
     if "refine_initial" not in state:
         print("Refine · ARA BF16 · baseline", flush=True)
         base, elapsed = _measure(original, "baseline", reference)
-        job.save("refine 0/32", refine_recipe=RECIPE, refine_initial=base, refine_best=base,
+        job.save(f"refine 0/{total}", refine_recipe=recipe, refine_initial=base, refine_best=base,
                  baseline_seconds=elapsed, digest=prior["sha256"], refine_history=[])
     baseline = state["refine_initial"]
     history = list(state["refine_history"])
+    if len(history)*HALF > total:
+        raise ValueError("Refinement progress exceeds the selected step count")
     parent = job.path(state["slot"]+".part") if state["slot"] else original
     if parent != original:
         _check(parent, state["digest"])
     progress(phase="Prep", done=1, total=1)
-    while len(history)*HALF < STEPS:
+    while len(history)*HALF < total:
         plateau, rate = _policy(history)
-        if plateau:
+        if plateau and not expanded:
             break
         start = len(history)*HALF
         round_id = start//ROUND+1
@@ -344,6 +380,10 @@ def refine(job, prior, tmp):
         incumbent = state["refine_best"]
         print(f"Refine · {tag} · LR {rate:.7f}", flush=True)
         slot = job.other()
+        if expanded and parent == original and state.get("refine_last", {}).get("slot") == slot:
+            # Until there is a promotion, keep the best non-passing candidate
+            # in the opposite slot so it remains available for explicit save.
+            slot = "b" if slot == "a" else "a"
         scratch = job.path(slot+".part")
         with _vram_phase("KL"):
             source = _proposal(job, parent, schedule, start, incumbent) if discrete else parent
@@ -352,22 +392,38 @@ def refine(job, prior, tmp):
         _compatible(baseline, quality)
         rank = _rank(quality)
         accepted = better(rank, _rank(incumbent)) and better(rank, _rank(baseline))
+        if expanded:
+            protected = _code_safe(quality, incumbent) and _code_safe(quality, baseline)
+            accepted = accepted and protected
+            code = quality["selection"]["by_group"]["code"]
+            print(f"Refine · {tag} · selection code KL {code['kl_divergence']:.6f} · "
+                  f"Top-1 {code['top1_matches']}/{code['positions']} · "
+                  f"{'pass' if protected else 'hold'}", flush=True)
         history.append(dict(tag=tag, accepted=accepted, selection=rank, steps=steps,
                             validation_seconds=seconds, codes=state.get("code_stats", []),
                             code_seconds=state.get("code_seconds", 0)))
         if "benchmark" in quality:
             history[-1].update(selection_metrics=quality["selection"]["metrics"],
                                report_metrics=quality["metrics"],
+                               report_mean_hidden_nmse=_rank(quality, False)[-1],
                                selection_hash=quality["selection"]["token_ids_sha256"],
                                report_hash=quality["token_ids_sha256"])
+        if expanded:
+            history[-1].update(code_guard=protected, selection_code=code,
+                               report_code=quality["by_group"]["code"])
         if accepted:
             parent = scratch
             state.update(slot=slot, digest=digest, refine_best=quality, refine_best_tag=tag)
-        print(f"Refine · {tag} · {'new best' if accepted else 'keep previous'}", flush=True)
+        print(f"Refine · {tag} · selection KL {rank[1]:.7f} · "
+              f"{'new best' if accepted else 'keep previous'}", flush=True)
         for key in ("scale_progress", "code_digest", "code_stats", "code_seconds"):
             state.pop(key, None)
-        job.save(f"refine {start+HALF}/{STEPS}", refine_history=history,
-                 refine_last=dict(slot=slot, digest=digest, quality=quality, tag=tag))
+        last = dict(slot=slot, digest=digest, quality=quality, tag=tag)
+        if expanded and parent == original and state.get("refine_last"):
+            previous = state["refine_last"]
+            if _rank(previous["quality"]) <= rank:
+                last = previous
+        job.save(f"refine {start+HALF}/{total}", refine_history=history, refine_last=last)
         if discrete:
             # Only the job's disposable code proposal, after sealing the winner.
             with job.path("codes.part").open("wb"):
@@ -378,10 +434,11 @@ def refine(job, prior, tmp):
     # Selection uses development scores exclusively. The report split may veto
     # publication once; it never picks a checkpoint or drives the optimizer.
     passed = parent != original and better(_rank(best, False), _rank(baseline, False))
+    if expanded:
+        passed = passed and _code_safe(best, baseline, selection=False)
     selected = state.get("refine_best_tag", "baseline")
     if parent == original:
-        # No promotion. Offer the last fully evaluated proposal, never a
-        # renamed copy of the user's original or an unverified scratch file.
+        # Offer the best evaluated proposal (the last proposal for legacy jobs).
         last = state.get("refine_last")
         if not last:
             last = dict(slot=job.other(), tag=history[-1]["tag"])
@@ -393,22 +450,32 @@ def refine(job, prior, tmp):
         parent = job.path(last["slot"]+".part")
         best, selected = last["quality"], last["tag"]
         state.update(slot=last["slot"], digest=last["digest"])
-    report = dict(recipe=RECIPE, previous_id=prior["id"], previous_sha256=prior["sha256"],
-                  steps=len(history)*HALF, rounds=len(history)//2, stopped_early=_policy(history)[0],
+    report = dict(recipe=recipe, previous_id=prior["id"], previous_sha256=prior["sha256"],
+                  steps=len(history)*HALF, rounds=len(history)//2, stopped_early=len(history)*HALF < total,
                   ranking=["score", "kl", "kl_p95", "top1_disagreement", "mean_hidden_nmse"],
                   initial=_rank(baseline, False), final=_rank(best, False),
-                  initial_selection=_rank(baseline), selected=selected,
+                  initial_selection=_rank(baseline), final_selection=_rank(best), selected=selected,
+                  initial_report_metrics=baseline["metrics"], final_report_metrics=best["metrics"],
                   passed=passed, published=passed, history=history, baseline_seconds=state["baseline_seconds"],
                   cache_hits=sum(s["cache_hit"] for r in history for s in r["steps"]),
                   teacher_signature=state["scale_teacher"]["signature"],
                   calibration_sha256=schedule["sha256"], calibration_tokens=state["kl_calibration"]["tokens"],
                   tokens=sum(s["tokens"] for r in history for s in r["steps"]),
                   kl_direction="source || gguf", optimizer="Lion", teacher="merged ARA BF16")
+    if expanded:
+        info = state["kl_calibration"]
+        report.update(requested_steps=total, epochs=total//ROUND, inputs_per_step=info["tokens"]//ROUND,
+                      kl_positions=sum(s["positions"] for r in history for s in r["steps"]),
+                      windows=info["windows"], languages=info["languages"], tasks=info["tasks"],
+                      sources=info["sources"], iq_windows=16, last_six_lr_multiplier=.5,
+                      code_weight=.25, report_code_guard=_code_safe(best, baseline, selection=False))
+        if report["tokens"] != info["tokens"] * report["epochs"]:
+            raise ValueError("Incomplete refinement token coverage")
     progress(phase="Verify", done=1, total=1)
     if not passed:
         from .quant_resume import _json
         _json(job.path("refinement.json"), report)
-        print("Refine · 개선 기준 미충족 · 저장 여부 확인 필요", flush=True)
+        print(f"Refine · 개선 기준 미충족 · {selected} 후보 별도 자동 저장 · 기존 GGUF 유지", flush=True)
     _check(parent, state["digest"])
     if resolve_model(prior["id"]) != (original, prior):
         raise ValueError("Base model changed during refinement")

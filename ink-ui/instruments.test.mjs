@@ -209,6 +209,32 @@ test('RCO layer updates leave step counts intact and limit overlapping pulses',(
   assert.equal(q.pulses.length,1)
 })
 
+test('the calibration step stays separate from the labelled baseline and candidate metrics',()=>{
+  const ui=uiForTest(), bus=ui.telemetry
+  ui.tab=4
+  ui.tools.job={}
+  ui.tools.progress=new QuantProgress({quality:'refine'})
+  bus.quant({calibration:{step:2,loss:1.15866}},now)
+  for(const [i,tag] of ['baseline','round-1-scale','round-1-iq-scale'].entries()){
+    bus.quant({report:{tag,kl:1.630205,top1:64.3352,nmse:.06193}},now)
+    for(const lang of languages){
+      ui.t=translator(lang)
+      for(const w of [68,80,98,142,192]){
+        const rows=scopeRows(ui,w,8,now).map(txt)
+        assert.equal(rows.length,8)
+        assert.ok(rows.every(s=>width(s)===w))
+        const loss=rows.find(s=>s.includes('1.15866'))
+        assert.ok(loss?.includes(ui.t('scopeLoss')) && loss.includes('#2'))
+        assert.ok(!loss.includes(tag))
+        const report=rows.find(s=>s.includes(ui.t('scopeReport')+' #'+(i+1)))
+        assert.ok(report?.includes(tag),lang+' '+w+' '+report)
+        assert.match(report,/KL 1\.630.*Top-1 64\.34%.*NMSE 0\.06/)
+        assert.ok(!report.includes(ui.t('scopeLoss')))
+      }
+    }
+  }
+})
+
 test('only report points feed sparklines, with no log duplicates and no cross-job history',()=>{
   const ui=uiForTest(),bus=ui.telemetry
   ui.tab=4;ui.tools.job={}

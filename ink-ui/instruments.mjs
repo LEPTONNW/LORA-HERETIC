@@ -2,7 +2,7 @@
 import {createElement as h, useCallback, useEffect, useState} from 'react'
 import widthOf from 'string-width'
 import {bg,panel,ink,soft,line,gold,mint,violet,blue,red,
-  clamp,title,muted,sub,piece,split,inset,row,size,parts} from './cells.mjs'
+  clamp,title,muted,sub,piece,split,inset,row,size,parts,chip,trim} from './cells.mjs'
 import {SPAN,channels,particles,plotSamples,series,STALE} from './telemetry.mjs'
 
 export const FPS=30
@@ -117,24 +117,26 @@ function events(ui,w,now,trend){
   const loss=ui.tools.job && bus.loss
   const report=ui.tools.job && bus.comparison
   const tail=[]
-  if(loss)tail.push(muted(t('scopeLoss')+' #'+loss.step+' '),title(decimal(loss.loss,5),gold))
-  if(trend){
-    tail.push(sub('  '+t('scopeReport')+' #'+bus.reports.length+'  '),title(bus.comparison.tag,violet))
-  }else if(report && (w>110 || !loss)){
+  const head=[]
+  if(loss && trend){
+    head.push(chip(t('scopeCalibration')+' #'+loss.step,gold),sub(' '+t('scopeLoss')+' '),
+      title(decimal(loss.loss,5),gold),piece('   '))
+  }else if(loss)tail.push(muted(t('scopeLoss')+' #'+loss.step+' '),title(decimal(loss.loss,5),gold))
+  if(!trend && report && (w>110 || !loss)){
     tail.push(sub('  '+t('scopeReport')+' '+report.tag+'  '),title('KL '+decimal(report.kl,5),violet))
     if(w>=90)tail.push(title('  Top-1 '+decimal(report.top1,2)+'%',mint))
     if(w>=140)tail.push(sub('  NMSE '+decimal(report.nmse,5)))
   }
-  if(!tail.length && ui.worker && ui.speed)tail.push(title(ui.speed,mint))
-  if(!tail.length && w>82)tail.push(piece('● '+t('logs'),blue),piece('   ● '+t('scopeTraffic'),mint),
+  if(!trend && !tail.length && ui.worker && ui.speed)tail.push(title(ui.speed,mint))
+  if(!trend && !tail.length && w>82)tail.push(piece('● '+t('logs'),blue),piece('   ● '+t('scopeTraffic'),mint),
     piece('   ● '+t('save'),gold),piece('   ● '+t('warn'),red))
   const key=t('scopeEvents')+' / 4s'
   if(w-4-widthOf(key)-11-size(tail)<8 && report && loss)tail.length=2
   if(w-4-widthOf(key)-11-size(tail)<8)tail.length=0
-  const width=w-4-widthOf(key)-11-size(tail)
+  const width=w-4-widthOf(key)-11-size(tail)-size(head)
   const plot=particles(bus.packets,now,Math.max(1,width))
   const stream=paint(plot.text.replaceAll(' ','·'),plot.kinds.map(k=>color[k]))
-  return inset(w,bg,split(w-4,[sub(key),title(String(plot.total).padStart(6),ink),'  ',stream],tail))
+  return inset(w,bg,split(w-4,[head,sub(key),title(String(plot.total).padStart(6),ink),'  ',stream],tail))
 }
 
 // Bins contain observed values only. A narrower terminal takes the maximum
@@ -156,30 +158,38 @@ function mapRow(w,label,values,range,color,end){
 }
 
 // One measured point per candidate. Sparklines are independently scaled.
-export function qualityTrack(w,history){
+export function qualityTrack(w,history,t){
   const groups=[['KL','kl',violet],['Top-1','top1',mint],['NMSE','nmse',blue]]
-  const column=Math.floor((w-8)/3)
-  const lineParts=[]
-  for(const [label,key,color] of groups){
-    const value=history.at(-1)[key]
+  const latest=history.at(-1)
+  const badge=chip(t('scopeReport')+' #'+history.length,violet)
+  // Reserve the numbers first. Drop sparklines and arrows before shortening a tag.
+  const available=w-4-size([badge])-3-4
+  const fields=groups.map(([label,key,color])=>{
+    const value=latest[key]
+    const text=key==='top1'?decimal(value,2)+'%':decimal(value,w>=80?5:3)
+    return [sub(label+' '),title(text,color)]
+  })
+  const spare=available-size(fields.flat())
+  const tag=trim(latest.tag,spare)
+  const extra=Math.floor((spare-widthOf(tag))/groups.length)
+  const lineParts=[badge,' ',title(tag,violet),'  ']
+  for(const [i,[,key,color]] of groups.entries()){
+    const value=latest[key]
     const previous=history.at(-2)?.[key]
     const change=valid(previous)?Math.sign(value-previous):0
     const arrow=change>0?'↗':change<0?'↘':'→'
     const better=key==='top1'?change>0:change<0
-    const text=key==='top1'?decimal(value,2)+'%':decimal(value,column>=21?5:3)
-    const spans=[sub(label+' '),title(text,color)]
-    if(valid(previous))spans.push(piece(' '+arrow,change?(better?mint:gold):soft))
-    const room=Math.min(32,column-size(spans)-1)
+    const spans=fields[i]
+    if(valid(previous) && extra>=2)spans.push(piece(' '+arrow,change?(better?mint:gold):soft))
+    const room=Math.min(32,extra-3)
     if(room>=2 && history.length>1){
       const values=history.slice(-room).map(item=>item[key])
       const lo=Math.min(...values),hi=Math.max(...values)
       const spark=values.map(v=>hi===lo?'▄':'▁▂▃▄▅▆▇█'[Math.round(7*(v-lo)/(hi-lo))]).join('')
       spans.push(' ',piece(spark,color))
     }
-    if(lineParts.length)lineParts.push('  ')
+    if(i)lineParts.push('  ')
     lineParts.push(spans)
-    const padding=column-size(spans)
-    if(padding>0)lineParts.push(' '.repeat(padding))
   }
   return inset(w,panel,lineParts)
 }
@@ -233,7 +243,7 @@ export function scopeRows(ui,w,height,now=performance.now()){
   const showHistory=ui.tab===4 && height>=7 && history.length>0 && w>=68 &&
     (ui.tools.job || ui.tools.progress && ui.tools.displayedProgress===ui.tools.progress)
   const bottom=height>=6?[events(ui,w,now,showHistory)]:[]
-  if(showHistory)bottom.push(qualityTrack(w,history))
+  if(showHistory)bottom.push(qualityTrack(w,history,ui.t))
   const detail=height>=7 && context(ui,w,now)
   if(detail)bottom.push(detail)
   const limits=ui.safe||ui.stats.limits

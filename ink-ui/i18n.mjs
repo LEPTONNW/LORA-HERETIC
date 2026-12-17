@@ -27,6 +27,7 @@ const strings = {
   scopeWait:['수집 대기','No signal','等待采样','計測待ち'],
   scopeEvents:['이벤트','Events','事件','イベント'],
   scopeReport:['평가','Report','评估','評価'],
+  scopeCalibration:['보정','Calibration','校准','較正'],
   scopeLoss:['갱신 전 KL','Pre-update KL','更新前 KL','更新前 KL'],
   scopeBus:['메모리 활동','Memory busy','显存活动','メモリ稼働'],
   scopeLayers:['층별 NMSE','Layer NMSE','分层 NMSE','層別 NMSE'],

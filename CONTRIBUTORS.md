@@ -42,6 +42,22 @@ LORA HERETIC 개발자는 GitHub에서 [LEPTONNW](https://github.com/LEPTONNW), 
 
 저장소에 포함된 [평가 문항 314개](prompts/combined_refusal_test.txt)는 위 두 평가 데이터셋에서 지정 열을 골라 양끝 공백을 정리한 뒤 순서대로 결합한 파일이다. [준비 스크립트](prepare_windows.py)에 원본 리비전, 문항 수와 검증용 SHA-256을 기록했다. 원문 데이터셋과 모델 및 외부 라이브러리에는 각 출처의 이용 조건이 적용된다.
 
+### GGUF evaluation datasets
+
+GGUF 전체 대화 평가(`prompt128k-v1`)에 사용한 자료다. 각 데이터셋 이름은 사용한 버전의 원본 데이터 카드로 연결된다. 라이선스는 해당 카드의 표기를 따른다.
+
+| 데이터셋 | 저자 | 평가용 대화 구성 방식 | 라이선스 |
+| --- | --- | --- | --- |
+| [Belebele](https://huggingface.co/datasets/facebook/belebele/blob/c8e56b6fb6e58e7000e648ffb8828375ac7c059b/README.md) | Lucas Bandarkar et al. | 언어별 지문, 객관식 보기와 정답을 대화로 구성 | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| [GSM8K](https://huggingface.co/datasets/openai/gsm8k/blob/740312add88f781978c0658806c59bc2815b9866/README.md) | Karl Cobbe et al. (OpenAI) | `main` 시험 세트의 문제와 풀이 사용 | [MIT](https://opensource.org/license/mit) |
+| [ARC-Challenge](https://huggingface.co/datasets/allenai/ai2_arc/blob/210d026faf9955653af8916fad021475a3f00453/README.md) | Peter Clark et al. (Ai2) | 과학 문제에 보기와 정답 텍스트를 결합 | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| [HumanEval](https://huggingface.co/datasets/openai/openai_humaneval/blob/7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544/README.md) | Mark Chen et al. (OpenAI) | 함수 작성 요청과 참조 구현을 대화로 구성 | [MIT](https://opensource.org/license/mit) |
+| [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp/blob/4bb6404fdc6cacfda99d4ac4205087b89d32030c/README.md) | Jacob Austin et al. | `full` 시험 세트에서 문제와 테스트 예제를 묶고 참조 코드를 답변으로 사용 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [BFCL v3 Simple](https://huggingface.co/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard/blob/61fc0608cfd831fcfbbaa676ebdfef0ed963eeda/README.md) | Fanjia Yan et al. | 함수 정의와 허용된 인자를 바탕으로 참조 호출을 구성 | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| [GovReport](https://huggingface.co/datasets/launch/gov_report/blob/32feeaede49fed993aef070bc4da09263fd0429a/README.md) | Luyang Huang et al. | 미국 GAO 보고서 본문을 길이에 맞춰 자르고 제목과 요약을 두 차례의 참조 답변으로 사용 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
+[평가 자료 준비 코드](src/heretic/quant_bench_data.py)는 지정된 파일을 내려받아 SHA-256을 확인하고 `cache/quant-benchmark`에 보관한다. 같은 지문의 번역과 관련 질문, 같은 도구 함수는 선정용과 보고용에 걸쳐 쓰지 않는다. [분야별 구성과 평가 방법](QUANTIZATION.md#전체-대화-평가-방법과-자료-출처)
+
 ### FineWeb-Edu
 
 Anton Lozhkov, Loubna Ben Allal, Leandro von Werra, Thomas Wolf가 Hugging Face에서 2024년에 공개한 [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)를 사용한다. [고정 리비전](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu/tree/87f09149ef4734204d70ed1d046ddc9ca3f2b8f9)의 `sample/10BT`에서 실행 시 필요한 부분을 읽는다. 저장소에는 원문과 로컬 보정 캐시를 포함하지 않는다.

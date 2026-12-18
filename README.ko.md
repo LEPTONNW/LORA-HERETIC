@@ -225,6 +225,24 @@ GGUF 옆 JSON에서 `plan_selection.candidates`는 각 후보의 측정값, `pla
 
 혼합 형식은 전체 텍스트 가중치의 예산을 맞추고 고정 형식은 행렬 블록 기준을 사용합니다. IQ3_XS는 이 프로젝트의 혼합 프로필 이름입니다. 실제 블록 종류는 `.gguf.json`의 `plan`에서 확인하세요.
 
+### GGUF 평가 데이터셋
+
+LORA HERETIC은 다음 7개 데이터셋으로 각 GGUF 후보와 양자화에 사용한 BF16 모델을 비교합니다. `prompt128k-v1`은 대화 템플릿, 사용자 입력, 참고 문맥, 도구 정의, 참조 답변을 포함한 전체 대화에서 두 모델의 다음 토큰 예측을 비교합니다. 예제 코드를 실행하거나 외부 도구를 호출하지 않습니다.
+
+| 데이터셋 | 평가 내용 | 데이터셋 라이선스 |
+| --- | --- | --- |
+| [Belebele](https://huggingface.co/datasets/facebook/belebele) | 한국어·영어·일본어·중국어 간체 독해 | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| [GSM8K](https://huggingface.co/datasets/openai/gsm8k) | 수학 문장제와 풀이 과정 | [MIT](https://opensource.org/license/mit) |
+| [ARC-Challenge](https://huggingface.co/datasets/allenai/ai2_arc) | 객관식 과학 문제 | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| [HumanEval](https://huggingface.co/datasets/openai/openai_humaneval) | Python 함수 완성 | [MIT](https://opensource.org/license/mit) |
+| [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp) | Python 문제·테스트 예제·참조 코드 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [BFCL v3 Simple](https://huggingface.co/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard) | 도구 정의·함수명·호출 인자 | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| [GovReport](https://huggingface.co/datasets/launch/gov_report) | 긴 정부 보고서를 읽고 주제와 핵심 내용을 차례로 묻는 대화 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
+후보 선정용과 결과 보고용으로 서로 다른 대화 세트를 사용합니다. 보고용 세트로는 기존 GGUF를 교체해도 되는지 확인합니다. 두 세트 모두 양자화 보정 자료 및 ARA 거부율 평가 문항과 별개입니다. 아래에 수록한 이전 IQ2_S와 IQ3_S 비교 실험에는 고정 답변 24개를 사용했습니다.
+
+[데이터셋 저자와 사용 버전](CONTRIBUTORS.md#gguf-evaluation-datasets) · [평가 자료 구성 코드](src/heretic/quant_bench_data.py)
+
 ## 6. 최종 GGUF 테스트와 재양자화
 
 `6 서빙` → `테스트 대상`에서 저장한 GGUF를 고르고 `ON 서버 켜기` → `WEB 웹 채팅 열기`로 이동합니다. `연결하기`를 누른 뒤 3단계에서 사용했던 질문을 다시 보내 양자화 전후를 비교하세요.

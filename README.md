@@ -223,6 +223,24 @@ The GGUF sidecar records each candidate’s measurements in `plan_selection.cand
 
 Mixed profiles target a bit budget across the text weights. Fixed profiles use the bit rate of their matrix blocks. IQ3_XS is a mixed profile specific to this project. Inspect `plan` in the report for the actual block types.
 
+### GGUF evaluation datasets
+
+LORA HERETIC uses these seven datasets to compare each GGUF candidate with its BF16 source. The `prompt128k-v1` benchmark scores the full conversation, including the chat template, user input, context, tool definitions and reference replies. It compares next-token predictions without running the code or calling external tools.
+
+| Dataset | What the conversation covers | Dataset license |
+| --- | --- | --- |
+| [Belebele](https://huggingface.co/datasets/facebook/belebele) | Reading comprehension in Korean, English, Japanese and Simplified Chinese | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| [GSM8K](https://huggingface.co/datasets/openai/gsm8k) | Math word problems with worked solutions | [MIT](https://opensource.org/license/mit) |
+| [ARC-Challenge](https://huggingface.co/datasets/allenai/ai2_arc) | Multiple-choice science questions | [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/) |
+| [HumanEval](https://huggingface.co/datasets/openai/openai_humaneval) | Python function completion | [MIT](https://opensource.org/license/mit) |
+| [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp) | Python problems, test cases and reference solutions | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+| [BFCL v3 Simple](https://huggingface.co/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard) | Tool definitions, function names and arguments | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
+| [GovReport](https://huggingface.co/datasets/launch/gov_report) | Multi-turn questions about the subject and findings of long government reports | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) |
+
+We use one set of conversations to select candidates and a separate set to report results and check whether to replace an existing GGUF. Both sets are separate from quantization calibration and ARA refusal testing. The earlier IQ2_S and IQ3_S comparison below used 24 fixed answers.
+
+[Dataset credits and exact revisions](CONTRIBUTORS.md#gguf-evaluation-datasets) · [Evaluation code](src/heretic/quant_bench_data.py)
+
 ## 6. Test the final GGUF and requantize if needed
 
 In **6 Serve**, choose the saved GGUF under **Test model**, then select **ON · Start server** and **WEB · Open web chat**. Click **Connect** and repeat the prompts from step 3 to compare the finished model with the trial you tested.

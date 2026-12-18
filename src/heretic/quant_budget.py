@@ -2,26 +2,44 @@
 """Gemma 4 31B mixed-precision budgets and protected decoder blocks."""
 from __future__ import annotations
 
+import os
 import re
 
 IQ2_TARGET = 2.75
-IQ2_S_M_TARGET = 2.90
+IQ2_M_TARGET = 2.90
+OLD_IQ2_M = "IQ2_S_M"
+UNIFIED = "iq2-scaled-v1"
+
+
+def canonical(profile):
+    return "IQ2_M" if profile == OLD_IQ2_M else profile
+
+
+def unified():
+    # Only resumed pre-unification searches use the original profile-specific limits.
+    return os.environ.get("HERETIC_GSQ_UNIFIED", UNIFIED) == UNIFIED
+
+
+def legacy_m(profile):
+    return profile == "IQ2_M" and not unified()
+
+
 MODELSIZE = 30697345596
 MATRIXSIZE = 30696013824
-# Minimum text payloads rounded UP to four decimals. Includes F32 tensors,
-# the 1,409,286,144-element tied embedding and, only for IQ2_S_M, projection floors.
+# All new IQ searches share the same manual range and byte budget policy.
 # Upper limits use the highest matrix format available to each allocator.
 MANUAL_LIMITS = {
     "IQ2_XS": (2.4602, 8.50),
-    "IQ2_S": (2.6987, 8.50),
-    "IQ2_S_M": (2.8590, 8.50),
-    "IQ3_XS": (3.1757, 8.50),
-    "IQ3_S": (2.6987, 8.50),
+    "IQ2_S": (2.4602, 8.50),
+    "IQ2_M": (2.4602, 8.50),
+    "IQ3_XS": (2.4602, 8.50),
+    "IQ3_S": (2.4602, 8.50),
     "Q4_K_M": (4.5959, 6.5625),
 }
 
 
 def parse_bpw(profile, raw):
+    profile = canonical(profile)
     if profile not in MANUAL_LIMITS:
         raise ValueError(f"{profile} 형식은 수동 bpw를 지원하지 않습니다.")
     text = str(raw).strip()
@@ -39,7 +57,7 @@ WIDE_ORDER = (
     "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K",
     "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q8_0",
 )
-WIDE_PROFILES = ("IQ2_XS", "IQ2_S", "IQ2_S_M", "IQ3_XS", "IQ3_S")
+WIDE_PROFILES = ("IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XS", "IQ3_S")
 
 
 def wide_grid(profile, rows):
@@ -63,7 +81,7 @@ _PROJECTIONS = {
     "attn_k": "self_attn.k_proj", "attn_q": "self_attn.q_proj",
     "attn_v": "self_attn.v_proj", "attn_output": "self_attn.o_proj",
 }
-# Frozen from the measured 3.50 bpw Trial 96 layout. No other GGUF is required.
+# Legacy IQ2_S_M checkpoints only. New jobs never reserve these 53 matrices.
 _Q5 = {
     52: {"ffn_up", "attn_v"},
     53: {"ffn_down", "ffn_up", "attn_k"},
@@ -76,8 +94,8 @@ _Q5 = {
 
 
 def gguf_profile(profile):
-    """IQ2_S_M is an allocation preset. Its GGUF file type is standard IQ2_S."""
-    return "IQ2_S" if profile == "IQ2_S_M" else profile
+    """IQ2_M is an allocation preset. Its GGUF file type is standard IQ2_S."""
+    return "IQ2_S" if canonical(profile) == "IQ2_M" else profile
 
 
 def iq2_floors(*, gguf=False, wide=False):
@@ -100,5 +118,5 @@ def check_iq2_plan(plan, *, gguf=False, wide=False):
     order = WIDE_ORDER if wide else ORDER
     for key, minimum in floors.items():
         if plan.get(key) not in order[order.index(minimum):]:
-            raise ValueError(f"IQ2_S_M minimum precision mismatch: {key} requires {minimum} or higher.")
+            raise ValueError(f"IQ2_M minimum precision mismatch: {key} requires {minimum} or higher.")
     return floors

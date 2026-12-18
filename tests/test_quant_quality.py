@@ -14,7 +14,6 @@ import torch
 from heretic import quant_joint as joint
 from heretic import quant_search as search
 from heretic import quantization as q
-from heretic.quant_budget import check_iq2_plan
 if __package__:
     from .test_iq2_profiles import synthetic_allocator
 else:
@@ -99,14 +98,16 @@ class SearchTests(TestCase):
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
             rows = json.loads((Path(tmp)/"sensitivity.json").read_text())
             config = dict(records=rows,weights=[1.]*411,steps=6,round_no=0,expired=lambda:False)
-            result = solve("IQ2_S_M",2.9,search=config)
+            result = solve("IQ2_M",2.9,search=config)
+            reference = solve("IQ2_S",2.9,search=config)
             self.assertEqual(len(result["objectives"]),6)
-            self.assertFalse((Path(tmp)/"plan-IQ2_S_M.json").exists())
+            self.assertFalse((Path(tmp)/"plan-IQ2_M.json").exists())
             for name in ("best","initial","checkpoint"):
                 if result[name] is None:
                     continue
                 self.assertEqual(result[name]["bytes"],result["initial"]["bytes"])
-                check_iq2_plan(result[name]["plan"])
+                self.assertEqual(result[name]["profile"], "IQ2_M")
+                self.assertEqual(result[name]["plan"], reference[name]["plan"])
             schedule = search.tiers(rows, search.MODES["high"]["steps"])
             self.assertEqual(set(schedule.values()),{32,64,128,256})
 

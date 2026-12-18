@@ -9,7 +9,7 @@ const preferredId = Number(new URLSearchParams(location.search).get('trial'))
 const preferredFile = new URLSearchParams(location.search).get('gguf')
 const modelId = event => event.gguf || event.trial
 const fileById = id => data?.ggufs?.find(file=>file.id===id)
-const iqProfile = row => ['IQ2_S','IQ2_S_M','IQ3_S'].includes(row?.profile)
+const iqProfile = row => ['IQ2_S','IQ2_M','IQ3_S'].includes(row?.profile)
 const canFP4 = row => iqProfile(row) ? !!data?.iqFp4 :
   row?.profile ? data?.nativeFp4 && row.profile==='NVFP4' : data?.blackwell
 let data, selected, connected, filter = false, running = false, closed = false

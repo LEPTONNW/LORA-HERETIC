@@ -24,7 +24,7 @@ from .trial_chat_context import (
 
 GIB = 2**30
 FORMATS = {"NVFP4", "Q4_K_M", "Q6_K", "Q8_0"}
-IQ_PROFILES = {"IQ2_S", "IQ2_S_M", "IQ3_S"}
+IQ_PROFILES = {"IQ2_S", "IQ2_M", "IQ3_S"}
 
 
 def thought_loop(tokens):

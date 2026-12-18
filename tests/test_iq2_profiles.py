@@ -66,7 +66,7 @@ class IQ2Profiles(TestCase):
             q, ROOT=Path(tmp).resolve(), QUANTIZATION=Path(tmp).resolve() / "quantization",
             CACHE=Path(tmp).resolve() / "cache",
         ):
-            for profile, target in (("IQ2_S", 2.75), ("IQ2_S_M", 2.90)):
+            for profile, target in (("IQ2_S", 2.75), ("IQ2_M", 2.90)):
                 self.assertIn(profile, q.RCO)
                 self.assertEqual(q.TARGETS[profile], target)
                 self.assertEqual(gguf_profile(profile), "IQ2_S")
@@ -79,15 +79,40 @@ class IQ2Profiles(TestCase):
                 path.with_suffix(".gguf.json").write_text(json.dumps(meta))
             entries = [record for record, _, _ in q.models()]
             self.assertEqual({r["profile"]: r["bpw"] for r in entries},
-                             {"IQ2_S": 2.75, "IQ2_S_M": 2.90})
+                             {"IQ2_S": 2.75, "IQ2_M": 2.90})
             self.assertEqual(len({r["id"] for r in entries}), 2)
 
-    def test_rco_plan_isolation_and_floor(self):
+    def test_old_medium_files_and_checkpoint_keep_paths(self):
+        import hashlib
+        from heretic import quant_repair, quant_resume
+        with TemporaryDirectory() as tmp, patch.multiple(
+            q, ROOT=Path(tmp).resolve(), QUANTIZATION=Path(tmp).resolve() / "quantization",
+            CACHE=Path(tmp).resolve() / "cache",
+        ):
+            self.assertNotIn("IQ2_S_M", q.PROFILES)
+            p = q.QUANTIZATION / "IQ2_S_M" / "old.gguf"
+            p.parent.mkdir(parents=True)
+            p.write_bytes(b"GGUF")
+            key = q.file_key(p)
+            raw = json.dumps(dict(profile="IQ2_S_M", model="gemma4-31b", id=key, size=4)).encode()
+            p.with_suffix(".gguf.json").write_bytes(raw)
+            item, path, meta = next(q.models())
+            self.assertEqual((item["profile"], path, meta["profile"]), ("IQ2_M", p, "IQ2_M"))
+            self.assertEqual(quant_repair._approved_pair(key, hashlib.sha256(raw).hexdigest())[0], p)
+            self.assertEqual(q.destination("new", meta["profile"]).parent.name, "IQ2_M")
+            state = dict(identity=dict(profile="IQ2_S_M", name="IQ2_S_M"),
+                         args=["output","IQ2_S_M","IQ2_S_M"], publication=dict(profile="IQ2_S_M"))
+            quant_resume._read_legacy_profile(state)
+            self.assertEqual(state["args"], ["output","IQ2_M","IQ2_S_M"])
+            self.assertEqual(state["identity"]["name"], "IQ2_S_M")
+            self.assertEqual(state["publication"]["profile"], "IQ2_M")
+
+    @patch.dict("os.environ", HERETIC_GSQ_UNIFIED="legacy")
+    def test_legacy_rco_plan_isolation_and_floor(self):
         self.assertEqual(parse_bpw("IQ2_S", "2.75"), 2.75)
-        with self.assertRaises(ValueError):
-            parse_bpw("IQ2_S_M", "2.75")
+        self.assertEqual(parse_bpw("IQ2_M", "2.75"), 2.75)
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
-            for profile, other in (("IQ2_S", "IQ2_S_M"), ("IQ2_S_M", "IQ2_S")):
+            for profile, other in (("IQ2_S", "IQ2_M"), ("IQ2_M", "IQ2_S")):
                 target = q.TARGETS[profile]
                 plan = solve(profile, target)
                 file = Path(tmp) / f"plan-{profile}.json"

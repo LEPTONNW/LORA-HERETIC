@@ -260,7 +260,7 @@ class RefineTests(TestCase):
                 Counter=Counter,gguf_profile=gguf_profile,math=math,os=os)
         exec(compile(tree,str(path),"exec"),ns)
         self.assertEqual(ns["inspect"](path,"IQ2_S",existing_plan=plan)["plan"],plan)
-        for name,layout in [("IQ2_S",None),("IQ2_S",{}),("IQ2_S_M",plan)]:
+        for name,layout in [("IQ2_S",None),("IQ2_S",{}),("IQ2_M",plan)]:
             with self.assertRaises(ValueError):
                 ns["inspect"](path,name,existing_plan=layout)
 

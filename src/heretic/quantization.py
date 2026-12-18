@@ -14,7 +14,8 @@ from pathlib import Path
 from uuid import uuid4
 
 from .project_paths import MODEL, OUTPUT, QUANTIZATION, QUANT_TOOLS, ROOT
-from .quant_budget import IQ2_TARGET, IQ2_S_M_TARGET, MATRIXSIZE, MODELSIZE, parse_bpw
+from .quant_budget import (IQ2_TARGET, IQ2_M_TARGET, MATRIXSIZE, MODELSIZE, OLD_IQ2_M,
+                           UNIFIED, canonical, legacy_m, parse_bpw)
 from .quant_refine_mix import MODES as REFINE_MODES
 
 TOOLS = QUANT_TOOLS / "gsq31"
@@ -22,14 +23,14 @@ CACHE = ROOT / "cache" / "gsq31"
 # Repeated repairs double the sampled rows. The XS worker accepts this full request.
 MAX_REPAIR_ROWS = 1536
 PROFILES = {
-    "IQ2_XS": "IQ2_XS", "IQ2_S": "IQ2_S", "IQ2_S_M": "IQ2_S_M",
+    "IQ2_XS": "IQ2_XS", "IQ2_S": "IQ2_S", "IQ2_M": "IQ2_M",
     "IQ3_XS": "IQ3_XS", "IQ3_S": "IQ3_S",
     "Q4_K_M": "Q4", "Q5_K_M": "Q5", "Q6_K": "Q6", "Q8_0": "Q8", "NVFP4": "NVFP4",
 }
-TARGETS = {"IQ2_XS": 2.50, "IQ2_S": IQ2_TARGET, "IQ2_S_M": IQ2_S_M_TARGET,
+TARGETS = {"IQ2_XS": 2.50, "IQ2_S": IQ2_TARGET, "IQ2_M": IQ2_M_TARGET,
            "IQ3_XS": 3.30, "IQ3_S": 3.50,
            "Q4_K_M": 4.85, "NVFP4": 4.50, "Q6_K": 6.5625, "Q8_0": 8.50}
-RCO = ("IQ2_XS", "IQ2_S", "IQ2_S_M", "IQ3_XS", "IQ3_S", "Q4_K_M")
+RCO = ("IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XS", "IQ3_S", "Q4_K_M")
 CALIBRATED = RCO
 QUALITY_SUFFIX = {"fast": "Fast", "balanced": "Balance", "high": "HQ", "high_plus": "Ultra",
                   **{mode: mode.capitalize() for mode in REFINE_MODES}}
@@ -98,7 +99,7 @@ def output_name(name, quality_mode, *, repair_stem=None):
 
 def destination(name, profile):
     _validate_name(name)
-    folder = QUANTIZATION / PROFILES[profile]
+    folder = QUANTIZATION / (OLD_IQ2_M if profile == OLD_IQ2_M else PROFILES[profile])
     for path in (QUANTIZATION, folder):
         if path.resolve() != path or (path.exists() and (not plain(path) or not path.is_dir())):
             raise ValueError(f"일반 폴더가 필요합니다. {path}")
@@ -153,7 +154,7 @@ def models():
     """Only offer finalized files emitted by this project. Do not accept paths over HTTP."""
     if not QUANTIZATION.is_dir() or not plain(QUANTIZATION):
         return
-    for profile, sub in PROFILES.items():
+    for profile, sub in (*PROFILES.items(), ("IQ2_M", OLD_IQ2_M)):
         directory = QUANTIZATION / sub
         if not directory.is_dir() or not plain(directory):
             continue
@@ -166,6 +167,7 @@ def models():
                     continue
                 raw = sidecar.read_bytes()
                 meta = json.loads(raw)
+                meta["profile"] = canonical(meta["profile"])
                 if (meta["profile"] != profile or meta["size"] != path.stat().st_size
                         or meta["id"] != file_key(path) or meta["model"] != "gemma4-31b"):
                     continue
@@ -334,7 +336,8 @@ _PREVIOUS_TIED = "3c9f4a867eceda28cab14e366a8fb2df5344c511deaccaa1953728f5f41a0d
 _ALIGNED_TIED = "52457f8e6e2cca1f807d2203aa6de8cf9c5a641992c5191a86e4ec9d4e33026d"
 _FAST_TIED = "638d75ccceb76f5fb1224d8eb33cac19b60e9d46c0d3ace809a435c57412098e"
 _BASE_TIED = "79e79d743cb9fe35c5d1d3bc0db8063b0321366c98c029c522df7a344e3c748c"
-_TIED = "2d98d00619062578c2e6777ad6dfcaf72fbae5cad3371236e717e211d16e565b"
+_IQ2_TIED = "2d98d00619062578c2e6777ad6dfcaf72fbae5cad3371236e717e211d16e565b"
+_TIED = "409e69c28cfdb93a15be9c7e1c3b24e16fa30d3c6b5556cccea2840f406d0f8b"
 
 
 def _legacy_allocator(saved, current):
@@ -346,7 +349,8 @@ def _compatible_allocator(saved, current):
     return (saved == current or _legacy_allocator(saved, current)
             or (saved == _FIRST_GROUPED and current in (_GUARDED, _WIDE, _TIED))
             or (saved == _GUARDED and current in (_WIDE, _TIED))
-            or (saved in (_WIDE, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED, _BASE_TIED) and current == _TIED))
+            or (saved in (_WIDE, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED, _BASE_TIED, _IQ2_TIED)
+                and current == _TIED))
 
 
 def current_plan(path, profile, *, target_bpw=None):
@@ -394,7 +398,7 @@ def current_plan(path, profile, *, target_bpw=None):
                 for key, floor in layout["projection_floors"].items():
                     if WIDE_ORDER.index(layout["plan"][key]) < WIDE_ORDER.index(floor):
                         return False
-            if profile == "IQ2_S_M":
+            if legacy_m(profile):
                 check_iq2_plan(layout["plan"], wide=wide)
         return True
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -588,11 +592,13 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                 job.state["rco_sampling"] = sampling_version
                 job.state["quality_policy"] = VERSION
             job.state["evaluation_policy"] = evaluation_version
+            job.state["iq_policy"] = UNIFIED
             if profile != "GSQ":
                 from .quant_bench_data import VERSION as benchmark_version
                 job.state["benchmark_recipe"] = benchmark_version
-                if profile == "IQ2_S" and not refining and target_bpw in (None, 2.75):
-                    from .quant_depth import RECIPE as depth_recipe
+                from .quant_depth import recipe
+                depth_recipe = recipe(profile, target_bpw or TARGETS.get(profile))
+                if depth_recipe and not refining:
                     job.state["depth_recipe"] = depth_recipe
         job.bind(source, profile, name, store.signature, tokenizer_hash(folder), work,
                  previous if _compatible_allocator(previous, allocator) else allocator, prior["id"] if prior else None)
@@ -624,9 +630,20 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                       HERETIC_GSQ_ALIGNED="1" if not job or job.state.get("evaluation_policy") == evaluation_version else "0",
                       HERETIC_GSQ_ADAPTIVE="1" if not job or "fast_version" in job.state else "0",
                       HERETIC_GSQ_FAST_COMPARE="1" if not job or job.state.get("fast_version") == FAST_VERSION else "0",
-                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous not in (allocator, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED, _BASE_TIED) else "0",
+                      HERETIC_GSQ_LEGACY_IQ="1" if job and previous and previous not in (allocator, _PREVIOUS_TIED, _ALIGNED_TIED, _FAST_TIED, _BASE_TIED, _IQ2_TIED) else "0",
                       HERETIC_GSQ_LEGACY_65="1" if legacy_window else "0",
-                      HERETIC_GSQ_SIGNATURE=store.signature)
+                      HERETIC_GSQ_UNIFIED=job.state.get("iq_policy", "legacy") if job else UNIFIED,
+                      HERETIC_GSQ_DEPTH_PAIR="", HERETIC_GSQ_SIGNATURE=store.signature)
+    if job and job.state.get("depth_recipe") and target_bpw is not None and target_bpw != TARGETS[profile]:
+        from .quant_depth import manual_pair
+        from .trial_gguf import _tools
+        os.environ["HERETIC_GSQ_DEPTH_PAIR"] = f"{profile}:{target_bpw:.4f}"
+        if "depth_pair" not in job.state:
+            job.save(depth_pair=manual_pair(profile, target_bpw, store.entries, _tools()[0]))
+        if not job.state["depth_pair"]:
+            os.environ["HERETIC_GSQ_DEPTH_PAIR"] = ""
+            print(f"RCO · {profile} {target_bpw:g} bpw · 공유 임베딩 두 후보를 같은 용량으로 "
+                  "배정할 수 없어 Q8_0 기본 배정을 사용합니다.", flush=True)
     sys.path.insert(0, str(TOOLS))
     if job and any(job.state.get(stage + "_recipe") and not job.state.get(stage + "_finished")
                    for stage in ("joint", "kl", "scale_kl")):
@@ -900,6 +917,7 @@ def _dispatch(args):
         return
     if len(args) != 3:
         raise ValueError("양자화 입력, 형식 및 파일 이름을 확인하세요.")
+    args = [args[0], canonical(args[1]), args[2]]
     print(f"{args[1]} · {args[0]} · 작업 환경 준비 중", flush=True)
     result = run(*args, fresh=fresh, quality_mode=quality_mode, target_bpw=target_bpw, **options)
     if args[1] != "GSQ" and result is None:

@@ -169,7 +169,7 @@ The Fast estimate includes the initial sensitivity pass. A compatible cache can 
 > [!WARNING]
 > **Use an NVMe SSD** for the source model, `cache` and `quantization` folders when possible. Repeated reads and writes of weights and temporary files can create a severe bottleneck on drives slower than a SATA SSD, such as HDDs.
 
-The quality selector appears for IQ2_XS, IQ2_S, IQ2_S_M, IQ3_XS, IQ3_S and Q4_K_M. Joint IQ code and scale refinement runs only on **IQ2_S and IQ3_S tensors**. Q4_K_M allocates Q4_K and Q6_K blocks. Fixed profiles retain their existing encoder. Sensitivity-only runs prepare the common measurements. The extra work starts on export or approved requantization.
+The quality selector appears for IQ2_XS, IQ2_S, IQ2_M, IQ3_XS, IQ3_S and Q4_K_M. Joint IQ code and scale refinement runs only on **IQ2_S and IQ3_S tensors**. Q4_K_M allocates Q4_K and Q6_K blocks. Fixed profiles retain their existing encoder. Sensitivity-only runs prepare the common measurements. The extra work starts on export or approved requantization.
 
 **Balanced** ranks IQ matrices by the sensitivity measured for their assigned format. It runs up to 96 initial RCO updates and 24 per feedback round. Six layers with high sensitivity or growing residual error each receive 64 joint Attention and MLP updates. Intervening layers carry the residuals forward. The final comparison keeps the better candidate.
 
@@ -207,19 +207,19 @@ The tool keeps one reusable set of calibration tensors in `cache\gsq31` (about 2
 | --- | ---: | --- | ---: |
 | IQ2_XS | 2.50 | Q4_K_M | 4.85 |
 | IQ2_S | 2.75 | Q5_K_M | Varies by matrix |
-| **IQ2_S_M** | **2.90** | Q6_K | 6.5625 |
+| **IQ2_M** | **2.90** | Q6_K | 6.5625 |
 | IQ3_XS | 3.30 | Q8_0 | 8.50 |
 | IQ3_S | 3.50 | NVFP4 | 4.50 |
 
-**Mixed precision for IQ2 and IQ3.** At the default bpw, Fast starts with two GGUF candidates with the same total tensor size. One uses `Q3_K` for the shared input embedding and output head, the other uses `Q4_K`. Each candidate allocates the remaining bytes to the decoder using measured sensitivity and [per-profile precision floors](QUANTIZATION.md#gemma-4-31b의-공유-임베딩-비교). Fast tests the winning embedding without channel weighting, then tries up to two more decoder allocations. It reuses two temporary GGUF files. For IQ2_S and IQ3_S tensors, a native GGML row replaces the custom encoding only when both training loss and validation NMSE decrease.
+**Mixed precision for IQ2 and IQ3.** At the default bpw, Fast starts with two GGUF candidates with the same total tensor size. One uses `Q3_K` for the shared input embedding and output head, the other uses `Q4_K`. Each candidate allocates the remaining bytes to the decoder using measured sensitivity and [per-profile precision floors](QUANTIZATION.md#gemma-4-31b의-공유-임베딩-비교). Fast tests the winning embedding without channel weighting, then tries up to four more decoder allocations. All five IQ presets can compare `fast_depth` and `fast_depth_wide`. These candidates scale the reference targets for each projection and depth group by `target bpw / 2.75` and fit the available bytes using measured sensitivity. It reuses two temporary GGUF files. For IQ2_S and IQ3_S tensors, a native GGML row replaces the custom encoding only when both training loss and validation NMSE decrease.
 
 The selection score combines mean KL (45%), KL P95 (15%), Top-1 disagreement (30%) and layer output NMSE (10%). Balanced, High and High+ start from the winning allocation.
 
 **Candidate selection.** During joint refinement, each block compares the original weights, the row-filtered update and the full update on the same validation inputs. New jobs require a better full-model score than both the first candidate and the current winner. Mean KL may rise by at most 0.001 nat, KL P95 by 0.005 nat and Top-1 agreement may drop by 0.10 percentage points. Any such loss requires at least a 1% reduction in mean layer output NMSE, or 2% if both KL and Top-1 worsen. Separate held-out answers protect existing GGUFs before replacement. See [selection and replacement rules](QUANTIZATION.md#새-작업의-후보-채택-기준).
 
-The GGUF sidecar records each candidate’s measurements in `plan_selection.candidates`, the Fast winner in `plan_selection.fast_winner` and the final weight distribution in `weight_share_pct`. A custom bpw that differs from the profile default keeps the 11-format search and a `Q8_0` tied embedding. Resumed jobs keep their original allocation policy.
+The GGUF sidecar records each candidate’s measurements in `plan_selection.candidates`, the Fast winner in `plan_selection.fast_winner` and the final weight distribution in `weight_share_pct`. Custom BPW jobs follow the same process when both embeddings fit the same byte budget. Otherwise the log explains why the allocator uses the 11-format search with a `Q8_0` embedding and skips the depth proposals. Resumed jobs keep their original allocation policy.
 
-**Choosing an IQ2 preset.** `IQ2_S` targets 2.75 bpw. `IQ2_S_M` uses Q8_0 for 12 matrices and at least IQ3_S for 41 more in layers 52–59. Both use the standard IQ2_S GGUF file type. `IQ2_S_M` is a LORA HERETIC preset recorded in `rco.profile` and the JSON report. To keep both files, select the same source safetensors in tab 5 and export each preset to its own folder under `quantization/`. The 2.75 bpw results below were measured with an earlier `IQ2_S` allocation.
+**Choosing an IQ2 preset.** `IQ2_S` targets 2.75 bpw. `IQ2_M` targets 2.90 bpw. All five IQ presets scale the same IQ2_S allocation rules and precision floors to the requested bpw. Both use the standard IQ2_S GGUF file type. `IQ2_M` is a LORA HERETIC preset recorded in `rco.profile` and the JSON report. To keep both files, select the same source safetensors in tab 5 and export each preset to its own folder under `quantization/`. The 2.75 bpw results below were measured with an earlier `IQ2_S` allocation.
 
 Mixed profiles target a bit budget across the text weights. Fixed profiles use the bit rate of their matrix blocks. IQ3_XS is a mixed profile specific to this project. Inspect `plan` in the report for the actual block types.
 
@@ -235,7 +235,7 @@ In **6 Serve**, choose the saved GGUF under **Test model**, then select **ON · 
 
 Web chat supports completed trials from quantized four-stage searches and GGUFs created by this project. NVFP4 KV caching, the NVFP4 GGUF loader for tied embeddings and Blackwell FP4 prefill require [additional native builds](docs/setup-windows.md). Available memory and CPU offloading affect the practical context length and speed.
 
-Web chat detects repetitive answer fragments, removes the loop and tries once to continue from the last good text. If the retry fails, chat excludes that turn from the next request. If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_S_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another quantization pass over the linked source safetensors. Keep the merged model and report for this step.
+Web chat detects repetitive answer fragments, removes the loop and tries once to continue from the last good text. If the retry fails, chat excludes that turn from the next request. If you notice repetition or other output problems, click **Free GPU**, select the existing GGUF in **5 Quantize** and review **Remeasure and requantize**. For IQ2_S, IQ2_M and IQ3_S, the program uses the GGUF’s measured errors and previous allocation to guide another quantization pass over the linked source safetensors. Keep the merged model and report for this step.
 
 > [!WARNING]
 > **Before requantizing**, press `S` to keep the existing GGUF. With the same quality preset, `Y` authorizes replacement if the new candidate passes the [quality checks](QUANTIZATION.md). Replacement permanently deletes the previous GGUF and its matching JSON. To export a different format, choose the same source safetensors again.

@@ -857,13 +857,13 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
 
 
 def refine(handle, search, result, job):
-    from .quant_budget import iq2_floors
+    from .quant_budget import iq2_floors, legacy_m
     from .quant_report import _Weights
 
     reader = _Weights(handle, torch.device("cpu"))
     current = {r["name"]:result["plan"][reader.names[r["name"]]] for r in search.rows}
     profile = search.plan["profile"]
-    exclude = set(iq2_floors()) if profile == "IQ2_S_M" else set()
+    exclude = set(iq2_floors()) if legacy_m(profile) else set()
     # Neighborhood moves span exactly one precision level.
     exclude.update(key for key, floor in (search.floors or {}).items() if current[key] == floor)
     protected = {r["name"] for r in result.get("repair", {}).get("remeasured", [])}

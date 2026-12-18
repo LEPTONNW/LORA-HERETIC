@@ -234,7 +234,7 @@ Gemma 4 31B와 RTX 5090 Laptop 기준으로 빠르게(Fast) 모드는 첫 민감
 | --- | --- | --- | --- |
 | IQ2_XS | 2.50 | `IQ2_XS` | GSQ·RCO 혼합 |
 | IQ2_S | 2.75 | `IQ2_S` | 기존 GSQ·RCO 혼합 |
-| IQ2_S_M | 2.90 | `IQ2_S_M` | GSQ·RCO 혼합. 52~59층의 53개 행렬에 최소 정밀도 적용 |
+| IQ2_M | 2.90 | `IQ2_M` | GSQ·RCO 혼합. IQ2_S의 공통 배정 규칙을 2.90 bpw에 맞춰 적용 |
 | IQ3_XS | 3.30 | `IQ3_XS` | RCO 혼합. 내부 블록에 IQ3_XXS와 IQ3_S를 사용한다. |
 | IQ3_S | 3.50 | `IQ3_S` | GSQ·RCO 혼합 |
 | Q4_K_M | 4.85 | `Q4` | RCO로 Q4_K와 Q6_K 배분 |

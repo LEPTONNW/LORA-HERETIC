@@ -37,6 +37,7 @@ def widen(solve):
 
 class WideBudgetTests(TestCase):
     @patch.dict(os.environ, {"HERETIC_GSQ_LEGACY_IQ": "1"})
+    @patch.dict(os.environ, HERETIC_GSQ_UNIFIED="legacy")
     def test_all_profiles_with_a_low_risk_subset(self):
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
             rows = widen(solve)
@@ -55,7 +56,7 @@ class WideBudgetTests(TestCase):
                         self.assertTrue(any(name.endswith(suffix) for name in floors))
                     self.assertEqual(set(floors.values()), {"IQ3_S"})
                     check_wide_plan(plan["plan"])
-                    if profile == "IQ2_S_M":
+                    if profile == "IQ2_M":
                         self.assertEqual(len(check_iq2_plan(plan["plan"], wide=True)), 53)
                     bad = {**plan["plan"], rows[-1]["name"]: "Q4_K"}
                     with self.assertRaises(ValueError):

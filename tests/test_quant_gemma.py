@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from heretic import quant_gemma as gemma, quantization as q
 from heretic.quant_adjacent import neighborhoods
-from heretic.quant_budget import WIDE_ORDER, WIDE_PROFILES, check_iq2_plan
+from heretic.quant_budget import WIDE_ORDER, WIDE_PROFILES
 from heretic.quant_measure import schedules
 from heretic.quant_search import Search, feedback_weights
 from heretic.quant_selection import choose
@@ -48,9 +48,9 @@ class GemmaEmbeddingTests(TestCase):
                         self.assertFalse({"IQ1_S", "IQ1_M"} & set(plan.values()))
                         if profile != "IQ2_XS":
                             self.assertNotIn("IQ2_XXS", plan.values())
-                        if profile == "IQ2_S_M":
-                            self.assertEqual(len(check_iq2_plan(plan, wide=True)), 53)
-                        if profile in ("IQ2_S", "IQ2_S_M"):
+                        if profile == "IQ2_M":
+                            self.assertNotIn("Q8_0", c["projection_floors"].values())
+                        if profile in ("IQ2_S", "IQ2_M"):
                             for r in rows:
                                 k = r["name"]
                                 if k.endswith(("o_proj.weight", "v_proj.weight")):
@@ -75,7 +75,7 @@ class GemmaEmbeddingTests(TestCase):
             labels = {r["name"]: ("embedding" if r["layer"] == 60 else
                                   "mlp" if ".mlp." in r["name"] else "attention") for r in rows}
             quality_stub = {"layers": [{"selection_hidden_state_nmse": .002}] * 60}
-            for mode, profile, head in (("balanced","IQ2_S_M","Q3_K"), ("high","IQ3_XS","Q4_K")):
+            for mode, profile, head in (("balanced","IQ2_M","Q3_K"), ("high","IQ3_XS","Q4_K")):
                 plan = solve(profile, q.TARGETS[profile])
                 winning = plan if head == "Q3_K" else plan["alternative"]
                 previous = None
@@ -148,7 +148,13 @@ class GemmaEmbeddingTests(TestCase):
     def test_depth_winner_resumes_during_encoding_and_before_kl(self):
         self._check_head_resume(True, True, depth=True)
 
-    def _check_head_resume(self, adaptive, extra=False, depth=False):
+    @patch.dict(os.environ, HERETIC_GSQ_ADAPTIVE="1", HERETIC_GSQ_ALIGNED="1",
+                HERETIC_GSQ_FAST_COMPARE="1")
+    def test_scaled_depth_winner_resumes_before_kl(self):
+        self._check_head_resume(True, True, depth=True, profile="IQ3_S")
+
+    def _check_head_resume(self, adaptive, extra=False, depth=False, profile="IQ2_S"):
+        target = q.TARGETS[profile]
         from heretic import quant_guard, quant_resume
         from heretic.quant_search import MODES
         encoded = []
@@ -161,7 +167,7 @@ class GemmaEmbeddingTests(TestCase):
             if len(encoded) == (7 if depth else 4 if extra else 3 if adaptive else 2):
                 raise KeyboardInterrupt()
             handle.write(head.encode())
-            return dict(plan={"token_embd.weight":head}, target_bpw=2.75,
+            return dict(plan={"token_embd.weight":head}, target_bpw=target,
                         actual_bpw=plan["payload_bpw"], types=plan["counts"])
         def evaluate(handle, *, label, reference):
             dev = quality({"fast_q4_k": .1, "fast_q4_k_plain": .08, "fast_drift": .07,
@@ -178,7 +184,7 @@ class GemmaEmbeddingTests(TestCase):
                     for bins in row["train_batches"]:
                         bins[1] *= .05 if i % 3 else 1.
                 (root/"sensitivity.json").write_text(json.dumps(rows))
-            solve("IQ2_S", 2.75)
+            solve(profile, target)
             (root/"capture.json").write_text("{}")
             with (patch.dict(sys.modules, export31=SimpleNamespace(write_candidate=encode),
                              quality_data31=SimpleNamespace(GSQ_STEPS=1, REFIT_STEPS=1),
@@ -192,14 +198,14 @@ class GemmaEmbeddingTests(TestCase):
                   patch("heretic.quant_block.refine_blocks", return_value=dict(layers=[])),
                   patch("heretic.quant_selection._publish_bytes"),
                   patch("heretic.quant_selection.shutil.disk_usage", return_value=SimpleNamespace(free=2**38))):
-                job = quant_resume.Job("a"*32, ["--quality","high","output","IQ2_S","mock"])
+                job = quant_resume.Job("a"*32, ["--quality","high","output",profile,"mock"])
                 if depth:
-                    from heretic.quant_depth import RECIPE
-                    job.state["depth_recipe"] = RECIPE
+                    from heretic.quant_depth import recipe
+                    job.state["depth_recipe"] = recipe(profile, target)
                     sys.modules["dense31"].cfg = root
                 job.state["quality_policy"] = quant_guard.VERSION
-                job.bind("output","IQ2_S","mock","sig","tok",root,q._TIED,None)
-                args = (job.path("publish.part"), "IQ2_S", "mock", root)
+                job.bind("output",profile,"mock","sig","tok",root,q._TIED,None)
+                args = (job.path("publish.part"), profile, "mock", root)
                 for _ in range(2):
                     with patch.object(quant_resume, "active", job), self.assertRaises(KeyboardInterrupt):
                         choose(*args, quality_mode="high")
@@ -213,6 +219,8 @@ class GemmaEmbeddingTests(TestCase):
                     expected.extend([("Q4_K",True,False)]*2)
                     self.assertEqual(len(result["projection_floors"]), 410)
                     self.assertIn("IQ1_S",result["iq_formats"])
+                    self.assertEqual(result["plan_selection"]["depth_recipe"], recipe(profile, target))
+                    self.assertAlmostEqual(result["plan_selection"]["depth_scale"], target/2.75)
                 expected.append(("Q4_K",False,True))
                 self.assertEqual(encoded[:len(expected)], expected)
                 tag = "fast_depth_wide" if depth else "fast_drift" if extra else "fast_q4_k_plain" if adaptive else "fast_q4_k"

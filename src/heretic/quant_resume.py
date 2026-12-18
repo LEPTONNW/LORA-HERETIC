@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from uuid import uuid4
 
 from .project_paths import ROOT
+from .quant_budget import OLD_IQ2_M, canonical
 
 HOME = ROOT / "cache" / "quant-resume"
 VERSION = 1
@@ -86,10 +87,33 @@ def pending():
         try:
             card = json.loads(_path(folder, "card.json").read_bytes())
             if card["status"] != "done" and card["id"] == folder.name:
+                if "profile" in card:
+                    card["profile"] = canonical(card["profile"])
                 items.append(card)
         except (OSError, KeyError, TypeError, ValueError):
             continue
     return sorted(items, key=lambda r: r["updated"], reverse=True)
+
+
+def _read_legacy_profile(state):
+    """Normalize profile fields in memory. Never rewrite filenames, receipts or tensors."""
+    if state.get("identity", {}).get("profile") != OLD_IQ2_M:
+        return
+    args = state.get("args", [])
+    if len(args) >= 3 and args[-2] == OLD_IQ2_M:
+        args[-2] = canonical(args[-2])
+
+    def visit(record):
+        if isinstance(record, dict):
+            if record.get("profile") == OLD_IQ2_M:
+                record["profile"] = canonical(record["profile"])
+            for value in record.values():
+                visit(value)
+        elif isinstance(record, list):
+            for item in record:
+                visit(item)
+
+    visit(state)
 
 
 class Job:
@@ -112,6 +136,7 @@ class Job:
                 if hashlib.sha256(data).hexdigest() != pointer["sha256"]:
                     raise ValueError("External checkpoint checksum mismatch")
                 self.state = json.loads(data)
+            _read_legacy_profile(self.state)
             if self.state["version"] != VERSION or self.state["stage"] == "done":
                 raise ValueError("Incompatible or finished checkpoint")
             if os.environ.get("HERETIC_INK_PROGRESS") == "1":

@@ -13,7 +13,6 @@ import numpy as np
 import torch
 
 from heretic import quant_groups as g
-from heretic.quant_budget import check_iq2_plan
 from heretic.quant_search import Search
 
 if __package__:
@@ -99,7 +98,7 @@ class GroupTests(TestCase):
             rows = json.loads((root/"sensitivity.json").read_text())
             staged(root)
             groups, _ = g.partition(rows, root)
-            target = dict(profile="IQ2_S_M",target=2.9)
+            target = dict(profile="IQ2_M",target=2.9)
             search = Search("high",0,rows,target,solve,clock=lambda:0)
             search.config = dict(search.config,iterations=3,feedback=2)
             search.groups = groups
@@ -114,7 +113,7 @@ class GroupTests(TestCase):
                     choice = out.get(key)
                     if not choice:
                         continue
-                    check_iq2_plan(choice["plan"])
+                    self.assertEqual(choice["plan"].keys(), {r["name"] for r in rows})
                     self.assertEqual(choice["group_budgets"],budgets)
                     self.assertTrue(0 <= 2.9-choice["payload_bpw"] < .001)
                     self.assertEqual(sum(x["bytes"] for x in budgets.values())+

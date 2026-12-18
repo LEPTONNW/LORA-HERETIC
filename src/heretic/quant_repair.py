@@ -34,7 +34,9 @@ def _idle(key):
 def _approved_pair(key, receipt):
     path, meta = q.resolve_model(key)
     side = path.with_suffix(".gguf.json")
-    if (q.destination(path.stem, meta["profile"]) != path or
+    stored_profile = (q.OLD_IQ2_M if meta["profile"] == "IQ2_M" and path.parent.name == q.OLD_IQ2_M
+                      else meta["profile"])
+    if (q.destination(path.stem, stored_profile) != path or
             any(p.resolve() != p or not q.plain(p) or p.stat().st_nlink != 1 for p in (path, side)) or
             hashlib.sha256(side.read_bytes()).hexdigest() != receipt):
         raise ValueError("승인한 GGUF나 JSON이 변경되었거나 일반 파일이 아닙니다.")

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""CPU fixtures for the larger capture and the two optional IQ2_S plans."""
+"""CPU fixtures for larger captures and the two optional IQ depth plans."""
 import hashlib
 import os
 import sys
@@ -113,6 +113,87 @@ class CaptureTests(TestCase):
 @patch.dict(os.environ,HERETIC_GSQ_WIDE="1",HERETIC_GSQ_LEGACY_IQ="0",
             HERETIC_GSQ_FAST_COMPARE="1",HERETIC_GSQ_ADAPTIVE="1",HERETIC_GSQ_ALIGNED="1")
 class DepthTests(TestCase):
+    def test_depth_is_budgeted_for_every_iq_profile_and_manual_target(self):
+        from heretic.quant_budget import WIDE_PROFILES
+        from heretic.quant_selection import _inspection_options
+        with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
+            rows = widen(solve)
+            entries = {r["name"]: NS(shape=(r["n"],)) for r in rows}
+            gguf = solve.__globals__["gguf"]
+            self.assertIsNone(depth.recipe("Q4_K_M", 4.85))
+            self.assertFalse(depth.manual_pair("IQ3_S", 8.5, entries, gguf))
+            self.assertTrue(depth.manual_pair("IQ2_M", 2.859, entries, gguf))
+            self.assertTrue(q._compatible_allocator(q._IQ2_TIED, q.allocator_signature()))
+            cases = [(p, q.TARGETS[p]) for p in WIDE_PROFILES] + [("IQ2_S", 2.90)]
+            same_budget = {}
+            for profile, target in cases:
+                with self.subTest(profile=profile, target=target), patch.dict(os.environ):
+                    if q.TARGETS[profile] != target:
+                        os.environ["HERETIC_GSQ_DEPTH_PAIR"] = f"{profile}:{target:.4f}"
+                        self.assertTrue(depth.manual_pair(profile, target, entries, gguf))
+                        self.assertFalse(gemma.enabled(profile, target + .01))
+                    base = solve(profile, target)
+                    self.assertTrue(q.current_plan(Path(tmp)/f"plan-{profile}.json", profile,
+                                                   target_bpw=target))
+                    edits = [r["name"] for r in rows if 5 <= r["layer"] <= 15 and
+                             r["name"].endswith(("o_proj.weight", "down_proj.weight"))]
+                    for head in gemma.HEADS:
+                        winner = lambda: (head, [.05]*60, True)
+                        candidates = [(tag, c) for tag, c in fast.plans(
+                            dict(base, depth_edited=edits), winner, rows, solve) if tag in depth.TAGS]
+                        self.assertEqual([tag for tag, _ in candidates], list(depth.TAGS))
+                        for tag, c in candidates:
+                            self.assertEqual(c["origin"], depth.recipe(profile, target))
+                            self.assertEqual(c["bytes"], base["bytes"])
+                            self.assertLessEqual(c["payload_bpw"], target)
+                            self.assertLess(target-c["payload_bpw"], .001)
+                            plan = c["plan"]
+                            self.assertEqual(plan[gemma.HEAD], head)
+                            floors = c["projection_floors"]
+                            self.assertEqual(_inspection_options(profile, c)["decoder_floors"], floors)
+                            self.assertEqual(len(floors), 410)
+                            if target == 2.90:
+                                key = (head, tag)
+                                if profile == "IQ2_M":
+                                    same_budget[key] = (plan, floors)
+                                    self.assertNotIn("Q8_0", floors.values())
+                                else:
+                                    self.assertEqual(same_budget[key], (plan, floors))
+                            for key in edits:
+                                old = base["projection_floors"].get(key, gemma.minimum(profile))
+                                self.assertGreaterEqual(WIDE_ORDER.index(floors[key]), WIDE_ORDER.index(old))
+                            names = {f"blk.{r['layer']}.{depth.role(r['name'])}.weight": plan[r["name"]]
+                                     for r in rows[:-1]}
+                            names["token_embd.weight"] = head
+                            gemma.validate(profile, names, gguf=True, floors=floors)
+                            excluded = {k for k, v in floors.items() if plan[k] == v}
+                            for move in neighborhoods(rows, plan, excluded, profile):
+                                gemma.validate(profile, {**plan, **move}, floors=floors)
+
+    def test_scaled_prior_and_reference_layout(self):
+        import json
+        with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
+            rows = widen(solve)
+            base = solve("IQ2_S", 2.75)
+            args = (rows, base["projection_floors"], [.05]*60, set())
+            _, old = depth.proposal(*args, wide=False)
+            _, scaled = depth.proposal(*args, wide=False, profile="IQ2_S", target=2.90)
+            for key in old:
+                self.assertAlmostEqual(scaled[key], old[key]*2.9/2.75)
+            self.assertEqual(depth.recipe("IQ2_S", 2.75), depth.RECIPE)
+            self.assertEqual(depth.recipe("IQ2_S", 2.90), depth.SCALED)
+            expected = ["540704fdc66cf12c6b8285c9590334eef50717ed90923e9e81a2b21c908e6953",
+                        "eca4e755d8d45cc600aa4acff1fcb2f54b6fbf466b5b56a4d1253ac0dc243168",
+                        "0f37bbbd9aa60e70ed3c652fe61e20a1ce52e5c4c2c9746e0ce69fc2cef5eeb7",
+                        "bce99ddfb1bec87727521ccbdae748cde121cdabae86f3df7b32702943e2bde0"]
+            actual = []
+            for head in gemma.HEADS:
+                for tag, layout in fast.plans(dict(base, depth_edited=[]),
+                                              lambda: (head, [.05]*60, True), rows, solve):
+                    if tag in depth.TAGS:
+                        actual.append(hashlib.sha256(json.dumps(layout["plan"], sort_keys=True).encode()).hexdigest())
+            self.assertEqual(actual, expected)
+
     def test_publish_and_resume_use_selected_depth_floors(self):
         from heretic import quant_resume, quant_selection as selection
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:

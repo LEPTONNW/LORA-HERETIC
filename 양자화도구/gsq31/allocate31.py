@@ -2,7 +2,7 @@
 Optimize a nonlinear projection reconstruction proxy under a hard GGUF byte budget.
 """
 from dense31 import *
-from heretic.quant_budget import check_iq2_plan, iq2_floors, WIDE_ORDER, wide_grid, check_wide_plan
+from heretic.quant_budget import legacy_m, check_iq2_plan, iq2_floors, WIDE_ORDER, wide_grid, check_wide_plan
 from heretic.quantization import allocator_signature
 from heretic import quant_gemma as gemma
 from heretic.quant_rco import retract, sample, update
@@ -48,7 +48,7 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
     T = {
         'IQ2_XS': ['IQ2_XS', *original],
         'IQ2_S': original,
-        'IQ2_S_M': original,
+        'IQ2_M': original,
         'IQ3_XS': ['IQ3_XXS','IQ3_S','Q4_0','Q5_0','Q8_0'],
         'IQ3_S': original,
         'Q4_K_M': ['Q4_K','Q6_K'],
@@ -71,7 +71,7 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
             # Rank the same O/Down upgrades as the previous Q8_0 reference.
             mask = np.ones_like(cost, dtype=bool)
             mask[-1, :-1] = False
-            if qt == "IQ2_S_M":
+            if legacy_m(qt):
                 for key, fmt in iq2_floors(wide=True).items():
                     mask[names.index(key), :T.index(fmt)] = False
             limit = int(target*nt/8) - fixed
@@ -143,10 +143,10 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
     B=(low+cap*unit-fixed)/1.e7
     allow=np.ones_like(inc,dtype=bool)
     allow[-1,:] = [q == 'Q8_0' if wide else q in ('Q5_0','Q8_0','Q6_K') for q in T]
-    if qt == 'IQ2_S_M':
+    if legacy_m(qt):
         floors = iq2_floors(wide=wide)
         if not floors.keys() <= set(names):
-            raise ValueError("Missing Gemma 4 projection in the IQ2_S_M sensitivity table.")
+            raise ValueError("Missing Gemma 4 projection in the IQ2_M sensitivity table.")
         for i, name in enumerate(names):
             if name in floors:
                 allow[i, :T.index(floors[name])] = False
@@ -157,7 +157,7 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
         from heretic import quant_depth
         depth_grid = quant_depth.depth_grid(qt, floors)
         if not depth_grid:
-            allow[:-1, :T.index(gemma.MINIMUM[qt])] = False
+            allow[:-1, :T.index(gemma.minimum(qt))] = False
         for i, name in enumerate(names):
             if name in floors:
                 allow[i, :T.index(floors[name])] = False
@@ -322,7 +322,7 @@ def _solve(qt, target, *, drift=None, plan_dir=None, search=None, head=None, pro
             gemma.validate(qt, assignment, head=head, floors=floors)
         elif wide:
             check_wide_plan(assignment)
-        if qt == 'IQ2_S_M':
+        if legacy_m(qt):
             check_iq2_plan(assignment, wide=wide)
         size=int(fixed+cost[idxs,choice].sum())
         actual=8*size/nt

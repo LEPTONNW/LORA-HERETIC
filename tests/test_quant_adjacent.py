@@ -27,23 +27,24 @@ def row(key, index, grid):
 class AdjacentTests(TestCase):
     def test_all_profiles_adjacent_per_gate_with_protection(self):
         for profile, grid in adj.GRIDS.items():
-            floors = list(iq2_floors()) if profile == "IQ2_S_M" else []
-            keys = floors + [f"w{i}" for i in range(410-len(floors))]
+            # Formerly locked matrices must participate in new KL searches.
+            keys = list(iq2_floors())
+            keys += [f"w{i}" for i in range(410-len(keys))]
             rows = [row(k, i%60, grid) for i, k in enumerate(keys)]
             rows.append(row("emb", 60, grid))
             current = {k: grid[i%len(grid)] for i, k in enumerate(keys)}
-            plans = adj.neighborhoods(rows, current, set(floors), profile)
+            plans = adj.neighborhoods(rows, current, set(), profile)
             self.assertEqual(len(plans), 1 if profile=="Q4_K_M" else 2)
             for plan in plans:
-                self.assertEqual(len(plan), 357 if floors else 410)
-                self.assertEqual(set(plan), set(keys)-set(floors))
+                self.assertEqual(len(plan), 410)
+                self.assertEqual(set(plan), set(keys))
                 for key, fmt in plan.items():
                     self.assertEqual(abs(grid.index(fmt)-grid.index(current[key])), 1)
             for key in plans[0]:
                 if current[key] not in (grid[0], grid[-1]):
                     self.assertNotEqual(plans[0][key], plans[1][key])
             repaired = keys[-1]
-            for plan in adj.neighborhoods(rows, current, {*floors, repaired}, profile):
+            for plan in adj.neighborhoods(rows, current, {repaired}, profile):
                 self.assertNotIn(repaired, plan)
 
     def test_exact_noop_detection(self):

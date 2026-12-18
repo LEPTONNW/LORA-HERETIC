@@ -92,7 +92,8 @@ class AlignmentTests(TestCase):
     def test_late_qk_on_both_heads_with_original_budgets(self):
         with TemporaryDirectory() as tmp, synthetic_allocator(Path(tmp)) as solve:
             widen(solve)
-            for profile, minimum in gemma.LATE_QK.items():
+            for profile in gemma.LATE_QK:
+                minimum = gemma.scaled("IQ2_S", profile)
                 target = q.TARGETS[profile]
                 layout = solve(profile, target)
                 path = Path(tmp) / f"plan-{profile}.json"

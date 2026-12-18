@@ -71,7 +71,7 @@ const ui = (() => {
     connectAny:['이 Trial 연결','Connect to this trial','连接此试验','この試行に接続'],
     changeAfterUnload:['GPU 해제 후 변경할 수 있습니다.','Free the GPU to change this setting.','释放 GPU 后可更改此设置。','GPU を解放すると変更できます。'],
     beforeConnect:['연결 전에 선택하세요.','Choose before connecting.','请在连接前选择。','接続前に選んでください。'],
-    nativeFP4:['FP4는 지원되는 Blackwell GPU와 NVFP4 또는 IQ2_S·IQ2_S_M·IQ3_S 전용 모듈이 필요합니다.','FP4 requires a supported Blackwell GPU with NVFP4 or the IQ2_S / IQ2_S_M / IQ3_S plugin.','FP4 需要兼容的 Blackwell 显卡以及 NVFP4 权重或 IQ2_S / IQ2_S_M / IQ3_S 插件。','FP4 には対応 Blackwell GPU と NVFP4 または IQ2_S・IQ2_S_M・IQ3_S 用モジュールが必要です。'],
+    nativeFP4:['FP4는 지원되는 Blackwell GPU와 NVFP4 또는 IQ2_S·IQ2_M·IQ3_S 전용 모듈이 필요합니다.','FP4 requires a supported Blackwell GPU with NVFP4 or the IQ2_S / IQ2_M / IQ3_S plugin.','FP4 需要兼容的 Blackwell 显卡以及 NVFP4 权重或 IQ2_S / IQ2_M / IQ3_S 插件。','FP4 には対応 Blackwell GPU と NVFP4 または IQ2_S・IQ2_M・IQ3_S 用モジュールが必要です。'],
     iqPrefill:['Blackwell FP4 프리필','Blackwell FP4 prefill','Blackwell FP4 预填充','Blackwell FP4 プリフィル'],
     iqHelp:['128토큰 이상인 프리필 묶음에서 IQ 가중치를 일시 변환합니다. 생성은 Q8이며 답변이 달라질 수 있습니다.','Temporarily converts IQ weights for prefill batches of 128+ tokens. Decoding uses Q8. Answers may differ.','预填充批次达到 128 个词元时临时转换 IQ 权重。解码使用 Q8，回答可能不同。','128 トークン以上のプリフィルで IQ 重みを一時変換します。生成は Q8 で、回答が変わる場合があります。'],
     loopStop:['사고 반복을 감지해 답변으로 전환했습니다.','Repetitive thinking detected. Switched to the answer.','检测到重复思考，已切换到回答。','思考の繰り返しを検出し、回答に切り替えました。'],

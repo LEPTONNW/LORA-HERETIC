@@ -1,14 +1,53 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Two optional IQ2_S proposals using measured depth distributions and local errors."""
+"""IQ depth proposals using the measured 2.75 bpw distribution and local errors."""
 from __future__ import annotations
 
 import math
 from collections import defaultdict
 from statistics import median
 
-from .quant_budget import _PROJECTIONS, WIDE_ORDER
+from .quant_budget import IQ2_TARGET, WIDE_PROFILES, _PROJECTIONS, WIDE_ORDER
 
 RECIPE = "depth-iq2-v1"
+SCALED = "depth-iq-scaled-v1"
+
+
+def recipe(profile, target):
+    if profile not in WIDE_PROFILES:
+        return None
+    if profile == "IQ2_S" and target == IQ2_TARGET:
+        return RECIPE
+    return SCALED
+
+
+def manual_pair(profile, target, entries, gguf):
+    """Check both shared embedding budgets from tensor shapes before calibration."""
+    import numpy as np
+    from . import quant_gemma as gemma
+    from .quant_budget import MODELSIZE, MATRIXSIZE
+
+    names = [f"model.language_model.layers.{i}.{suffix}.weight"
+             for i in range(60) for proj, suffix in _PROJECTIONS.items()
+             if proj != "attn_v" or i % 6 != 5] + [gemma.HEAD]
+    counts = [math.prod(entries[k].shape) for k in names]
+    if sum(counts) != MATRIXSIZE:
+        raise ValueError("Unexpected decoder matrix sizes")
+
+    def size(n, fmt):
+        block, width = gguf.GGML_QUANT_SIZES[gguf.GGMLQuantizationType[fmt]]
+        return n // block * width
+
+    cost = np.array([[size(n, fmt) for fmt in WIDE_ORDER] for n in counts], dtype=np.int64)
+    heads = [size(counts[-1], fmt) for fmt in gemma.HEADS]
+    limit = int(target * MODELSIZE / 8) - 4 * (MODELSIZE - MATRIXSIZE)
+    if limit > int(cost[:-1, -1].sum()) + min(heads):
+        return False
+    try:
+        gemma.protect(profile, names, cost, heads, {}, limit)
+    except gemma.InfeasiblePair:
+        return False
+    return True
+
 TAGS = ("fast_depth", "fast_depth_wide")
 # Quantiles in bytes per 256 weights, sorted separately within each role and
 # depth quartile. Derived from the non-MTP Qwen3.8-27B IQ2_S GGUF header at
@@ -93,13 +132,13 @@ def _minimum(proj, layer):
 
 def depth_grid(profile, floors):
     # Unlike the sparse base floors, this is a complete decoder-only mask.
-    return profile == "IQ2_S" and floors is not None and len(floors) == 410
+    return profile in WIDE_PROFILES and floors is not None and len(floors) == 410
 
 
-def validate(assignment, floors, *, gguf=False):
-    from .quant_gemma import CRITICAL
+def validate(assignment, floors, *, gguf=False, profile="IQ2_S"):
+    from .quant_gemma import CRITICAL, scaled
     names = set()
-    low = 0
+    low = very_low = 0
     for layer in range(60):
         for proj, suffix in _PROJECTIONS.items():
             if proj == "attn_v" and layer % 6 == 5:
@@ -110,19 +149,22 @@ def validate(assignment, floors, *, gguf=False):
             minimum = _minimum(proj, layer)
             if proj == "ffn_down" and layer in CRITICAL and layer != 59:
                 minimum = "IQ3_S"
+            minimum = scaled(minimum, profile)
             floor = floors.get(key)
             fmt = assignment.get(name)
             if not (fmt in WIDE_ORDER and floor in WIDE_ORDER and
                     WIDE_ORDER.index(fmt) >= WIDE_ORDER.index(floor) >= WIDE_ORDER.index(minimum)):
                 raise ValueError(f"Invalid depth allocation at {name}")
             low += floor in ("IQ1_S", "IQ1_M")
-    if names != floors.keys() or low > 14:
+            very_low += floor == "IQ1_S"
+    if names != floors.keys() or low > 14 or very_low > 4:
         raise ValueError("Invalid depth protection mask")
 
 
-def proposal(rows, original, drift, edited, *, wide):
+def proposal(rows, original, drift, edited, *, wide, profile="IQ2_S", target=IQ2_TARGET):
     """Match local sensitivity ranks to the reference distribution, then run exact DP."""
-    from .quant_gemma import CRITICAL, HEAD
+    from .quant_gemma import CRITICAL, HEAD, minimum, scaled
+    ratio = target / IQ2_TARGET
     if len(rows) != 411 or len(drift) != 60 or rows[-1]["name"] != HEAD:
         raise ValueError("Depth proposals require the 60-layer Gemma decoder")
     pools = defaultdict(list)
@@ -169,7 +211,7 @@ def proposal(rows, original, drift, edited, *, wide):
         key, layer = row["name"], row["layer"]
         proj = role(key)
         floor = _minimum(proj, layer)
-        old = original.get(key, "IQ2_XS")
+        old = original.get(key, minimum(profile))
         if proj in ("ffn_gate", "ffn_up") and layer < 30:
             floor = low.get(key, "IQ2_XXS")
         if proj == "attn_k" and key in keys[:15]:
@@ -179,10 +221,12 @@ def proposal(rows, original, drift, edited, *, wide):
                 floor = "IQ3_S"
             elif key not in outputs[:8]:
                 floor = "IQ3_XXS"
+        floor = scaled(floor, profile)
         if (key in edited or proj in ("attn_v", "attn_k") or
                 (proj == "ffn_down" and (layer in CRITICAL or layer >= 45 or
-                                        WIDE_ORDER.index(old) > WIDE_ORDER.index("IQ2_S")))):
+                                        WIDE_ORDER.index(old) > WIDE_ORDER.index(scaled("IQ2_S", profile))))):
             floor = max(floor, old, key=WIDE_ORDER.index)
+        targets[key] = min(8.5, max(1.5625, targets[key] * ratio))
         floors[key] = floor
     return floors, targets
 

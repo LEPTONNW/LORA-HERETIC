@@ -17,7 +17,7 @@ from .quant_budget import ORDER, WIDE_ORDER, wide_grid
 # Ascending stored bytes, matching the mixed-profile allocator. Do not
 # change the allocator signature or invalidate an existing sensitivity run.
 GRIDS = {
-    "IQ2_S": ORDER, "IQ2_S_M": ORDER, "IQ3_S": ORDER,
+    "IQ2_S": ORDER, "IQ2_M": ORDER, "IQ3_S": ORDER,
     "IQ2_XS": ("IQ2_XS", *ORDER),
     "IQ3_XS": ("IQ3_XXS", *ORDER[1:]),
     "Q4_K_M": ("Q4_K", "Q6_K"),
@@ -30,8 +30,10 @@ def neighborhoods(rows, current, excluded, profile, *, labels=None):
     from . import quant_gemma as gemma
     grid = WIDE_ORDER if wide_grid(profile, rows) else GRIDS[profile]
     if grid is WIDE_ORDER and current.get(gemma.HEAD) in gemma.HEADS:
-        if profile != "IQ2_S" or not set(current.values()).intersection(WIDE_ORDER[:3]):
-            grid = gemma.grid(profile)
+        # A winning depth layout may use formats below the ordinary profile grid.
+        ordinary = gemma.grid(profile)
+        if all(current[r["name"]] in ordinary for r in rows if r["layer"] < 60):
+            grid = ordinary
     groups = defaultdict(list)
     for row in rows:
         key = row["name"]

@@ -188,7 +188,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     from .quant_report import quality_report
     from .quant_repair import refine
     from .quantization import RCO, current_plan
-    from .quant_budget import check_iq2_plan
+    from .quant_budget import check_iq2_plan, legacy_m
 
     from .quant_resume import active as job
 
@@ -250,11 +250,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     plan = json.loads(plan_file.read_bytes()) if mixed else None
     wide = bool(plan and plan.get("iq_formats"))
     dual = bool(plan and plan.get("embedding_policy") == gemma.policy())
-    use_depth = bool(dual and job and job.state.get("depth_recipe") == depth.RECIPE)
+    recipe = job.state.get("depth_recipe") if job else None
+    use_depth = bool(dual and recipe)
     if use_depth:
         from .quant_groups import partition
-        if profile != "IQ2_S" or plan["target"] != 2.75 or not fast.compare_fast():
-            raise ValueError("Wrong IQ2_S depth recipe")
+        if recipe != depth.recipe(profile, plan["target"]) or not fast.compare_fast():
+            raise ValueError("Incompatible IQ depth recipe")
         _, edits = partition([dict(name=k, layer=int(k.split(".")[3]) if k != gemma.HEAD else 60)
                               for k in plan["plan"]], d.cfg, getattr(d,"pair_info",None))
         if job.state.get("depth_edited", edits["edited"]) != edits["edited"]:
@@ -488,7 +489,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 result["iq_refinement"] = {
                     key: row for key, row in {**previous, **search.audit}.items()
                     if result["plan"].get(key) in ("IQ2_S","IQ3_S") and "tile_steps" in row}
-            if profile == "IQ2_S_M":
+            if legacy_m(profile):
                 floors = check_iq2_plan(result["plan"], gguf=True, wide=wide)
                 result["precision_floor"] = dict(layers=list(range(52,60)), minimum_formats=floors,
                                                  allocator_signature=plan["allocator_signature"])
@@ -618,7 +619,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                         if repair:
                             result["repair"]["changed_formats"] = {
                                 k:[prior["plan"][k],v] for k,v in result["plan"].items() if prior["plan"][k]!=v}
-                        if profile == "IQ2_S_M":
+                        if legacy_m(profile):
                             check_iq2_plan(result["plan"], gguf=True, wide=wide)
                         step_report["selected"] = True
                         if job:
@@ -789,7 +790,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 result["embedding_imatrix"] = best_fast["embedding_imatrix"]
                 result["plan_selection"]["fast_winner"] = best_fast["tag"]
                 if use_depth:
-                    result["plan_selection"]["depth_recipe"] = depth.RECIPE
+                    result["plan_selection"]["depth_recipe"] = recipe
+                    result["plan_selection"]["depth_scale"] = plan["target"] / depth.IQ2_TARGET
                     if "depth_floors" in best_fast:
                         from .quant_budget import WIDE_ORDER
                         result["iq_formats"] = list(WIDE_ORDER)

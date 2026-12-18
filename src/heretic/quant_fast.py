@@ -73,7 +73,8 @@ def plans(plan, winner, rows=None, solve=None):
     # Both extra proposals use the same winning head, independent of report scores.
     for n, tag in enumerate(depth.TAGS, 1):
         floors, targets = depth.proposal(rows, plan["projection_floors"], drift,
-                                        set(plan["depth_edited"]), wide=n==2)
+                                        set(plan["depth_edited"]), wide=n==2,
+                                        profile=plan["profile"], target=plan["target"])
         search = dict(records=rows, weights=[1.]*len(rows), expired=lambda: False,
                       steps=0, round_no=len(EXTRA)+n, embedding_type=head,
                       projection_floors=floors, depth_target=targets)
@@ -89,7 +90,7 @@ def plans(plan, winner, rows=None, solve=None):
               " / ".join(f"{stats[f'mlp_q{i}']:.3f}" for i in range(1,5)) +
               f" · K {stats['attn_k']:.3f} · O {stats['attn_output']:.3f}",flush=True)
         yield tag, dict(candidate, fast_variant=tag, embedding_imatrix=weighted,
-                        depth_stats=stats, origin=depth.RECIPE)
+                        depth_stats=stats, origin=depth.recipe(plan["profile"], plan["target"]))
 
 
 def native_rows(w, h, kind):

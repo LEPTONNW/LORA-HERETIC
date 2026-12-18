@@ -8,7 +8,7 @@ import os
 from iq31 import *
 from native31 import EXTRA, ISOLATED, encode_xs, encoder, importance, library
 from heretic.quantization import TARGETS, RCO, MODELSIZE, MATRIXSIZE
-from heretic.quant_budget import gguf_profile, WIDE_PROFILES, check_wide_plan
+from heretic.quant_budget import canonical, gguf_profile, WIDE_PROFILES, check_wide_plan
 from heretic import quant_gemma as gemma
 from heretic.trial_gguf import _attach, write_base
 
@@ -234,13 +234,13 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
 
 def inspect(path, profile, *, target_bpw=None, existing_plan=None, decoder_floors=None):
     reader = gguf.GGUFReader(path)
-    if profile in ("IQ2_S", "IQ2_S_M"):
-        # Older IQ2_S exports predate the IQ2_S_M split. Only admit a missing
+    if profile in ("IQ2_S", "IQ2_M"):
+        # Older IQ2_S exports predate the IQ2_M split. Only admit a missing
         # tag when preserving the complete tensor plan of a verified parent.
         tag = reader.fields.get("rco.profile")
         legacy = tag is None and profile == "IQ2_S" and existing_plan is not None
         if (reader.fields["general.file_type"].contents() != int(gguf.LlamaFileType.MOSTLY_IQ2_S)
-                or (not legacy and (tag is None or tag.contents() != profile))):
+                or (not legacy and (tag is None or canonical(tag.contents()) != profile))):
             raise ValueError(f"{profile} GGUF profile mismatch")
     types = Counter()
     weights = Counter()

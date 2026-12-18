@@ -100,7 +100,7 @@ class RcoTests(TestCase):
     def test_job_encoder_and_replace_protection(self):
         with TemporaryDirectory() as tmp, patch.object(resume,"HOME", Path(tmp).resolve()/"jobs"):
             args = ["--quality","high","--replace-approved","id","receipt","file"]
-            ident = ("models","IQ2_S_M","file","sig","tok",Path(tmp),"alloc","id")
+            ident = ("models","IQ2_M","file","sig","tok",Path(tmp),"alloc","id")
             tuning = SimpleNamespace(resume_encoder=True)
             plan = {"plan":{"m":"IQ2_S"}}
             with self.assertRaises(KeyboardInterrupt), resume.session(args):

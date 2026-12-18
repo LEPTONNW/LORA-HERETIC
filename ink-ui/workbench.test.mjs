@@ -185,15 +185,15 @@ test('a resumed job uses the saved step and the original recipe during setup',as
 test('tab 5 switches between separate IQ2 budgets and output folders',()=>{
   const ui=session(), tool=ui.tools
   ui.stats.formats=[
-    {profile:'IQ2_S',bpw:2.75,sub:'IQ2_S',rco:true,bpwRange:[2.6987,8.5]},
-    {profile:'IQ2_S_M',bpw:2.90,sub:'IQ2_S_M',rco:true,bpwRange:[2.859,8.5]},
+    {profile:'IQ2_S',bpw:2.75,sub:'IQ2_S',rco:true,bpwRange:[2.4602,8.5]},
+    {profile:'IQ2_M',bpw:2.90,sub:'IQ2_M',rco:true,bpwRange:[2.4602,8.5]},
   ]
   ui.setTab(4)
   tool.format='IQ2_S'
   tool.qIndex=1
   const screen=()=>Screen({ui,columns:142,rows:38}).props.children
     .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
-  for(const [profile,bpw] of [['IQ2_S','2.75'],['IQ2_S_M','2.90']]){
+  for(const [profile,bpw] of [['IQ2_S','2.75'],['IQ2_M','2.90']]){
     assert.equal(tool.profile.profile,profile)
     assert.ok(screen().includes(bpw+' bpw'))
     assert.ok(screen().includes('quantization\\'+profile+'\\'))
@@ -486,7 +486,7 @@ test('different and legacy presets can only save a sibling GGUF',async()=>{
 test('S saves a new GGUF for both preset and manual budgets without requesting replacement',async()=>{
   for(const bpw of [null,2.95]){
     const ui=session(), tool=ui.tools, calls=[], child=launcher()
-    ui.stats.formats.push({profile:'IQ2_S',bpw:2.75,sub:'IQ2_S',rco:true,bpwRange:[2.6987,8.5]})
+    ui.stats.formats.push({profile:'IQ2_S',bpw:2.75,sub:'IQ2_S',rco:true,bpwRange:[2.4602,8.5]})
     const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/IQ2_S/Model.gguf',
       profile:'IQ2_S',bpw:2.75,receipt:'receipt'})
     tool.fileId=file.id

@@ -110,7 +110,7 @@ class QuantizationTests(TestCase):
                 self.assertEqual(q.output_name(raw, mode), expected)
             self.assertEqual(q.output_name("수동-2.95bpw", mode), "수동-2.95bpw-" + suffix)
             self.assertEqual(len(q.output_name("모"*128, mode)), 128)
-            for profile in ("IQ2_S", "IQ2_S_M", "IQ3_S"):
+            for profile in ("IQ2_S", "IQ2_M", "IQ3_S"):
                 target = q.destination(expected, profile)
                 self.assertEqual(target, self.quant / profile / (expected+".gguf"))
                 self.assertEqual(target.with_suffix(".gguf.json").name, expected+".gguf.json")
@@ -170,7 +170,7 @@ class QuantizationTests(TestCase):
     def test_profiles_and_name_bounds(self):
         self.assertEqual(len(q.PROFILES), 10)
         self.assertEqual(q.TARGETS["IQ2_S"], 2.75)
-        self.assertEqual(q.TARGETS["IQ2_S_M"], 2.90)
+        self.assertEqual(q.TARGETS["IQ2_M"], 2.90)
         self.assertEqual(q.TARGETS["IQ3_S"], 3.50)
         self.assertEqual(q.TARGETS["Q4_K_M"], 4.85)
         self.assertEqual(q.destination("한글 이름", "Q4_K_M"), self.quant / "Q4" / "한글 이름.gguf")
@@ -221,21 +221,22 @@ class QuantizationTests(TestCase):
             with self.assertRaises(ValueError):
                 check_iq2_plan({**iq2_floors(gguf=True), key: fmt}, gguf=True)
 
+    @patch.dict(os.environ, HERETIC_GSQ_UNIFIED="legacy")
     def test_prior_plan_and_downgraded_alternate_are_not_reused(self):
         from heretic.quant_budget import iq2_floors
 
-        path = self.root / "plan-IQ2_S_M.json"
+        path = self.root / "plan-IQ2_M.json"
         matrices = {**iq2_floors(), **{str(i): "IQ2_S" for i in range(358)}}
-        plan = dict(profile="IQ2_S_M", target=2.90, payload_bpw=2.89999, plan=matrices,
+        plan = dict(profile="IQ2_M", target=2.90, payload_bpw=2.89999, plan=matrices,
                     allocator_signature=q.allocator_signature())
         path.write_text(json.dumps(plan))
-        self.assertTrue(q.current_plan(path, "IQ2_S_M"))
+        self.assertTrue(q.current_plan(path, "IQ2_M"))
         self.assertFalse(q.current_plan(path, "IQ2_S", target_bpw=2.90))
         path.write_text(json.dumps(dict(plan, target=2.75)))
-        self.assertFalse(q.current_plan(path, "IQ2_S_M"))
+        self.assertFalse(q.current_plan(path, "IQ2_M"))
         weaker = {**matrices, "model.language_model.layers.57.mlp.down_proj.weight": "IQ2_S"}
         path.write_text(json.dumps(dict(plan, alternative=dict(plan, plan=weaker))))
-        self.assertFalse(q.current_plan(path, "IQ2_S_M"))
+        self.assertFalse(q.current_plan(path, "IQ2_M"))
 
     def put_file(self):
         path = q.destination("model", "NVFP4")

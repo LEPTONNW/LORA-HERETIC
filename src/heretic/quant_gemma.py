@@ -5,22 +5,47 @@ from __future__ import annotations
 import math
 import os
 
-from .quant_budget import WIDE_ORDER, _PROJECTIONS, iq2_floors
+from .quant_budget import WIDE_ORDER, _PROJECTIONS, iq2_floors, unified, IQ2_TARGET
 from .quant_policy import adaptive, aligned
 
 POLICY = "gemma4-31b-tied-v1"
 HEAD = "model.language_model.embed_tokens.weight"
 HEADS = ("Q3_K", "Q4_K")
-MINIMUM = {"IQ2_XS": "IQ2_XXS", "IQ2_S": "IQ2_XS", "IQ2_S_M": "IQ2_XS",
+MINIMUM = {"IQ2_XS": "IQ2_XXS", "IQ2_S": "IQ2_XS", "IQ2_M": "IQ2_XS",
            "IQ3_XS": "IQ2_S", "IQ3_S": "IQ3_XXS"}
 # Zero-based layer indices used by the projection-specific precision floors.
 CRITICAL = (1, 52, 53, 57, 58, 59)
 VALUE = (1, 52, 57, 58)
-LATE_QK = {"IQ2_XS": "IQ2_S", "IQ2_S": "IQ2_S", "IQ2_S_M": "IQ2_S",
+LATE_QK = {"IQ2_XS": "IQ2_S", "IQ2_S": "IQ2_S", "IQ2_M": "IQ2_S",
            "IQ3_XS": "IQ3_XXS", "IQ3_S": "IQ3_S"}
 
 
+# Stored bytes per 256 elements in WIDE_ORDER. IQ1 remains an opt-in
+# wide proposal for the least sensitive early Gate/Up matrices only.
+_BLOCK_BYTES = dict(zip(WIDE_ORDER, (50, 56, 66, 74, 82, 84, 98, 110, 136, 144, 272), strict=True))
+
+
+def target_bpw(profile):
+    from .quantization import TARGETS
+    requested, _, value = os.environ.get("HERETIC_GSQ_DEPTH_PAIR", "").partition(":")
+    return float(value) if requested == profile and value else TARGETS[profile]
+
+
+def scaled(fmt, profile):
+    """Round down the IQ2_S floor to a legal GGML block within this budget."""
+    if not unified() or fmt in WIDE_ORDER[:2]:
+        return fmt
+    limit = _BLOCK_BYTES[fmt] * target_bpw(profile) / IQ2_TARGET
+    return next((k for k in reversed(WIDE_ORDER[2:]) if _BLOCK_BYTES[k] <= limit), "IQ2_XXS")
+
+
+def minimum(profile):
+    return scaled(MINIMUM["IQ2_S"], profile) if unified() else MINIMUM[profile]
+
+
 def policy():
+    if unified() and adaptive():
+        return "gemma4-31b-iq2-scaled-v1"
     if adaptive():
         return "gemma4-31b-tied-v3"
     return "gemma4-31b-tied-v2" if aligned() else POLICY
@@ -37,19 +62,27 @@ def fast_plans(plan, winning_head):
         yield "fast_" + head.lower() + "_plain", dict(layout, embedding_imatrix=False)
 
 
+class InfeasiblePair(ValueError):
+    """A manual budget cannot accommodate both shared embedding formats."""
+
+
 def enabled(profile, target):
     from .quantization import TARGETS
-    return (profile in MINIMUM and target == TARGETS[profile]
+    paired = os.environ.get("HERETIC_GSQ_DEPTH_PAIR") == f"{profile}:{target:.4f}"
+    return (profile in MINIMUM and (target == TARGETS[profile] or paired)
             and os.environ.get("HERETIC_GSQ_LEGACY_IQ") != "1")
 
 
 def grid(profile):
-    return WIDE_ORDER[WIDE_ORDER.index(MINIMUM[profile]):]
+    return WIDE_ORDER[WIDE_ORDER.index(minimum(profile)):]
 
 
 def required(profile, *, gguf=False):
     """Mandatory minima. Layer indices are zero-based. V is absent every sixth layer."""
-    floors = iq2_floors(gguf=gguf, wide=True) if profile == "IQ2_S_M" else {}
+    requested = profile
+    if unified():
+        profile = "IQ2_S"
+    floors = iq2_floors(gguf=gguf, wide=True) if profile == "IQ2_M" else {}
     for i in range(60):
         for role, path in _PROJECTIONS.items():
             if role == "attn_v" and i % 6 == 5:
@@ -66,7 +99,7 @@ def required(profile, *, gguf=False):
                     minimum = "IQ3_S" if i in VALUE else "IQ3_XXS"
                 elif role == "ffn_down":
                     minimum = "IQ3_S" if i in CRITICAL else "IQ2_XS"
-            elif profile in ("IQ2_S", "IQ2_S_M"):
+            elif profile in ("IQ2_S", "IQ2_M"):
                 if profile == "IQ2_S" and (i < 4 or i >= 52):
                     minimum = "IQ2_S"
                 if role in ("attn_output", "attn_v"):
@@ -94,7 +127,7 @@ def required(profile, *, gguf=False):
                 minimum = max(minimum, LATE_QK[profile], key=WIDE_ORDER.index)
             minimum = max(minimum, floors.get(key, minimum), key=WIDE_ORDER.index)
             if minimum != MINIMUM[profile]:
-                floors[key] = minimum
+                floors[key] = scaled(minimum, requested)
     return floors
 
 
@@ -106,12 +139,12 @@ def rebalance(profile, rows, cost, original, edited):
     """
     mandatory = required(profile)
     levels = {name: WIDE_ORDER.index(fmt) for name, fmt in mandatory.items()}
-    base = WIDE_ORDER.index(MINIMUM[profile])
+    base = WIDE_ORDER.index(minimum(profile))
     keep, down, focus = {}, [], []
     for i, row in enumerate(rows[:-1]):
         name, layer = row["name"], row["layer"]
         low = levels.get(name, base)
-        old = original.get(name, MINIMUM[profile])
+        old = original.get(name, minimum(profile))
         if (name in edited or name.endswith((".o_proj.weight", ".v_proj.weight"))
                 or (name.endswith(".down_proj.weight") and (layer == 0 or layer >= 50))):
             keep[name] = old
@@ -128,7 +161,10 @@ def rebalance(profile, rows, cost, original, edited):
                                                 ".gate_proj.weight", ".up_proj.weight")):
             qk = name.endswith((".q_proj.weight", ".k_proj.weight"))
             hotspot = qk and layer in (52, 57)
-            options = ("IQ3_XXS", "IQ3_S") if profile.startswith("IQ2") else ("IQ3_S", "Q4_K")
+            if unified():
+                options = tuple(dict.fromkeys(scaled(k, profile) for k in ("IQ3_XXS", "IQ3_S")))
+            else:
+                options = ("IQ3_XXS", "IQ3_S") if profile.startswith("IQ2") else ("IQ3_S", "Q4_K")
             start = row["types"][WIDE_ORDER[low]]
             for fmt in (options[-1:] if hotspot else options):
                 estimate = row["types"][fmt]
@@ -161,15 +197,15 @@ def protect(profile, names, cost, heads, dynamic, limit):
     mandatory = required(profile)
     if names[-1] != HEAD or not mandatory.keys() <= set(names):
         raise ValueError("Unexpected Gemma 4 decoder")
-    levels = [WIDE_ORDER.index(mandatory.get(k, MINIMUM[profile])) for k in names[:-1]]
+    levels = [WIDE_ORDER.index(mandatory.get(k, minimum(profile))) for k in names[:-1]]
     # An upgrade already covered by a static minimum costs no extra bytes.
     extras = [k for k, fmt in dynamic.items()
-              if WIDE_ORDER.index(fmt) > WIDE_ORDER.index(mandatory.get(k, MINIMUM[profile]))]
+              if WIDE_ORDER.index(fmt) > WIDE_ORDER.index(mandatory.get(k, minimum(profile)))]
     low = sum(int(row[j]) for row, j in zip(cost[:-1], levels, strict=True))
     unit = math.gcd(*(int(d) for d in (cost[:-1] - cost[:-1, :1]).flat))
     budgets = [divmod(limit - low - size, unit) for size in heads]
     if min(x for x, _ in budgets) < 0 or len({r for _, r in budgets}) != 1:
-        raise ValueError("Incompatible tied-embedding budgets")
+        raise InfeasiblePair("Incompatible tied-embedding budgets")
     mask = (1 << (max(x for x, _ in budgets) + 1)) - 1
     shifts = [tuple(int(value - row[j]) // unit for value in row[j:])
               for row, j in zip(cost[:-1], levels, strict=True)]
@@ -188,7 +224,7 @@ def protect(profile, names, cost, heads, dynamic, limit):
     count = len(extras)
     if not fits(count):
         if not fits(0):
-            raise ValueError("No common exact payload for both tied embeddings")
+            raise InfeasiblePair("No common exact payload for both tied embeddings")
         lo, hi = 0, count
         while hi - lo > 1:
             mid = (lo + hi) // 2
@@ -206,7 +242,7 @@ def validate(profile, plan, *, gguf=False, head=None, floors=None):
     if len(plan) != 411 or plan.get(key) not in HEADS or (head and plan[key] != head):
         raise ValueError("Unexpected tied embedding or matrix count")
     if quant_depth.depth_grid(profile, floors):
-        return quant_depth.validate(plan, floors, gguf=gguf)
+        return quant_depth.validate(plan, floors, gguf=gguf, profile=profile)
     formats = grid(profile)
     mandatory = required(profile, gguf=gguf)
     if not mandatory.keys() <= plan.keys() or (floors is not None and

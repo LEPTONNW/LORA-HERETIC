@@ -64,7 +64,7 @@ Java 17과 프로젝트의 Python 가상환경을 사용한다. 서버 본체는
 
 ## GGUF 저장과 테스트
 
-Ink의 5번 탭은 `양자화도구/gsq31`에 내장한 Gemma 4 31B용 보정·CUDA 코드·RCO 배분기를 사용한다. 원본 `models`와 병합본 `output`을 구분하고, 같은 입력과 도구의 측정 결과를 `cache/gsq31`에서 재사용한다. 5번에서 만드는 모델은 `quantization`에 저장한다. 샘플 오차에 따라 IQ2_XS는 2.50, IQ2_S는 2.75, IQ2_S_M은 2.90, IQ3_XS는 3.30, IQ3_S는 3.50, Q4_K_M은 4.85 bpw를 목표로 비트를 배분한다. IQ2_S_M에서만 52~59층의 53개 행렬에 별도 최소 정밀도를 적용한다. 나머지는 Q5_K_M 혼합, Q6_K, Q8_0, NVFP4를 제공한다.
+Ink의 5번 탭은 `양자화도구/gsq31`에 내장한 Gemma 4 31B용 보정·CUDA 코드·RCO 배분기를 사용한다. 원본 `models`와 병합본 `output`을 구분하고, 같은 입력과 도구의 측정 결과를 `cache/gsq31`에서 재사용한다. 5번에서 만드는 모델은 `quantization`에 저장한다. 샘플 오차에 따라 IQ2_XS는 2.50, IQ2_S는 2.75, IQ2_M은 2.90, IQ3_XS는 3.30, IQ3_S는 3.50, Q4_K_M은 4.85 bpw를 목표로 비트를 배분한다. 새 IQ 작업은 모두 IQ2_S와 같은 규칙으로 목표 BPW에 맞춰 정밀도를 배분한다. 나머지는 Q5_K_M 혼합, Q6_K, Q8_0, NVFP4를 제공한다.
 
 6번 탭에서 Spring Boot 서버 켜기, 끄기, 브라우저 열기를 선택한다. 저장한 모델은 짝이 되는 JSON과 토크나이저를 확인해 직접 로드한다. NVFP4 GGUF의 411개 행렬에는 각각 F32 스케일이 있고 공유 임베딩의 전체 배율은 1이다. [소스에서 빌드한](docs/setup-windows.md) `trial-chat/native/bin/llama-tied.dll`은 입력 임베딩의 스케일을 등록한 뒤 출력에 해당하는 복제 텐서에서도 이를 읽는다. 재빌드는 `trial-chat/native/build-tied.cmd`로 한다. 기존 평가용 임시 GGUF의 BF16 조회표와 체크포인트 해시는 유지한다.
 

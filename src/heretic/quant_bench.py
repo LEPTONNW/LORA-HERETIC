@@ -300,7 +300,7 @@ def _head(w, states, head, cap, device, *, vt=8192, pt=2048, progress=None):
     return kl.clamp_min(0).cpu(), (wins[0] == wins[1]).cpu(), (best[:, 0]-best[:, 1]).cpu(), vocab
 
 
-def _layer_scores(w, d, config, states, layout, device, label, safe):
+def _layer_scores(w, d, config, states, layout, device, label, safe, *, guard=False):
     from capture_dense31 import Gemma4TextDecoderLayer, Gemma4TextRotaryEmbedding, Gemma4RMSNorm
 
     width = config.hidden_size
@@ -325,6 +325,10 @@ def _layer_scores(w, d, config, states, layout, device, label, safe):
         errors = scores.cpu().double()
         if not torch.isfinite(errors).all():
             raise ValueError(f"Non-finite hidden NMSE in layer {i}")
+        if guard:
+            if not (i+1)%10:
+                print(f"Refine · fixed validation · {label} · layer {i+1}/{len(config.layer_types)}",flush=True)
+            continue
         dev, report = (errors[m].mean().item() for m in (~layout.report, layout.report))
         drift.append((dev, report))
         print(f"{label} KL · layer {i+1}/60 · 128k + 128k · selection NMSE {dev:.6g}", flush=True)

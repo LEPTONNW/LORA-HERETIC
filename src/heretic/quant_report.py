@@ -51,7 +51,7 @@ class _Weights:
                                        4 if fmt == "NVFP4" else 32,
                                        bpw=8 * int(t.n_bytes) / int(t.n_elements)))
 
-    def pair(self, key, layer, *, rows=None, measure=True, student_only=False):
+    def pair(self, key, layer, *, rows=None, measure=True, student_only=False, packed=None):
         """Read contiguous complete GGML rows, including per-tensor NVFP4 scales."""
         import dense31 as d
 
@@ -59,6 +59,10 @@ class _Weights:
         name = self.names[key]
         tensor = self.tensors[name]
         kind = tensor.tensor_type
+        payload = tensor.data if packed is None else packed
+        if packed is not None and (packed.nbytes != tensor.n_bytes or
+                                   packed.dtype != np.uint8 or not packed.flags.c_contiguous):
+            raise ValueError("Invalid packed validation matrix")
         block, size = d.gguf.GGML_QUANT_SIZES[kind]
         n = math.prod(entry.shape)
         if (n != tensor.n_elements or n % block or n // block * size != tensor.n_bytes
@@ -91,7 +95,7 @@ class _Weights:
                         raise EOFError(key)
                     x = torch.frombuffer(buf, dtype=torch.bfloat16).to(self.device)
                     ref[i:i+length].copy_(x)
-                data = int(tensor.data.ctypes.data) + (start+i)//block*size
+                data = int(payload.ctypes.data) + (start+i)//block*size
                 values = np.empty(length, dtype=np.float32)
                 if kind.name == 'F32':
                     C.memmove(values.ctypes.data, data, length*4)

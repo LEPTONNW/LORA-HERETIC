@@ -131,6 +131,12 @@ function events(ui,w,now,trend){
   if(!trend && !tail.length && w>82)tail.push(piece('● '+t('logs'),blue),piece('   ● '+t('scopeTraffic'),mint),
     piece('   ● '+t('save'),gold),piece('   ● '+t('warn'),red))
   const key=t('scopeEvents')+' / 4s'
+  const guard=ui.tools.job && bus.guard
+  if(trend && guard && loss?.step===guard.step){
+    const extra=[sub(t('scopeGuard')+' '),title(decimal(guard.kl,5)+' '+
+      t(guard.accepted?'scopeKeep':'scopeRevert'),guard.accepted?mint:red),piece('   ')]
+    if(w-size(head)-size(extra)-widthOf(key)>=22)head.push(...extra)
+  }
   if(w-4-widthOf(key)-11-size(tail)<8 && report && loss)tail.length=2
   if(w-4-widthOf(key)-11-size(tail)<8)tail.length=0
   const width=w-4-widthOf(key)-11-size(tail)-size(head)

@@ -173,7 +173,8 @@ def _collect_source(client, tokenizer, source, pools, checkpoint):
                 return
 
 
-def collect_mix(folder, cache, tokenizer_id, windows, label, *, unique_refine=False, records=None):
+def collect_mix(folder, cache, tokenizer_id, windows, label, *, unique_refine=False, records=None,
+                source_order=None):
     from functools import partial
     seed = None
     if unique_refine:
@@ -183,8 +184,11 @@ def collect_mix(folder, cache, tokenizer_id, windows, label, *, unique_refine=Fa
         if cache.resolve() != cache:
             raise ValueError("Invalid refinement cache directory")
         cache.mkdir(exist_ok=True)
-    order = schedule(windows)
+    order = schedule(windows) if source_order is None else source_order
     counts = Counter(order)
+    if source_order is not None and (len(order) != windows or
+                                     set(counts) != (cal.WEB.keys() | sources.CODE.keys() | sources.LANG.keys())):
+        raise ValueError("Incomplete calibration source layout")
     topics = Counter("code" if label in sources.CODE else label for label in order)
     key = dict(recipe=MIX_RECIPE, tokenizer=tokenizer_id, length=LENGTH)
     web = dict(key, name="FineWeb-Edu", dataset=DATASET, revision=REVISION,

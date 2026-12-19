@@ -23,7 +23,7 @@ else:
     from test_quant_refine import quality
 
 
-def metadata(steps, recipe=mix.RECIPE):
+def metadata(steps, recipe=mix.ACCUMULATED):
     order = quant_plus_mix.schedule(mix.window_count(steps, recipe))
     return dict(recipe=recipe, sha256="mix", source_sha256="raw", languages=dict(Counter(order)), tokens=len(order)*1024,
                 tokens_per_window=1024, sources=[], tasks={},
@@ -39,6 +39,8 @@ class MixTests(TestCase):
                 job.state.update(kl_calibration=info, refine_steps=steps)
                 schedule = mix.schedule(info, steps)
                 batches = schedule["batches"]
+                self.assertEqual(schedule["version"], 8)
+                self.assertEqual(schedule["updates_per_step"], 1)
                 self.assertEqual(len(batches), steps)
                 self.assertEqual(schedule["epochs"],1)
                 self.assertEqual(info["tokens"], steps*512000)
@@ -47,10 +49,10 @@ class MixTests(TestCase):
                 for batch, iq in zip(batches, schedule["iq_batches"], strict=True):
                     self.assertEqual(len(batch), 500)
                     self.assertEqual(sum(order[i] in quant_sources.CODE for i in batch),125)
-                    self.assertEqual(len(set(iq)), 16)
-                    self.assertTrue(set(iq).issubset(batch))
+                    self.assertEqual(len(set(iq)), 500)
+                    self.assertEqual(iq, batch)
                     self.assertEqual({order[i] for i in iq}, set(order))
-                    self.assertEqual(sum(order[i] == "Python" for i in iq), 2)
+                    self.assertEqual(sum(order[i] in quant_sources.CODE for i in iq), 125)
                 cache = TeacherCache(job, schedule, 262144)
                 self.assertEqual(cache.size, required_bytes(job, 262144))
                 self.assertEqual(cache.size, 4194304000)
@@ -68,8 +70,20 @@ class MixTests(TestCase):
 
     def test_legacy_refinement_replays_original_rounds_only(self):
         for steps in mix.MODES.values():
+            paired = mix.schedule(metadata(steps, mix.LION_PAIRS), steps)
+            self.assertEqual(paired, dict(mix.schedule(metadata(steps), steps),
+                                          version=7, updates_per_step=8))
+            unique = mix.schedule(metadata(steps, mix.UNIQUE), steps)
+            self.assertEqual(unique["version"], 6)
+            self.assertEqual(unique["epochs"], 1)
+            self.assertEqual(len(set(sum(unique["batches"], []))), steps*500)
             info = metadata(steps, mix.REPEATED)
             legacy = mix.schedule(info, steps)
+            for old in (legacy, unique):
+                self.assertNotIn("updates_per_step", old)
+                for batch, iq in zip(old["batches"], old["iq_batches"], strict=True):
+                    self.assertEqual(len(set(iq)), 16)
+                    self.assertTrue(set(iq).issubset(batch))
             self.assertEqual(legacy["version"],5)
             self.assertEqual(legacy["epochs"],steps//8)
             for i in range(0, steps, 8):
@@ -105,7 +119,7 @@ class MixTests(TestCase):
 
     def test_partial_resume_matches_uninterrupted_and_rolls_cache(self):
         with job_fixture() as (job,schedule), decoder() as (model,shapes):
-            schedule.update(rolling=True, cache_windows=2, batches=[[0,1,2,3]])
+            schedule.update(rolling=True, cache_windows=2, batches=[[0,1,2,3]], updates_per_step=1)
             job.state.update(refine_steps=8)
             model.defer_teacher = True
             model.reader.paged_head = lambda key,teacher: model.head
@@ -118,7 +132,9 @@ class MixTests(TestCase):
                 original(*args, **kwargs)
                 if "refine_partial" in kwargs:
                     raise KeyboardInterrupt
-            with (patch.object(job,"save",side_effect=pause), self.assertRaises(KeyboardInterrupt)):
+            with (patch.object(job,"save",side_effect=pause),
+                  patch.object(scale,"lion_step",side_effect=AssertionError("premature update")),
+                  self.assertRaises(KeyboardInterrupt)):
                 scale._train(model,cache,job,schedule,shapes,segment=(0,1,.001))
             self.assertEqual(job.state["stage"], "refine 0/8 · 2/4")
             self.assertIsNotNone(cache.read([0,1]))
@@ -135,6 +151,7 @@ class MixTests(TestCase):
             self.assertEqual(steps[0]["last_six_lr"],.0005)
             self.assertEqual(steps[0]["tokens"],64)
             self.assertEqual(steps[0]["positions"],16)
+            self.assertEqual(steps[0]["update_count"], 1)
             restarted.state.pop("scale_progress")
             direct, full = scale._train(model,cache,restarted,schedule,shapes,segment=(0,1,.001))
             self.assertAlmostEqual(steps[0]["kl"], full[0]["kl"], places=7)
@@ -142,9 +159,109 @@ class MixTests(TestCase):
                 for name,p in result[i].items():
                     torch.testing.assert_close(p,direct[i][name],rtol=0,atol=0)
 
+    def test_one_update_after_four_extents_per_step(self):
+        with job_fixture() as (job,schedule), decoder() as (model,shapes), patch("builtins.print"):
+            model.training = tuple(np.tile(a,(4,1)) for a in model.training)
+            model.defer_teacher = True
+            model.reader.paged_head = lambda key,teacher: model.head
+            model.refine_domains = ["code","general","science","general"]*4
+            model.refine_steps = 8
+            job.state.update(refine_steps=8)
+            job.state["kl_calibration"]["tokens"] = 16*16
+            schedule.update(rolling=True, cache_windows=1, updates_per_step=1,
+                            batches=[list(range(i,i+4)) for i in range(0,16,4)])
+            cache = TeacherCache(job,schedule,41)
+            with patch.object(scale,"lion_step", wraps=scale.lion_step) as update:
+                _, stats = scale._train(model,cache,job,schedule,shapes,segment=(0,4,scale.LR))
+            self.assertEqual(update.call_count,4*model.cfg.num_hidden_layers)
+            self.assertEqual([s["partial_batches"] for s in stats], [4]*4)
+            self.assertEqual([s["update_count"] for s in stats], [1]*4)
+            np.testing.assert_allclose([s["lr"] for s in stats],[.001,.0007,.0004,.0001])
+            np.testing.assert_allclose([s["last_six_lr"] for s in stats],[.0005,.00035,.0002,.00005])
+
+    def test_legacy_lion_pairs_resume_exactly_including_uneven_split(self):
+        with job_fixture() as (job,schedule), decoder() as (model,shapes), patch("builtins.print"):
+            model.training = tuple(np.tile(a,(5,1)) for a in model.training)
+            model.defer_teacher = True
+            model.reader.paged_head = lambda key,teacher: model.head
+            model.refine_domains = ["code","general","science","general"]*5
+            model.refine_steps = 8
+            job.state.update(refine_steps=8)
+            job.state["kl_calibration"]["tokens"] = 20*16
+            schedule.update(rolling=True, cache_windows=5, batches=[list(range(20))], updates_per_step=8)
+            cache = TeacherCache(job,schedule,41)
+            real = scale._teacher_span
+            def interrupt(model,cache,batch,step,start,count):
+                if start == 5:
+                    raise KeyboardInterrupt
+                return real(model,cache,batch,step,start,count)
+            kwargs = dict(segment=(0,1,.003))
+            with patch.object(scale,"_teacher_span",side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                scale._train(model,cache,job,schedule,shapes,**kwargs)
+            restarted = resume.Job(job.key)
+            self.assertEqual(restarted.state["stage"],"refine 0/8 · 5/20")
+            cache = TeacherCache(restarted,schedule,41)
+            with patch.object(scale,"_teacher_span",wraps=real) as reads:
+                result, steps = scale._train(model,cache,restarted,schedule,shapes,**kwargs)
+            self.assertEqual([call.args[4] for call in reads.call_args_list],[5,10,15])
+            summary = steps[0]
+            self.assertEqual([p["windows"] for p in summary["updates"]],[2,3]*4)
+            self.assertEqual(summary["update_count"],8)
+            self.assertEqual(summary["positions"],80)
+            self.assertEqual(summary["tokens"],320)
+            self.assertEqual(summary["domain_windows"],dict(Counter(model.refine_domains)))
+            self.assertAlmostEqual(summary["updates"][0]["lr"],.003)
+            self.assertAlmostEqual(summary["updates"][-1]["lr"],.0003)
+            self.assertAlmostEqual(summary["updates"][-1]["last_six_lr"],.00015)
+            restarted.state.pop("scale_progress")
+            direct, full = scale._train(model,cache,restarted,schedule,shapes,**kwargs)
+            self.assertAlmostEqual(summary["kl"],full[0]["kl"],places=7)
+            torch.testing.assert_close(result,direct,rtol=0,atol=0)
+
+    def test_iq_power_resume_and_smaller_retry_never_double_count(self):
+        with job_fixture() as (job,_), patch("builtins.print"):
+            model = NS(training=(np.zeros((500,1024)),),device=torch.device("cpu"),safe=False,refine_steps=8)
+            matrices = {3:[("v",NS(shape=(4,2)))]}
+            indices = list(reversed(range(500)))
+            seen = []
+            def collect(model,rows,matrices,**kw):
+                if len(seen)==125 and not model.safe:
+                    raise MemoryError("simulated")
+                seen.extend(rows)
+                return {"3.v":torch.tensor([sum(rows),len(rows)],dtype=torch.float32)}
+            def one(model,rows,matrices,**kw):
+                if kw["offset"]:
+                    raise KeyboardInterrupt
+                return collect(model,rows,matrices,**kw)
+            with patch.object(ref,"_projection_sums",side_effect=one), self.assertRaises(KeyboardInterrupt):
+                ref._iq_powers(model,indices,matrices,job,5)
+            restarted = resume.Job(job.key)
+            self.assertEqual(restarted.state["iq_progress"]["done"],125)
+            with patch.object(ref,"_projection_sums",side_effect=collect):
+                values = ref._iq_powers(model,indices,matrices,restarted,5)
+            self.assertTrue(model.safe)
+            self.assertEqual(seen,indices)
+            self.assertEqual(values["3.v"].tolist(),[sum(indices),500])
+            with self.assertRaisesRegex(ValueError,"schedule changed"):
+                ref._iq_powers(model,indices[::-1],matrices,restarted,5)
+            latest = resume.Job(job.key)
+            with patch.object(ref,"_projection_sums",side_effect=AssertionError):
+                restored = ref._iq_powers(model,indices,matrices,latest,5)
+            torch.testing.assert_close(restored,values,rtol=0,atol=0)
+
+    def test_iq_chunk_sums_match_full_forward(self):
+        with decoder() as (model,_):
+            matrices = {i:[("mlp.down_proj.weight",None)] for i in range(2)}
+            full = ref._projection_sums(model,[0,1,2,3],matrices)
+            a = ref._projection_sums(model,[0,1],matrices)
+            b = ref._projection_sums(model,[2,3],matrices)
+            self.assertIsNone(model.projection_observer)
+            for k in full:
+                torch.testing.assert_close(a[k]+b[k],full[k])
+
     def test_32_steps_ignore_plateau_and_keep_best_proposal(self):
         with job_fixture() as (job,_):
-            job.state.update(kl_recipe=mix.RECIPE, refine_steps=32, kl_calibration=metadata(32),
+            job.state.update(kl_recipe=mix.ACCUMULATED, refine_steps=32, kl_calibration=metadata(32),
                              scale_teacher={"signature":"test"})
             path = job.path("source.gguf")
             path.write_bytes(b"source")
@@ -156,7 +273,9 @@ class MixTests(TestCase):
                     split["by_group"] = dict(code=dict(positions=20, top1_matches=10, kl_divergence=coding))
                 return record,0.
             trials = [measured(.4,.4),measured(.3,.31),measured(.2,.5)]+[measured(.6,.6)]*6
+            rates = []
             def fit(job, source, dest, schedule, start, rate):
+                rates.append(rate)
                 raw = bytes([start])*6
                 dest.write_bytes(raw)
                 return [dict(tokens=512000,positions=32000,cache_hit=False)]*4, hashlib.sha256(raw).hexdigest()
@@ -181,4 +300,12 @@ class MixTests(TestCase):
             self.assertEqual(result["epochs"],1)
             self.assertEqual(result["inputs_per_step"],512000)
             self.assertEqual(result["kl_positions"],1024000)
+            self.assertEqual(result["recipe"], "refine-iq-v5")
+            self.assertEqual(result["updates_per_step"], 1)
+            self.assertEqual(result["optimizer_updates"], 32)
+            self.assertEqual(rates[:2], [.001, .0005])
+            self.assertEqual(result["iq_tokens_per_pass"], 512000)
+            self.assertEqual(result["iq_layer_limit"], 12)
+            self.assertEqual(result["iq_block_fraction"], .125)
+            self.assertEqual(result["initial_lr"], .001)
             self.assertTrue(result["passed"])

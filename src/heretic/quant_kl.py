@@ -354,6 +354,13 @@ class ModelKL:
     @torch.no_grad()
     def prepare_inputs(self, ids, pos, seg, scored=None, *, student=True):
         cfg = self.cfg
+        if getattr(self, "prompt_mix", False):
+            from .quant_refine_attention import inputs
+            ids = inputs(self, ids, pos, seg, scored)
+            cpu_ids = ids.cpu()
+            scale = torch.tensor(cfg.hidden_size**.5, dtype=self.dtype)
+            self.x = (self.head[cpu_ids]*scale).to(self.device) if student else None
+            return cpu_ids, scale
         if ids.shape[1] > cfg.sliding_window or cfg.num_kv_shared_layers:
             raise ValueError("Unsupported KL context")
         length = ids.shape[1]
@@ -520,7 +527,7 @@ class ModelKL:
 
         def apply(x, span):
             kwargs = dict(position_embeddings=tuple(a[span] for a in angles),
-                          attention_mask=self.mask[span], position_ids=self.pos[span],
+                          attention_mask=None if self.mask is None else self.mask[span], position_ids=self.pos[span],
                           shared_kv_states=KVSharingDict(None))
             if overrides:
                 return torch.func.functional_call(block, overrides, (x,), kwargs)

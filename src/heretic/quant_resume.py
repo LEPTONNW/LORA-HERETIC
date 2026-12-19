@@ -20,6 +20,7 @@ active = None
 FILES = ("lion0.bin", "lion1.bin", "a.part", "b.part", "stream0.bin", "stream1.bin", "options.bin", "encoder.json", "publish.part", "publish.partial.json")
 FILES += ("scale-teacher.bin", "scale0.bin", "scale1.bin", "codes.part", "residuals.bin")
 FILES += ("refine-grad0.bin", "refine-grad1.bin")
+FILES += ("iq-power0.bin", "iq-power1.bin")
 
 
 def _path(folder, name):
@@ -75,6 +76,14 @@ def report_point(tag, quality):
     values = metrics.get("kl_divergence"), metrics.get("top1_agreement_pct"), nmse
     if all(isinstance(v, (int, float)) and math.isfinite(v) for v in values):
         progress(report=dict(tag=str(tag), kl=values[0], top1=values[1], nmse=values[2]))
+
+
+def guard_point(row):
+    check = row.get("guard")
+    if check and os.environ.get("HERETIC_INK_PROGRESS") == "1":
+        progress(calibration=dict(step=row["global_step"],loss=row["kl"]),
+                 guard=dict(step=row["global_step"],kl=check["retained"]["kl"],
+                            accepted=check["accepted"]))
 
 
 def pending():
@@ -146,6 +155,11 @@ class Job:
                     for entry in rows[-64:]:
                         if isinstance(entry, dict) and entry.get("report_metrics"):
                             report_point(entry.get("tag", "GGUF"), entry)
+                if self.state.get("kl_calibration",{}).get("guard"):
+                    recent = self.state.get("scale_progress",{}).get("history") or (
+                        rows[-1].get("steps") if rows else [])
+                    if recent:
+                        guard_point(recent[-1])
         self.start = time.monotonic() - self.state["elapsed"]
 
     def path(self, name):

@@ -235,6 +235,28 @@ test('the calibration step stays separate from the labelled baseline and candida
   }
 })
 
+test('fixed-set rollback and calibration do not replace the benchmark point',()=>{
+  const ui=uiForTest(),bus=ui.telemetry
+  ui.tab=4;ui.tools.job={}
+  ui.tools.progress=new QuantProgress({quality:'refine'})
+  bus.quant({report:{tag:'baseline',kl:1.23,top1:67,nmse:.02}},now)
+  for(const accepted of [false,true]){
+    const data={calibration:{step:1,loss:.46},guard:{step:1,kl:.78,accepted}}
+    ui.tools.progress.observe('HERETIC-QUANT '+JSON.stringify(data),e=>bus.quant(e,now),now)
+    for(const language of languages){
+      ui.t=translator(language)
+      const rows=scopeRows(ui,142,8,now).map(txt)
+      assert.ok(rows.some(r=>r.includes(ui.t('scopeGuard')) && r.includes('0.78000') &&
+        r.includes(ui.t(accepted?'scopeKeep':'scopeRevert'))))
+      for(const w of [68,80,98,142,192])assert.ok(scopeRows(ui,w,8,now).map(txt).every(s=>width(s)===w))
+    }
+  }
+  assert.equal(bus.reports.length,1)
+  assert.equal(bus.comparison.tag,'baseline')
+  bus.resetJob()
+  assert.equal(bus.guard,null)
+})
+
 test('only report points feed sparklines, with no log duplicates and no cross-job history',()=>{
   const ui=uiForTest(),bus=ui.telemetry
   ui.tab=4;ui.tools.job={}

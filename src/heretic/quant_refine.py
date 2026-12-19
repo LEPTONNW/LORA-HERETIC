@@ -19,10 +19,12 @@ from .quant_codes import SPECS, expand, repack
 from .quant_guard import metrics_vector, score_vector
 from .quant_kl import ModelKL, STEPS
 from .quant_report import _Weights, quality_report, report_line
-from .quant_refine_mix import RECIPE as MIX_RECIPE, RECIPES as MIX_RECIPES, MODES
+from .quant_refine_mix import (RECIPE as MIX_RECIPE, RECIPES as MIX_RECIPES,
+                               ACCUMULATED, LION_PAIRS, UNIQUE, MODES, PER_STEP)
+from .quant_pipeline import recoverable, release
 from .quant_sampling import GIB, host_room
 from .quant_resume import progress
-from .quant_scale import LR, _apply, _packed, _train
+from .quant_scale import LR, _apply, _packed, _train, _refine_room
 from .quant_selection import _publish_bytes, comparable
 from .quant_teacher import TeacherCache
 
@@ -33,6 +35,9 @@ HALF = ROUND // 2
 PATIENCE = 2
 LAYERS = 6
 FRACTION = 16
+FULL_IQ_LAYERS = 12
+FULL_IQ_FRACTION = 8
+LEGACY_PAIRED_LR = .003
 # Keep the existing precision and sign bits even for mixed IQ/K layouts.
 VECTOR_KINDS = {kind for kind, (_, width) in SPECS.items() if width > 1}
 
@@ -90,11 +95,11 @@ def _code_safe(new, old, *, selection=True):
             and a["top1_matches"] >= b["top1_matches"])
 
 
-def _targets(quality):
+def _targets(quality, count=LAYERS):
     # Prefer places where the residual error increases, not just the deepest layers.
     errors = [layer["selection_hidden_state_nmse"] for layer in quality["layers"]]
     return sorted(range(len(errors)), key=lambda i: (
-        errors[i] - (errors[i-1] if i else 0.), errors[i]), reverse=True)[:LAYERS]
+        errors[i] - (errors[i-1] if i else 0.), errors[i]), reverse=True)[:count]
 
 
 @torch.no_grad()
@@ -110,8 +115,8 @@ def _choose(table, source, power):
 
 
 @torch.no_grad()
-def _adjust(block, reference, power):
-    """Decode neighbors only for the worst 1/16 of blocks in bounded row tiles."""
+def _adjust(block, reference, power, fraction=FRACTION):
+    """Decode neighbors only for the highest-error blocks in bounded row tiles."""
     kind = block.kind.name
     width = SPECS[kind][1]
     rows, cols = block.shape
@@ -128,7 +133,7 @@ def _adjust(block, reference, power):
         teacher = reference[start:start+len(data)].to(power.device).float()
         error = (part.decode().to(power.device) - teacher).square_().mul_(power)
         scores = error.reshape(-1, block.width).sum(1)
-        indices = scores.topk(max(1, scores.numel()//FRACTION)).indices
+        indices = scores.topk(max(1, scores.numel()//fraction)).indices
         cpu = indices.cpu().numpy()
         raw = data.reshape(-1, data.shape[-1])
         focus = replace(block, data=raw[cpu, None, :], shape=(len(cpu), block.width))
@@ -145,68 +150,157 @@ def _adjust(block, reference, power):
 
 
 @torch.no_grad()
-def _codes(model, path, output, indices, targets):
+def _projection_sums(model, indices, matrices, *, legacy=False, offset=0, total=None, step=None):
+    """One bounded forward pass. Keep sums private until every layer has succeeded."""
+    sums, samples = {}, {}
+
+    def observe(i, layer):
+        def capture(key):
+            def before(module, args):
+                x = args[0].detach().reshape(-1, args[0].shape[-1])
+                if legacy:  # Preserve the original two-window recipe exactly.
+                    sums[key] = x.float().square_().mean(0)
+                    return
+                energy = x.float().square_().sum(0)
+                if key in sums:
+                    sums[key].add_(energy)
+                else:
+                    sums[key] = energy
+                samples[key] = samples.get(key, 0) + len(x)
+            return before
+        for name, _ in matrices.get(i, ()):
+            layer.get_submodule(name.removesuffix(".weight")).register_forward_pre_hook(
+                capture(f"{i}.{name}"))
+
+    model.projection_observer = observe
+    try:
+        inputs = [torch.as_tensor(a[indices], device=model.device, dtype=torch.long) for a in model.training]
+        model.prepare_inputs(*inputs)
+        x, model.x = model.x, None
+        for i in range(max(matrices)+1):
+            if total is not None and (i == 0 or (i+1)%10 == 0 or i == max(matrices)):
+                disk_guard.check()
+                progress(phase="Refine", done=step-1, total=model.refine_steps,
+                         detail=f"IQ {offset+1}-{offset+len(indices)}/{total} · {i+1}/{max(matrices)+1}")
+            if model.safe:
+                x = model.layer(i, x, width=1)
+            else:
+                x = model.layer(i, x)
+        expected = {f"{i}.{name}" for i, group in matrices.items() for name, _ in group}
+        if sums.keys() != expected or (not legacy and any(samples[k] != inputs[0].numel() for k in expected)):
+            raise ValueError("Incomplete microbatch IQ statistics")
+        return {k: v.cpu() for k, v in sums.items()}
+    finally:
+        model.projection_observer = None
+        model.x = None
+
+
+def _iq_powers(model, indices, matrices, job, step):
+    """Resume a full IQ sweep with only per-channel sums, never a second logits cache."""
+    from safetensors.torch import load_file
+
+    from .quant_refine_attention import extent
+    size = getattr(model, "units_per_step", PER_STEP)
+    if len(indices) != size or len(set(indices)) != size:
+        raise ValueError("Expected one complete IQ calibration batch")
+    shapes = {f"{i}.{name}": block.shape[1] for i, group in matrices.items() for name, block in group}
+    key = [job.state["digest"], job.state["kl_calibration"]["sha256"], step, indices, shapes]
+    previous = job.state.get("iq_progress")
+    sums = {}
+    done = slot = 0
+    if previous:
+        done, slot = previous["done"], previous["slot"]
+        if previous["key"] != key or not 0 < done <= len(indices) or slot not in (0, 1):
+            raise ValueError("IQ calibration schedule changed")
+        path = disk_guard.payload(job, job.path(f"iq-power{slot}.bin"))
+        _check(path, previous["sha256"])
+        # Do not hold a mapping of the file when this slot is reused on Windows.
+        sums = {k: t.clone() for k, t in load_file(str(path), device="cpu").items()}
+        if sums.keys() != shapes.keys() or any(
+                t.shape != (shapes[k],) or t.dtype != torch.float32 or not torch.isfinite(t).all()
+                for k, t in sums.items()):
+            raise ValueError("Invalid IQ calibration statistics")
+
+    limit = 125
+    length = model.training[0].shape[1]
+    while done < len(indices):
+        disk_guard.check()
+        count = min(limit, len(indices)-done)
+        if model.device.type == "cuda":
+            # Budget hidden input, output and concatenation, masks, plus attention scratch.
+            gpu_window = length*(model.cfg.hidden_size*8 + length*4)
+            gpu_count = (_refine_room(model)-3*GIB)//gpu_window
+            # CPU lookup holds the gathered and scaled BF16 embeddings briefly.
+            cpu_count = (host_room(85 if model.safe else 90)-GIB//2)//(length*model.cfg.hidden_size*4)
+            count = min(count, max(1, min(gpu_count, cpu_count)))
+        count = extent(model,indices[done:],count)
+        print(f"Refine · IQ calibration · {done+1}-{done+count}/{len(indices)} windows", flush=True)
+        try:
+            part = _projection_sums(model, indices[done:done+count], matrices,
+                                    offset=done, total=len(indices), step=step)
+        except (MemoryError, RuntimeError) as exc:
+            if not recoverable(exc) or (model.safe and (count == 1 or
+                    (getattr(model, "prompt_mix", False) and model.refine_domains[indices[done]] == "long"))):
+                raise
+        else:
+            for k, value in part.items():
+                if k in sums:
+                    sums[k].add_(value)
+                else:
+                    sums[k] = value
+            done += count
+            slot = 1-slot
+            digest = disk_guard.save_tensors(job, job.path(f"iq-power{slot}.bin"), sums)
+            job.save(f"refine {step-1}/{model.refine_steps} · IQ {done}/{len(indices)}",
+                     iq_progress=dict(key=key, done=done, slot=slot, sha256=digest))
+            continue
+        release(model)
+        limit = max(1, count//2)
+        print(f"Refine · IQ · retry window {done+1} with up to {limit} windows", flush=True)
+    return sums
+
+
+@torch.no_grad()
+def _codes(model, path, output, indices, targets, *, job=None, step=None):
     """Collect channel power from training windows only. Write a private proposal."""
     import dense31 as d
 
-    powers, samples = {}, {}
-    def observe(i, layer):
-        if i not in targets:
-            return
-        def capture(name):
-            def before(module, args):
-                x = args[0].detach().reshape(-1, args[0].shape[-1])
-                if len(indices) == 2:  # Preserve the original one-pass IQ recipe.
-                    powers[name] = x.float().square_().mean(0)
-                    return
-                energy = x.float().square_().sum(0)
-                if name in powers:
-                    powers[name].add_(energy)
-                else:
-                    powers[name] = energy
-                samples[name] = samples.get(name, 0) + len(x)
-            return before
-        for name in NAMES.values():
-            if name in d.paths(i):
-                layer.get_submodule(name.removesuffix(".weight")).register_forward_pre_hook(capture(name))
-
-    model.projection_observer = observe
-    inputs = [torch.as_tensor(a[indices], device=model.device, dtype=torch.long) for a in model.training]
-    model.prepare_inputs(*inputs)
-    x = model.x
     matrices = {}
     for i, name, block in _packed(model.reader):
         if i in targets and block.kind.name in VECTOR_KINDS:
             matrices.setdefault(i, []).append((name, block))
+    full = job is not None
+    legacy = not full and len(indices) == 2
+    tokens = len(indices)*model.training[0].shape[1]
+    print(f"Refine · IQ · layers {sorted(matrices)} · {tokens:,} tokens", flush=True)
+    if not matrices:
+        sums = {}
+    elif full:
+        sums = _iq_powers(model, indices, matrices, job, step)
+    else:
+        sums = _projection_sums(model, indices, matrices, legacy=legacy)
     details = []
-    print(f"Refine · IQ · layers {sorted(matrices)}", flush=True)
     with path.open("rb") as source, output.open("w+b") as dest:
         while chunk := source.read(16 << 20):
             disk_guard.check()
             dest.write(chunk)
-        for i in range(max(matrices, default=-1)+1):
-            powers.clear()
-            samples.clear()
-            x = model.layer(i, x)
-            for name, block in matrices.get(i, ()):
+        for i, group in matrices.items():
+            for name, block in group:
                 key = d.paths(i)[name]
                 tensor = model.reader.tensors[model.reader.names[key]]
-                if name not in powers:
-                    raise ValueError(f"Missing input statistics: {key}")
-                if len(indices) != 2:
-                    if samples[name] != inputs[0].numel():
-                        raise ValueError(f"Incomplete microbatch IQ statistics: {key}")
-                    powers[name].div_(samples[name])
+                power = sums.pop(f"{i}.{name}").to(model.device)
+                if not legacy:
+                    power.div_(tokens)
                 teacher = (model.reader.mapped(key) if isinstance(model.reader, _PagedWeights)
                            else d.read(key, "cpu"))
                 dest.seek(int(tensor.data_offset))
-                for start, data, changed, examined in _adjust(block, teacher, powers[name]):
+                fraction = FULL_IQ_FRACTION if full else FRACTION
+                for start, data, changed, examined in _adjust(block, teacher, power, fraction):
                     dest.write(memoryview(data).cast("B"))
                 del teacher
                 details.append(dict(layer=i, matrix=name, changed=changed, examined=examined,
-                                    windows=len(indices), tokens=inputs[0].numel()))
-            if i in matrices:
-                print(f"Refine · IQ · {i+1}/60 · {sum(r['changed'] for r in details):,} codes", flush=True)
+                                    windows=len(indices), tokens=tokens))
+            print(f"Refine · IQ · {i+1}/60 · {sum(r['changed'] for r in details):,} codes", flush=True)
         dest.flush()
         os.fsync(dest.fileno())
     model.projection_observer = None
@@ -271,6 +365,10 @@ def _model(path, job, schedule):
                     schedule.get("chat_positions"), defer_teacher=True, adaptive=True)
     model.refine_domains = schedule.get("domains")
     model.refine_steps = job.state.get("refine_steps", STEPS)
+    if "guard_sha256" in schedule:
+        from .quant_refine_attention import bind
+        bind(model)
+        model.units_per_step = len(schedule["batches"][0])
     return model
 
 
@@ -283,10 +381,19 @@ def _proposal(job, parent, schedule, start, quality):
         indices = schedule["batches"][start]
         sample = schedule["iq_batches"][start] if "iq_batches" in schedule else [indices[0], indices[-1]]
         model = _model(parent, job, schedule)
-        details = _codes(model, parent, path, sample, _targets(quality))
+        if "updates_per_step" in schedule:
+            if sample != indices:
+                raise ValueError("IQ calibration must cover the full refinement step")
+            eligible = {i for i, _, block in _packed(model.reader) if block.kind.name in VECTOR_KINDS}
+            order = _targets(quality, len(quality["layers"]))
+            targets = [i for i in order if i in eligible][:FULL_IQ_LAYERS]
+            details = _codes(model, parent, path, sample, targets, job=job, step=start+1)
+        else:
+            details = _codes(model, parent, path, sample, _targets(quality))
         del model
         with path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
+        job.state.pop("iq_progress", None)
         job.save(code_digest=digest, code_stats=details, code_seconds=time.monotonic()-before)
     return path
 
@@ -323,11 +430,11 @@ def _compatible(base, quality):
         raise ValueError("Refinement validation set changed")
 
 
-def _policy(records):
+def _policy(records, initial_lr=LR):
     """Lower LR on a plateau. Only complete scale + code rounds consume patience."""
     rounds = [any(r["accepted"] for r in records[i:i+2]) for i in range(0, len(records)-1, 2)]
     plateau = len(rounds) >= PATIENCE and not any(rounds[-PATIENCE:])
-    rate = LR * .75**len(rounds) * .5**rounds.count(False)
+    rate = initial_lr * .75**len(rounds) * .5**rounds.count(False)
     return plateau, rate * (.5 if len(records)%2 else 1.)
 
 
@@ -337,9 +444,13 @@ def refine(job, prior, tmp):
     from .quantization import resolve_model
 
     state = job.state
-    expanded = state.get("kl_recipe") in MIX_RECIPES
-    unique = state.get("kl_recipe") == MIX_RECIPE
-    recipe = "refine-iq-v3" if unique else (EXPANDED if expanded else RECIPE)
+    mix = state.get("kl_recipe")
+    expanded = mix in MIX_RECIPES
+    full_iq = mix in (LION_PAIRS, ACCUMULATED, MIX_RECIPE)
+    initial_lr = LEGACY_PAIRED_LR if mix == LION_PAIRS else LR
+    unique = full_iq or mix == UNIQUE
+    recipe = {UNIQUE: "refine-iq-v3", LION_PAIRS: "refine-iq-v4", ACCUMULATED: "refine-iq-v5",
+              MIX_RECIPE: "refine-iq-v6"}.get(mix, EXPANDED if expanded else RECIPE)
     total = state["refine_steps"] if expanded else STEPS
     if expanded and total not in MODES.values():
         raise ValueError("Invalid refinement length")
@@ -353,6 +464,9 @@ def refine(job, prior, tmp):
     if result["plan"] != prior["plan"] or not math.isclose(result["actual_bpw"], prior["actual_bpw"]):
         raise ValueError("Recorded GGUF layout or BPW differs from source")
     schedule = kl_schedule(state["kl_calibration"], total)
+    if mix == MIX_RECIPE:
+        from . import quant_refine_guard as guard
+        guard.validate(job)
     if expanded:
         if state["kl_calibration"]["recipe"] != state["kl_recipe"]:
             raise ValueError("Refinement data recipe differs from the checkpoint")
@@ -360,6 +474,10 @@ def refine(job, prior, tmp):
         tokens = state["kl_calibration"]["tokens"]
         print(f"Refine · {total//ROUND} rounds · {total} steps · "
               f"{tokens:,} distinct-window tokens × {epochs} epoch(s) · {tokens*epochs:,} inputs", flush=True)
+        if full_iq:
+            print(f"Refine · Lion ×{schedule['updates_per_step']}/step · initial LR {initial_lr:g} · "
+                  f"IQ {tokens*epochs//total:,} tokens · "
+                  f"up to {FULL_IQ_LAYERS} layers · top {100/FULL_IQ_FRACTION:g}% blocks", flush=True)
     reference = {} if host_room() >= 10*GIB else None
     if "refine_initial" not in state:
         print("Refine · ARA BF16 · baseline", flush=True)
@@ -375,7 +493,7 @@ def refine(job, prior, tmp):
         _check(parent, state["digest"])
     progress(phase="Prep", done=1, total=1)
     while len(history)*HALF < total:
-        plateau, rate = _policy(history)
+        plateau, rate = _policy(history, initial_lr)
         if plateau and not expanded:
             break
         start = len(history)*HALF
@@ -390,9 +508,20 @@ def refine(job, prior, tmp):
             # in the opposite slot so it remains available for explicit save.
             slot = "b" if slot == "a" else "a"
         scratch = job.path(slot+".part")
+        iq_guard = None
         with _vram_phase("KL"):
             source = _proposal(job, parent, schedule, start, incumbent) if discrete else parent
+            if mix == MIX_RECIPE:
+                job.guard_before = guard.baseline(job,parent,state["digest"])
+                if discrete:
+                    candidate = guard.baseline(job,source,state["code_digest"],label="IQ")
+                    iq_guard = guard.decision(job.guard_before,candidate,f"IQ {start+1}/{total}")
+                    job.guard_before = iq_guard["retained"]
+                    if not iq_guard["accepted"]:
+                        source = parent
             steps, digest = _fit(job, source, scratch, schedule, start, rate)
+            if mix == MIX_RECIPE:
+                state["refine_guard_scores"][digest] = steps[-1]["guard"]["retained"]
         quality, seconds = _measure(scratch, tag, reference)
         _compatible(baseline, quality)
         rank = _rank(quality)
@@ -407,6 +536,8 @@ def refine(job, prior, tmp):
         history.append(dict(tag=tag, accepted=accepted, selection=rank, steps=steps,
                             validation_seconds=seconds, codes=state.get("code_stats", []),
                             code_seconds=state.get("code_seconds", 0)))
+        if iq_guard is not None:
+            history[-1]["iq_guard"] = iq_guard
         if "benchmark" in quality:
             history[-1].update(selection_metrics=quality["selection"]["metrics"],
                                report_metrics=quality["metrics"],
@@ -474,8 +605,17 @@ def refine(job, prior, tmp):
                       processed_train_tokens=report["tokens"], calibration_recipe=info["recipe"],
                       kl_positions=sum(s["positions"] for r in history for s in r["steps"]),
                       windows=info["windows"], languages=info["languages"], tasks=info["tasks"],
-                      sources=info["sources"], iq_windows=16, last_six_lr_multiplier=.5,
-                      code_weight=.25, report_code_guard=_code_safe(best, baseline, selection=False))
+                      sources=info["sources"], iq_windows=len(schedule["iq_batches"][HALF]), last_six_lr_multiplier=.5,
+                      code_weight=(info["group_tokens"]["code"]/(tokens//total) if "group_tokens" in info else .25),
+                      report_code_guard=_code_safe(best, baseline, selection=False))
+        if "guard" in info:
+            report.update(step_guard=info["guard"],group_tokens_per_step=info["group_tokens"],
+                          retained_updates=sum(s["guard"]["accepted"] for row in history for s in row["steps"]))
+        if full_iq:
+            report.update(iq_tokens_per_pass=report["iq_windows"]*info["tokens_per_window"],
+                          iq_layer_limit=FULL_IQ_LAYERS, iq_block_fraction=1/FULL_IQ_FRACTION,
+                          updates_per_step=schedule["updates_per_step"], initial_lr=initial_lr,
+                          optimizer_updates=report["steps"]*schedule["updates_per_step"])
         if unique:
             report["source_sha256"] = info["source_sha256"]
         if report["tokens"] != info["tokens"] * report["epochs"]:

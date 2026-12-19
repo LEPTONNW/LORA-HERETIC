@@ -548,9 +548,13 @@ def prepare(job, folder, mode):
     if "kl" in stages and mode != "high":
         raise ValueError("Full KL calibration requires High Quality.")
     if refining:
-        data, info = quant_refine_mix.build(
+        prepared = quant_refine_mix.build(
             folder, ROOT/"cache"/"gsq-plus", job.state["identity"]["tokenizer"],
             steps=job.state["refine_steps"], recipe=job.state["kl_recipe"])
+        if job.state["kl_recipe"] == quant_refine_mix.RECIPE:
+            data, info, job.refine_guard = prepared
+        else:
+            data, info = prepared
     elif recipes == {LARGE}:
         data, info = build(folder, mode, cache=ROOT/"cache"/"gsq-plus", recipe=LARGE)
         if info.get("tokenizer") != job.state["identity"]["tokenizer"]:

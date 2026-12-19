@@ -198,14 +198,17 @@ def _domain_weights(labels):
     return [len(labels)*targets[k]/counts[k] for k in labels]
 
 
-def train_step(model, indices, teacher, params, rows, *, refine_step=None, accumulation=None):
+def train_step(model, indices, teacher, params, rows, *, refine_step=None, accumulation=None, log_span=None):
+    from .quant_refine_attention import extent, LONG_UNITS
     # Budget for all saved decoder inputs, not just the currently loaded layer.
     per_window = (model.cfg.num_hidden_layers * model.cfg.hidden_size *
                   model.training[0].shape[1] * torch.empty((), dtype=model.dtype).element_size())
     reserve = sum(p.numel()*p.element_size() for layer in params.values() for p in layer.values())
     available = host_room(85 if model.safe else 90) - 2*reserve - GIB
     spill = getattr(model, "spill_file", None)
-    model.spill_path = spill if spill and available < min(len(indices), 4)*per_window else None
+    aligned = getattr(model, "prompt_mix", False)
+    minimum = LONG_UNITS if aligned else 4
+    model.spill_path = spill if spill and available < min(len(indices), minimum)*per_window else None
     chunk = min(len(indices), max(1, available // per_window))
     if model.spill_path:
         chunk = min(len(indices), 1 if model.safe else 4)
@@ -221,14 +224,19 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None, accum
     else:
         offset, full_count = 0, len(indices)
         weights = _domain_weights(labels) if labels else None
+    log_offset, log_count = log_span or (offset, full_count)
     domain_sum = Counter()
     chunk_limit = chunk
     while start < len(indices):
         if refine_step is not None:
             chunk, width, prefetch = _refine_plan(model, min(chunk_limit, len(indices)-start), backward=True)
+        if aligned:
+            chunk = extent(model, indices[start:], max(1,chunk//2))
+            if labels[start] == "long":
+                prefetch, width = False, 1
         stop = min(len(indices), start+chunk)
         logs = None if refine_step is None else tuple(
-            _layer_log(refine_step, phase, offset+start, offset+stop, full_count, getattr(model, "refine_steps", STEPS))
+            _layer_log(refine_step, phase, log_offset+start, log_offset+stop, log_count, getattr(model, "refine_steps", STEPS))
             for phase in ("FWD", "BWD"))
         observed = []
         options = dict(weights=weights[start:stop], observed=observed) if labels else {}
@@ -236,7 +244,9 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None, accum
             loss, partial = gradients(model, indices[start:stop], teacher[start*rows:stop*rows],
                                       params, prefetch=prefetch, width=width, logs=logs, **options)
         except (MemoryError, RuntimeError) as exc:
-            if not recoverable(exc) or (not prefetch and width == 1 and chunk == 1 and (not spill or model.spill_path)):
+            terminal = (model.safe if aligned and labels[start]=="long" else
+                        not prefetch and width == 1 and chunk == 1)
+            if not recoverable(exc) or (terminal and (not spill or model.spill_path)):
                 raise
         else:
             # Every window has LEN/stride scored positions, even in chat mode.
@@ -326,6 +336,7 @@ def _restore(job, shapes, signature):
 
 def _build_reference(model, cache, indices, step, base=0, full_count=None):
     """Only commit successful pieces, in schedule order, to the original cache slot."""
+    from .quant_refine_attention import extent
     write = cache.writer(indices, pieces=True)
     if write is None:
         raise ValueError("Unknown BF16 reference batch")
@@ -333,6 +344,12 @@ def _build_reference(model, cache, indices, step, base=0, full_count=None):
     try:
         while offset < len(indices):
             chunk, width, prefetch = _refine_plan(model, min(limit, len(indices)-offset))
+            long = False
+            if getattr(model,"prompt_mix",False):
+                chunk = extent(model,indices[offset:],max(1,chunk//2))
+                long = model.refine_domains[indices[offset]] == "long"
+                if long:
+                    prefetch, width = False, 1
             stop = offset+chunk
             report = _layer_log(step, "BF16", base+offset, base+stop, full_count or len(indices),
                                 getattr(model, "refine_steps", STEPS))
@@ -341,7 +358,7 @@ def _build_reference(model, cache, indices, step, base=0, full_count=None):
                 logits = model.teacher_logits(indices[offset:stop], prefetch=prefetch,
                                               width=width, notify=report)
             except (MemoryError, RuntimeError) as exc:
-                if not recoverable(exc) or (not prefetch and chunk == 1):
+                if not recoverable(exc) or (model.safe if long else not prefetch and chunk == 1):
                     raise
             else:
                 write(logits)
@@ -355,6 +372,17 @@ def _build_reference(model, cache, indices, step, base=0, full_count=None):
             print(f"Refine · BF16 · retry window {offset+1} with up to {limit} windows", flush=True)
     finally:
         model.source_head = None
+
+
+def _teacher_span(model, cache, batch, step, start, count):
+    teacher = cache.read(batch)
+    if teacher is not None:
+        return teacher, True
+    _build_reference(model, cache, batch, step, start, count)
+    teacher = cache.read(batch)
+    if teacher is None:
+        raise ValueError("Failed to verify rolling BF16 reference")
+    return teacher, False
 
 
 def _accumulate(model, cache, job, params, indices, step, signature, span):
@@ -386,20 +414,15 @@ def _accumulate(model, cache, job, params, indices, step, signature, span):
         model.safe |= any(p["retries"] for p in parts)
 
     labels = [model.refine_domains[i] for i in indices]
-    weights = _domain_weights(labels)
+    # Aligned prompts already carry the benchmark proportions in their positions.
+    weights = [1.]*len(labels) if getattr(model,"prompt_mix",False) else _domain_weights(labels)
     for start in range(len(parts)*span, len(indices), span):
         disk_guard.check()
         begin = time.monotonic()
         batch = indices[start:start+span]
         print(f"Refine · step {step}/{model.refine_steps} · windows {start+1}-{start+len(batch)}/{len(indices)}",
               flush=True)
-        teacher = cache.read(batch)
-        hit = teacher is not None
-        if not hit:
-            _build_reference(model, cache, batch, step, start, len(indices))
-            teacher = cache.read(batch)
-            if teacher is None:
-                raise ValueError("Failed to verify rolling BF16 reference")
+        teacher, hit = _teacher_span(model, cache, batch, step, start, len(indices))
         part = train_step(model, batch, teacher, params, cache.rows, refine_step=step,
                           accumulation=(start, len(indices), weights[start:start+span]))
         del teacher
@@ -456,12 +479,97 @@ def _joint_step(model, cache, indices, params, step, span):
                 cache_hits=hits), hits == len(parts)
 
 
+def _step_summary(parts, index, step, length, rows):
+    """Report one weighted mean of pre-update losses, not a held-out evaluation."""
+    updates = [u for part in parts for u in part["updates"]]
+    n = sum(u["windows"] for u in updates)
+    counts = sum((Counter(u["domain_windows"]) for u in updates), Counter())
+    if sum(counts.values()) != n:
+        raise ValueError("Incomplete refinement domain statistics")
+    by_topic = {k: math.fsum(u["domain_kl"].get(k, 0)*u["domain_windows"].get(k, 0)
+                             for u in updates)/count for k, count in counts.items()}
+    hits = sum(p["cache_hit"] for p in parts)
+    return dict(step=index+1, global_step=step, updates=updates, update_count=len(updates),
+                lr=updates[0]["lr"], last_six_lr=updates[0]["lr"]*.5,
+                kl_scope="calibration_pre_update_mean", tokens=n*length, positions=n*rows,
+                kl=math.fsum(u["kl"]*u["windows"] for u in updates)/n,
+                domain_windows=dict(counts), domain_kl=by_topic, partial_batches=len(parts),
+                retries=sum(p["retries"] for p in parts), cache_hits=hits, cache_hit=hits==len(parts),
+                seconds=round(math.fsum(p["seconds"] for p in parts), 3))
+
+
+def _train_updates(model, cache, job, schedule, shapes, segment, signature):
+    """Two independent Lion updates per teacher extent. Commit moments and gains together."""
+    from . import disk_guard
+    from .quant_resume import progress
+
+    start, count, rate = segment
+    span, updates = schedule["cache_windows"], schedule["updates_per_step"]
+    batches = schedule["batches"][start:start+count]
+    extents = updates//2
+    if (span < 2 or updates < 2 or updates % 2 or count*extents > STEPS or len(batches) != count
+            or any(len(b) != span*extents for b in batches)):
+        raise ValueError("Invalid refinement update schedule")
+    signature = [*signature, "lion-pairs-v1", span, updates]
+    params, moments, saved = _restore(job, shapes, signature)
+    if len(saved) > count*extents or any(len(p["updates"]) != 2 for p in saved):
+        raise ValueError("Invalid refinement update checkpoint")
+    model.safe = any(p["retries"] for p in saved)
+    model.adaptive = True
+    steps = model.refine_steps
+    history = []
+    for index, indices in enumerate(batches):
+        step = start+index+1
+        weights = _domain_weights([model.refine_domains[i] for i in indices])
+        for slot in range(extents):
+            ordinal = index*extents+slot
+            if ordinal < len(saved):
+                continue
+            disk_guard.check()
+            begin = time.monotonic()
+            base = slot*span
+            teacher, hit = _teacher_span(model, cache, indices[base:base+span], step, base, len(indices))
+            pair = []
+            for half, (lo, hi) in enumerate(((0, span//2), (span//2, span))):
+                pos, end = base+lo, base+hi
+                number = 2*ordinal+half
+                lr = rate * (1 - .9*number/(count*updates-1))
+                print(f"Refine · step {step}/{steps} · Lion {2*slot+half+1}/{updates} · "
+                      f"windows {pos+1}-{end}/{len(indices)} · LR {lr:.7f}", flush=True)
+                # Reset accumulation for each update. Only the log offset is step-wide.
+                part = train_step(model, indices[pos:end], teacher[lo*cache.rows:hi*cache.rows],
+                                  params, cache.rows, refine_step=step,
+                                  accumulation=(0, hi-lo, weights[pos:end]), log_span=(pos, len(indices)))
+                for i in params:
+                    late = i >= model.cfg.num_hidden_layers-6
+                    lion_step(params[i], moments[i], lr*.5 if late else lr)
+                pair.append(dict(part, lr=lr, last_six_lr=lr*.5, windows=hi-lo))
+            del teacher
+            saved.append(dict(step=ordinal+1, global_step=step, updates=pair, cache_hit=hit,
+                              retries=sum(p["retries"] for p in pair), seconds=time.monotonic()-begin))
+            stage = (f"refine {step}/{steps}" if slot+1 == extents else
+                     f"refine {step-1}/{steps} · {base+span}/{len(indices)}")
+            _checkpoint(job, params, moments, saved, signature, stage)
+        stats = _step_summary(saved[index*extents:(index+1)*extents], index, step,
+                              model.training[0].shape[1], cache.rows)
+        history.append(stats)
+        progress(phase="Refine", done=step, total=steps)
+        print(f"GGUF · scale KL {step}/{steps} · calibration loss (pre-update) "
+              f"{stats['kl']:.6f} nats · mean of {updates} updates · "
+              f"{stats['positions']:,} positions / {stats['tokens']:,} tokens · {stats['seconds']:.1f}s",
+              flush=True)
+    return params, history
+
+
 def _train(model, cache, job, schedule, shapes, *, segment=None):
     steps = job.state.get("refine_steps", STEPS) if segment else STEPS
     start_step, count, rate = segment or (0, STEPS, LR)
     signature = [job.state["digest"], cache.signature, rate, count]
     if segment:
         signature.extend([start_step, job.state.get("code_digest")])
+        # Only the older paired optimizer updates before the whole step is read.
+        if schedule.get("updates_per_step", 1) > 1:
+            return _train_updates(model, cache, job, schedule, shapes, segment, signature)
     params, moments, history = _restore(job, shapes, signature)
     model.safe = any(row["retries"] for row in history)
     model.adaptive = True
@@ -507,6 +615,22 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
             lion_step(params[i], moments[i], lr*.5 if late else lr)
         if getattr(model, "refine_domains", None):
             stats.update(last_six_lr=lr*.5)
+        if segment and schedule.get("updates_per_step") == 1:
+            stats["update_count"] = 1
+        if segment and "guard_sha256" in schedule:
+            from . import quant_refine_guard as guard
+            label = f"step {start_step+index+1}/{steps}"
+            before = history[-1]["guard"]["retained"] if history else job.guard_before
+            if schedule["guard_sha256"] != job.state["kl_calibration"]["guard"]["sha256"]:
+                raise ValueError("Fixed validation signature changed")
+            proposed = guard.measure(job,model.reader,params,label)
+            stats["guard"] = guard.decision(before,proposed,label)
+            if not stats["guard"]["accepted"]:
+                # The last sealed slot contains both scale gains and Lion momentum.
+                # Before step one, _restore initializes identity gains and zero momentum.
+                del params, moments
+                params, moments, _ = _restore(job,shapes,signature)
+            stats["seconds"] = round(time.monotonic()-start,3)
         # step stays segment-local for checkpoint compatibility. This is the
         # objective before the Lion update, not a score of the repacked file.
         stats.update(step=index+1, global_step=start_step+index+1,
@@ -519,7 +643,8 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
             _checkpoint(job, params, moments, history, signature)
         else:
             _checkpoint(job, params, moments, history, signature, stage)
-            from .quant_resume import progress
+            from .quant_resume import guard_point, progress
+            guard_point(stats)
             progress(phase="Refine", done=start_step+index+1, total=steps)
         print(f"GGUF · scale KL {start_step+index+1}/{steps} · calibration loss (pre-update) "
               f"{stats['kl']:.6f} nats · {stats['positions']:,} positions / {stats['tokens']:,} tokens · "

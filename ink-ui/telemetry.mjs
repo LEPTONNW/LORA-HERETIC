@@ -13,6 +13,7 @@ export class Telemetry {
   packets = []
   mode = 0
   loss = null
+  guard = null
   comparison = null
   reports = []
   savedAt = -Infinity
@@ -43,6 +44,7 @@ export class Telemetry {
 
   resetJob(){
     this.loss=null
+    this.guard=null
     this.comparison=null
     this.reports=[]
     this.savedAt=this.pressureAt=-Infinity
@@ -60,7 +62,9 @@ export class Telemetry {
       this.pulse('save',at)
     }
     if(event.phase || event.status || event.layer)this.pulse('progress',at)
-    const {calibration,report}=event
+    const {calibration,report,guard}=event
+    if(guard && finite(guard.kl) && guard.kl>=0 && Number.isInteger(guard.step)
+       && typeof guard.accepted==='boolean')this.guard={...guard}
     if(calibration && finite(calibration.loss) && Number.isInteger(calibration.step))
       this.loss={...calibration}
     if(report && typeof report.tag==='string' && /^[\w.+-]{1,48}$/.test(report.tag)

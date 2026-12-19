@@ -240,6 +240,39 @@ class RefineTests(TestCase):
             self.assertEqual(parent.stat().st_size,dest.stat().st_size)
             self.assertEqual(hashlib.sha256(parent.read_bytes()).digest(),digest)
 
+    def test_new_iq_proposal_uses_complete_batch_and_top_eighth(self):
+        case = fixtures.CodeTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        block = case.packed("IQ2_S",(128,512))
+        teacher = codes.expand(block,torch.device("cpu"))[:,1].reshape(*block.shape)
+        with job_fixture() as (job,_), decoder() as (model,_), patch("builtins.print"):
+            model.refine_steps = 8
+            model.training = tuple(np.tile(a,(125,1)) for a in model.training)
+            name = "mlp.down_proj.weight"
+            key = "model.layers.1."+name
+            model.reader.tensors[key].data_offset=6
+            parent = job.path("parent")
+            parent.write_bytes(b"header"+block.data.tobytes()+b"trailer")
+            original = parent.read_bytes()
+            d = sys.modules["dense31"]
+            read = d.read
+            rows = list(range(500))
+            schedule = dict(batches=[rows]*8, iq_batches=[rows]*8, updates_per_step=1)
+            quality_data = dict(layers=[dict(selection_hidden_state_nmse=x) for x in (.1,.4)])
+            with (patch.object(d,"read",side_effect=lambda k,*a:teacher if k==key else read(k)),
+                  patch.object(ref,"_model",return_value=model),
+                  patch.object(ref,"_packed",side_effect=lambda reader:iter([(1,name,block)]))):
+                dest = ref._proposal(job,parent,schedule,4,quality_data)
+                self.assertEqual(ref._proposal(job,parent,schedule,4,quality_data),dest)
+            self.assertEqual(parent.read_bytes(),original)
+            self.assertEqual(dest.stat().st_size,len(original))
+            self.assertNotIn("iq_progress",job.state)
+            row, = job.state["code_stats"]
+            self.assertEqual((row["windows"],row["tokens"]),(500,8000))
+            self.assertEqual(row["examined"],128*512//8//8)
+            self.assertGreater(row["changed"],0)
+
     def test_legacy_iq2_requires_exact_plan(self):
         import ast
         from collections import Counter

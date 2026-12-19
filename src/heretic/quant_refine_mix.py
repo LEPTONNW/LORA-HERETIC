@@ -11,8 +11,11 @@ from collections import Counter
 
 MODES = {"refine": 8, "refine16": 16, "refine24": 24, "refine32": 32}
 REPEATED = "refine-stack-4m-v1"
-RECIPE = "refine-stack-unique-v2"
-RECIPES = (REPEATED, RECIPE)
+UNIQUE = "refine-stack-unique-v2"
+LION_PAIRS = "refine-stack-unique-v3"
+ACCUMULATED = "refine-stack-unique-v4"
+RECIPE = "refine-prompt-mix-v5"
+RECIPES = (REPEATED, UNIQUE, LION_PAIRS, ACCUMULATED, RECIPE)
 WINDOWS, LENGTH, STRIDE = 4000, 1024, 16
 PER_STEP = WINDOWS // 8
 ROWS = LENGTH // STRIDE
@@ -21,7 +24,10 @@ ROWS = LENGTH // STRIDE
 def window_count(steps, recipe):
     if steps not in MODES.values() or recipe not in RECIPES:
         raise ValueError("Invalid refinement length or recipe")
-    return steps*PER_STEP if recipe == RECIPE else WINDOWS
+    if recipe == RECIPE:
+        from .quant_refine_data import UNITS
+        return steps*UNITS
+    return WINDOWS if recipe == REPEATED else steps*PER_STEP
 
 
 def _functions(text):
@@ -98,6 +104,9 @@ def _task_window(tok, row, label, preferred):
 
 
 def build(folder, cache, tokenizer_id, *, steps=8, recipe=RECIPE):
+    if recipe == RECIPE:
+        from .quant_refine_data import build as prompts
+        return prompts(folder, cache, tokenizer_id, steps)
     import numpy as np
     from . import quant_calibration as cal
     from .quant_plus_mix import collect_mix
@@ -108,7 +117,7 @@ def build(folder, cache, tokenizer_id, *, steps=8, recipe=RECIPE):
     cache.mkdir(parents=True, exist_ok=True)
     windows = window_count(steps, recipe)
     ids, tok, order, _, sources, topics, counts = collect_mix(
-        folder, cache, tokenizer_id, windows, "Refine · calibration", unique_refine=recipe == RECIPE)
+        folder, cache, tokenizer_id, windows, "Refine · calibration", unique_refine=recipe != REPEATED)
     if ids.shape != (windows, LENGTH) or len(order) != windows:
         raise ValueError("Incomplete refinement calibration")
     raw_digest = hashlib.sha256(memoryview(ids).cast("B")).hexdigest()
@@ -145,18 +154,21 @@ def build(folder, cache, tokenizer_id, *, steps=8, recipe=RECIPE):
                 tasks=dict(tasks), web_tokens=sum(counts[k] for k in cal.WEB)*LENGTH,
                 stack_tokens=topics["code"]*LENGTH, local_tokens=0,
                 fineweb2_tokens=sum(counts[k] for k in ("kor_Hang", "jpn_Jpan", "cmn_Hani"))*LENGTH)
-    if recipe == RECIPE:
+    if recipe != REPEATED:
         info.update(source_sha256=raw_digest, distinct_windows=windows)
     print(f"Refine · calibration · {ids.size:,} tokens · {dict(tasks)}", flush=True)
     return data, info
 
 
 def schedule(info, steps):
+    if info["recipe"] == RECIPE:
+        from .quant_refine_data import schedule as prompts
+        return prompts(info, steps)
     from .quant_plus_mix import schedule as mix_order
     from .quant_sources import CODE
 
     windows = window_count(steps, info["recipe"])
-    epochs = 1 if info["recipe"] == RECIPE else steps//8
+    epochs = steps//8 if info["recipe"] == REPEATED else 1
     order = mix_order(windows)
     domains = ["code" if label in CODE else label for label in order]
     if (info["tokens"] != windows * LENGTH
@@ -178,6 +190,13 @@ def schedule(info, steps):
         batches.extend(permutation[i:i+PER_STEP] for i in range(0, windows, PER_STEP))
     if len(batches) != steps or Counter(i for batch in batches for i in batch) != dict.fromkeys(range(windows), epochs):
         raise ValueError("Incomplete refinement window coverage")
+    if info["recipe"] in (LION_PAIRS, ACCUMULATED):
+        # Keep the full IQ sweep in both modes. A v3 resume must reproduce
+        # the original schedule byte for byte for the teacher cache signature.
+        paired = info["recipe"] == LION_PAIRS
+        return dict(version=7 if paired else 8, sha256=info["sha256"], batches=batches, domains=domains,
+                    iq_batches=batches, position_stride=STRIDE, rolling=True, epochs=epochs,
+                    cache_windows=125, updates_per_step=8 if paired else 1)
     iq = []
     for step, batch in enumerate(batches):
         groups = {name: [i for i in batch if order[i] == name] for name in dict.fromkeys(order)}
@@ -189,6 +208,6 @@ def schedule(info, steps):
         if len(set(sample)) != 16:
             raise ValueError("Incomplete IQ adjustment sample")
         iq.append(sample)
-    return dict(version=6 if info["recipe"] == RECIPE else 5, sha256=info["sha256"],
+    return dict(version=6 if info["recipe"] == UNIQUE else 5, sha256=info["sha256"],
                 batches=batches, domains=domains, iq_batches=iq, position_stride=STRIDE,
                 rolling=True, epochs=epochs, cache_windows=125)

@@ -570,14 +570,14 @@ class ModelKL:
             del out, v
         return previous
 
-    def _forward(self, choice, incoming=None):
+    def _forward(self, choice, incoming=None, resident=0):
         self._choice = choice
         gates = torch.as_tensor(choice, dtype=torch.float32, device=self.device)
         x = self.x
         for i in range(self.first, self.cfg.num_hidden_layers):
             progress(layer=["FWD", i+1-self.first, self.cfg.num_hidden_layers-self.first])
             if incoming is not None:
-                incoming[i] = x.cpu()
+                incoming[i] = x if i-self.first < resident else x.cpu()
             x = self.layer(i, x, gates)
         return x, gates
 
@@ -589,8 +589,20 @@ class ModelKL:
 
     @torch.no_grad()
     def __call__(self, choice):
+        from .quant_pipeline import resident_layers, release
+        resident = resident_layers(self)
+        if resident:
+            try:
+                return self._differentiate(choice, resident)
+            except torch.cuda.OutOfMemoryError:
+                pass
+            release(self)
+            print("RCO · CUDA OOM · retry with host history", flush=True)
+        return self._differentiate(choice, 0)
+
+    def _differentiate(self, choice, resident):
         incoming = {}
-        x, gates = self._forward(choice, incoming)
+        x, gates = self._forward(choice, incoming, resident)
         value, seed = kl_adjoint(self.norm(x[self.used]), self.head, self.cap, self.ref)
         with torch.enable_grad():
             hidden = x.detach().requires_grad_(True)

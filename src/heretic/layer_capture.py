@@ -10,32 +10,61 @@ import torch
 from transformers.cache_utils import KVSharingDict
 from transformers.masking_utils import create_masks_for_generate
 
-from .layer_cache import is_oom
+from .layer_cache import MIB, is_oom
+from .memory_tiers import try_buffer
 from .system import empty_cache
 from .tui_bridge import send
 from .utils import batchify, print
 
 
 class _HiddenStates:
-    """One rolling set of hidden states, with bounded RAM and optional scratch."""
+    """One rolling set of hidden states in spare VRAM, then RAM, then scratch."""
 
-    def __init__(self, limit, directory, stack):
-        self.remaining = limit
+    def __init__(self, limit, directory, stack, cache):
+        self.cache = cache
+        self.remaining = min(limit, max(0, cache.ram_room()))
+        self.gpu_bytes = self.host_bytes = 0
+        self.gpu_enabled = cache.device.type == "cuda"
         self.directory = directory
         self.stack = stack
         self.file = None
         self.locations = {}
 
+    def _keep(self, x):
+        # Recheck after loading the embedding. Preserve space for the next
+        # decoder layer, LoRA fitting, masks and the tied output projection.
+        if self.gpu_enabled and x.device.type == "cuda":
+            room = self.cache.spare_vram(activations=self.gpu_bytes)
+            if room >= x.nbytes:
+                # Own the storage even if the caller handed us a view.
+                saved = try_buffer(lambda: x.clone(memory_format=torch.contiguous_format))
+                if saved is not None:
+                    self.gpu_bytes += x.nbytes
+                    return saved
+                self.gpu_enabled = False
+        if x.nbytes <= min(self.remaining, self.cache.ram_room()):
+            saved = try_buffer(lambda: x.contiguous().cpu())
+            if saved is not None:
+                self.remaining -= x.nbytes
+                self.host_bytes += x.nbytes
+                return saved
+            self.remaining = 0
+        return None
+
+    def report(self):
+        disk = self.file.tell() if self.file is not None else 0
+        print(f"* Layer states: VRAM {self.gpu_bytes/MIB:.1f} MiB, "
+              f"RAM {self.host_bytes/MIB:.1f} MiB, SSD {disk/MIB:.1f} MiB")
+
     def put(self, i, value):
         x = value.detach()
         if i not in self.locations:
-            if x.nbytes <= self.remaining:
-                self.remaining -= x.nbytes
-                self.locations[i] = x.contiguous().cpu()
+            saved = self._keep(x)
+            if saved is not None:
+                self.locations[i] = saved
                 return
             if self.file is None:
                 self.file = self.stack.enter_context(TemporaryFile(dir=self.directory))
-                print("* Layer states above the RAM budget use a temporary disk buffer.")
             self.file.seek(0, 2)
             self.locations[i] = (self.file.tell(), x.shape, x.dtype)
         dest = self.locations[i]
@@ -131,10 +160,7 @@ def _logits_pass(model, prompts, batch_size):
     final_tokens = []
     with ExitStack() as stack:
         allowance = cache.config.kl_activation_ram_mib * 2**20
-        states = _HiddenStates(
-            min(allowance, max(0, cache.ram_room())) if cache.safe_mode else allowance,
-            model.settings.study_checkpoint_dir, stack,
-        )
+        states = _HiddenStates(allowance, model.settings.study_checkpoint_dir, stack, cache)
         with stream.embedding.active():
             for i, batch in enumerate(batches):
                 ids = batch["input_ids"].to(stream.device)
@@ -143,6 +169,7 @@ def _logits_pass(model, prompts, batch_size):
                     image, video, audio = stream.net.model.get_placeholder_mask(ids, None)
                     ids = torch.where(image | video | audio, stream.text.config.pad_token_id, ids)
                 states.put(i, stream.text.embed_tokens(ids))
+        states.report()
 
         for index, group in enumerate(stream.layers):
             cache.check_host_pressure()
@@ -217,13 +244,12 @@ def scan_layers(model, prompts, config, directory, pending, fit):
     batches = [model.encode_prompts(batch) for batch in batchify(prompts, batch_size)]
     with ExitStack() as stack:
         allowance = config.activation_ram_mib * 2**20
-        if stream.cache.safe_mode:
-            allowance = min(allowance, max(0, stream.cache.ram_room()))
-        states = _HiddenStates(allowance, directory, stack)
+        states = _HiddenStates(allowance, directory, stack, stream.cache)
         with stream.embedding.active():
             for i, batch in enumerate(batches):
                 ids = batch["input_ids"].to(stream.device)
                 states.put(i, stream.text.embed_tokens(ids))
+        states.report()
 
         # A process started before the cache was added can import this
         # modifier lazily, after finishing its original batch search.

@@ -16,6 +16,7 @@ from .quant_kl import ModelKL, STEPS, WINDOWS_PER_PASS, kl_adjoint, normalize_lo
 from .quant_pipeline import Transfers, recoverable, release
 from .quant_sampling import GIB, device_room, host_room
 from .quant_teacher import TeacherCache
+from .memory_tiers import try_buffer
 
 LR = .001
 
@@ -112,11 +113,15 @@ class ResidualSpill:
     def __setitem__(self, index, tensor):
         from .disk_guard import check
         check()
-        raw = memoryview(tensor.contiguous().view(torch.uint8).numpy()).cast("B")
+        data = tensor.contiguous().view(torch.uint8).view(-1)
         with self.path.open("wb" if not self.metadata else "ab") as f:
             self.metadata[index] = f.tell(), tensor.shape, tensor.dtype
-            if f.write(raw) != len(raw):
-                raise OSError("Short SSD residual write")
+            # A failed full-sized host allocation must not be repeated just
+            # to write the same tensor. Stage at most 8 MiB at a time.
+            for part in data.split(8 << 20):
+                raw = memoryview(part.cpu().numpy())
+                if f.write(raw) != len(raw):
+                    raise OSError("Short SSD residual write")
 
     def pop(self, index):
         offset, shape, dtype = self.metadata.pop(index)
@@ -128,15 +133,46 @@ class ResidualSpill:
         return out
 
 
+class ResidualHistory:
+    """Retain immutable layer inputs until their backward pass, one tier per input."""
+
+    def __init__(self, gpu, host, spill, used):
+        self.gpu, self.host, self.used = gpu, host, used
+        self.memory = {}
+        self.disk = ResidualSpill(spill) if spill else None
+
+    def __setitem__(self, i, value):
+        # Forward creates a fresh output. Keeping the input costs no extra copy.
+        if value.is_cuda and value.nbytes <= self.gpu:
+            self.memory[i] = value.detach()
+            self.gpu -= value.nbytes
+            self.used.add("vram")
+            return
+        host = None
+        if self.disk is None or value.nbytes <= self.host:
+            host = try_buffer(value.cpu) if self.disk else value.cpu()
+        if host is not None:
+            self.memory[i] = host
+            self.host -= value.nbytes
+            self.used.add("ram")
+            return
+        self.used.add("ssd")
+        self.disk[i] = value
+
+    def pop(self, i):
+        return self.memory.pop(i) if i in self.memory else self.disk.pop(i)
+
+
 @torch.no_grad()
-def gradients(model, indices, teacher, params, *, prefetch, width, logs=None, weights=None, observed=None):
-    """Offload residuals to RAM, stage one layer ahead in both directions."""
+def gradients(model, indices, teacher, params, *, prefetch, width, logs=None, weights=None,
+              observed=None, storage=None):
+    """Stage one layer ahead without round-tripping resident inputs through RAM."""
     inputs = [torch.as_tensor(a[indices], device=model.device, dtype=torch.long) for a in model.training]
     model.prepare_inputs(*inputs)
     if int(model.used.sum()) != len(teacher):
         raise ValueError("Scale KL positions differ from RCO")
     layers = range(model.cfg.num_hidden_layers)
-    incoming = ResidualSpill(model.spill_path) if getattr(model, "spill_path", None) else {}
+    incoming = ResidualHistory(*(storage or (0, 0, None, set())))
     pipeline = Transfers(model.device, 1)
 
     def load(i, upload, *, reverse=False):
@@ -144,7 +180,9 @@ def gradients(model, indices, teacher, params, *, prefetch, width, logs=None, we
             upload = lambda x: x.to(model.device)
         weights = model.read_layer(i, (), upload=upload if prefetch else None)
         gains = {name: upload(p.detach()) for name, p in params[i].items()}
-        saved = upload(incoming.pop(i)) if reverse else None
+        saved = incoming.pop(i) if reverse else None
+        if reverse and not saved.is_cuda:
+            saved = upload(saved)
         return weights, gains, saved
 
     with (pipeline if prefetch else nullcontext(pipeline)) as pipe:
@@ -154,7 +192,7 @@ def gradients(model, indices, teacher, params, *, prefetch, width, logs=None, we
                 logs[0](i+1, len(layers))
             with pipe.lane(0):
                 y = _forward(model, i, x, payload[0], payload[1], width)
-            incoming[i] = x.cpu()
+            incoming[i] = x
             pipe.join()
             x = y
             del y, payload
@@ -204,15 +242,20 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None, accum
     per_window = (model.cfg.num_hidden_layers * model.cfg.hidden_size *
                   model.training[0].shape[1] * torch.empty((), dtype=model.dtype).element_size())
     reserve = sum(p.numel()*p.element_size() for layer in params.values() for p in layer.values())
-    available = host_room(85 if model.safe else 90) - 2*reserve - GIB
+    percent = 85 if model.safe else 90
+    host = max(0, host_room(percent) - 2*reserve - GIB)
+    # Allow both vocabulary distributions, two prefetched layers and backward
+    # scratch to coexist with the history. Never raise the allocator limit.
+    workspace = 16*GIB + 2*reserve
+    gpu = max(0, device_room(model.device, percent)-workspace) if model.device.type == "cuda" else 0
+    available = gpu + host
     spill = getattr(model, "spill_file", None)
     aligned = getattr(model, "prompt_mix", False)
     minimum = LONG_UNITS if aligned else 4
-    model.spill_path = spill if spill and available < min(len(indices), minimum)*per_window else None
     chunk = min(len(indices), max(1, available // per_window))
-    if model.spill_path:
+    if spill and available < min(len(indices), minimum)*per_window:
         chunk = min(len(indices), 1 if model.safe else 4)
-        print(f"GGUF · RAM 부족 · SSD residuals · {chunk} window(s)", flush=True)
+    used = set()
     width = 1 if model.safe else WINDOWS_PER_PASS
     prefetch = refine_step is None and model.prefetch_ok()
     if prefetch and device_room(model.device) >= 16*GIB:
@@ -240,15 +283,24 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None, accum
             for phase in ("FWD", "BWD"))
         observed = []
         options = dict(weights=weights[start:stop], observed=observed) if labels else {}
+        vram = gpu
+        if gpu:
+            vram = min(gpu, max(0, device_room(model.device, percent)-workspace))
+        tiers = set()
         try:
             loss, partial = gradients(model, indices[start:stop], teacher[start*rows:stop*rows],
-                                      params, prefetch=prefetch, width=width, logs=logs, **options)
+                                      params, prefetch=prefetch, width=width, logs=logs,
+                                      storage=(vram, host, spill, tiers), **options)
         except (MemoryError, RuntimeError) as exc:
             terminal = (model.safe if aligned and labels[start]=="long" else
                         not prefetch and width == 1 and chunk == 1)
-            if not recoverable(exc) or (terminal and (not spill or model.spill_path)):
+            if not recoverable(exc) or (terminal and not vram and (not spill or not host)):
                 raise
         else:
+            if not tiers.issubset(used):
+                used.update(tiers)
+                print("GGUF · scale KL · residuals · " + " + ".join(
+                    k.upper() for k in ("vram","ram","ssd") if k in used), flush=True)
             # Every window has LEN/stride scored positions, even in chat mode.
             fraction = (stop-start)/full_count
             for i, layer in partial.items():
@@ -268,17 +320,24 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None, accum
             continue
         # Outside the exception handler so the failed graph has been released.
         release(model)
-        if spill:
-            model.spill_path = spill
+        # Retry without retaining device inputs. Only force disk if the
+        # smallest host-backed attempt has itself failed.
+        if terminal and not vram and spill:
+            host = 0
+        else:
+            host = min(host, max(0, host_room(85) - 2*reserve - GIB))
+        gpu = 0
+        if "ssd" in tiers:
+            used.add("ssd")
         prefetch, width, chunk = False, 1, max(1, chunk//2)
         chunk_limit = chunk
         retries += 1
         print(f"GGUF · scale KL · memory pressure · retry {start+1} with {chunk} window(s)", flush=True)
-    if model.spill_path:
-        with model.spill_path.open("wb"):
+    if "ssd" in used:
+        with spill.open("wb"):
             pass
     stats = dict(kl=total, windows_per_chunk=chunk, microbatch=width, prefetch=prefetch,
-                 residuals="ssd" if model.spill_path else "ram", retries=retries)
+                 residuals="+".join(k for k in ("vram","ram","ssd") if k in used), retries=retries)
     if labels:
         counts = Counter(labels)
         stats.update(domain_kl={k: domain_sum[k]/n for k, n in counts.items()}, domain_windows=dict(counts))

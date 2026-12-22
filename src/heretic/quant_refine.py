@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from . import disk_guard
+from .memory_tiers import try_buffer
 from .quant_block import NAMES
 from .quant_calibration import kl_schedule
 from .quant_codes import SPECS, expand, repack
@@ -22,7 +23,7 @@ from .quant_report import _Weights, quality_report, report_line
 from .quant_refine_mix import (RECIPE as MIX_RECIPE, RECIPES as MIX_RECIPES,
                                ACCUMULATED, LION_PAIRS, UNIQUE, MODES, PER_STEP)
 from .quant_pipeline import recoverable, release
-from .quant_sampling import GIB, host_room
+from .quant_sampling import GIB, device_room, host_room
 from .quant_resume import progress
 from .quant_scale import LR, _apply, _packed, _train, _refine_room
 from .quant_selection import _publish_bytes, comparable
@@ -230,9 +231,11 @@ def _iq_powers(model, indices, matrices, job, step):
             # Budget hidden input, output and concatenation, masks, plus attention scratch.
             gpu_window = length*(model.cfg.hidden_size*8 + length*4)
             gpu_count = (_refine_room(model)-3*GIB)//gpu_window
-            # CPU lookup holds the gathered and scaled BF16 embeddings briefly.
-            cpu_count = (host_room(85 if model.safe else 90)-GIB//2)//(length*model.cfg.hidden_size*4)
-            count = min(count, max(1, min(gpu_count, cpu_count)))
+            count = min(count, max(1, gpu_count))
+            if not (isinstance(model.head, torch.Tensor) and model.head.is_cuda):
+                # CPU lookup holds the gathered and scaled BF16 embeddings briefly.
+                cpu_count = (host_room(85 if model.safe else 90)-GIB//2)//(length*model.cfg.hidden_size*4)
+                count = min(count, max(1, cpu_count))
         count = extent(model,indices[done:],count)
         print(f"Refine · IQ calibration · {done+1}-{done+count}/{len(indices)} windows", flush=True)
         try:
@@ -353,13 +356,29 @@ class _PagedWeights(_Weights):
         return torch.from_numpy(view).view(torch.bfloat16)
 
     def paged_head(self, key, teacher):
-        return _PagedEmbedding(self, key, teacher)
+        import dense31 as d
+        pages = _PagedEmbedding(self, key, teacher)
+        device = torch.device(d.dev)
+        size = math.prod(pages.shape)*2
+        label = "BF16" if teacher else "GGUF"
+        # Load slices directly into the final buffer. Never build a second
+        # full-size embedding in RAM when the CPU is already short of space.
+        if device.type == "cuda" and device_room(device) >= size + 16*GIB:
+            def load():
+                out = torch.empty(pages.shape, dtype=torch.bfloat16, device=device)
+                for dst, src in zip(out.split(4096), pages.split(4096), strict=True):
+                    dst.copy_(src)
+                return out
+            head = try_buffer(load)
+            if head is not None:
+                print(f"Refine · {label} embedding · VRAM {size/GIB:.2f} GiB", flush=True)
+                return head
+        print(f"Refine · {label} embedding · SSD · paged rows", flush=True)
+        return pages
 
 
 def _model(path, job, schedule):
     reader_type = _PagedWeights if host_room() < 10*GIB else _Weights
-    if reader_type is _PagedWeights:
-        print("Refine · SSD · embedding rows", flush=True)
     reader = reader_type(path, torch.device("cpu"))
     model = ModelKL(reader, {}, job.kl_data, schedule["position_stride"],
                     schedule.get("chat_positions"), defer_teacher=True, adaptive=True)

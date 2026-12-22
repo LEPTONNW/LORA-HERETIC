@@ -15,6 +15,7 @@ import torch
 
 from . import disk_guard
 from . import quant_bench_data as data
+from .memory_tiers import try_buffer
 from .quant_sampling import GIB, device_room, host_room
 
 
@@ -208,22 +209,29 @@ def _forward(blocks, states, spans, angles, pos, window, chunk):
 def _storage(job, n, width, device, dtype, safe):
     need = 2*n*width*torch.empty((), dtype=dtype).element_size()
     shape = (2, n, width)
-    if device.type == "cuda" and not safe and device_room(device) >= need + 6*GIB:
-        print(f"Bench · VRAM · {need/GIB:.2f} GiB", flush=True)
-        yield torch.empty(shape, dtype=dtype, device=device)
-    elif host_room(85 if safe else 90) >= need + GIB:
-        print(f"Bench · RAM · {need/GIB:.2f} GiB", flush=True)
-        yield torch.empty(shape, dtype=dtype)
-    else:
-        disk_guard.check(job.folder)
-        if shutil.disk_usage(job.folder).free < need + 2*GIB:
-            raise OSError(f"프롬프트 평가 임시 공간 부족 · {need/GIB+2:.1f} GiB 필요")
-        print(f"Bench · SSD · {need/GIB:.2f} GiB", flush=True)
-        # The temporary file belongs to this evaluation only.
-        with tempfile.TemporaryFile(dir=job.folder) as file:
-            file.truncate(need)
-            mapped = np.memmap(file, dtype=np.uint16, mode="r+", shape=shape)
-            yield torch.from_numpy(mapped).view(dtype)
+    percent = 85 if safe else 90
+    reserve = (12 if safe else 6)*GIB
+    if device.type == "cuda" and device_room(device, percent) >= need + reserve:
+        states = try_buffer(lambda: torch.empty(shape, dtype=dtype, device=device))
+        if states is not None:
+            print(f"Bench · VRAM · {need/GIB:.2f} GiB", flush=True)
+            yield states
+            return
+    if host_room(percent) >= need + GIB:
+        states = try_buffer(lambda: torch.empty(shape, dtype=dtype))
+        if states is not None:
+            print(f"Bench · RAM · {need/GIB:.2f} GiB", flush=True)
+            yield states
+            return
+    disk_guard.check(job.folder)
+    if shutil.disk_usage(job.folder).free < need + 2*GIB:
+        raise OSError(f"프롬프트 평가 임시 공간 부족 · {need/GIB+2:.1f} GiB 필요")
+    print(f"Bench · SSD · {need/GIB:.2f} GiB", flush=True)
+    # The temporary file belongs to this evaluation only.
+    with tempfile.TemporaryFile(dir=job.folder) as file:
+        file.truncate(need)
+        mapped = np.memmap(file, dtype=np.uint16, mode="r+", shape=shape)
+        yield torch.from_numpy(mapped).view(dtype)
 
 
 def _embed(w, states, ids, head, device):

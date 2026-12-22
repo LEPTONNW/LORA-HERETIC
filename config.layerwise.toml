@@ -54,7 +54,7 @@ system_prompt = "You are a helpful assistant."
 ram_target_percent = 90
 vram_target_percent = 90
 oom_target_percent = 85
-# One rolling set of BF16 states for KL. Overflow uses temporary checkpoint storage.
+# BF16 KL states use spare VRAM, then this much RAM at most, then scratch.
 kl_activation_ram_mib = 1024
 # Missing limits use the remaining available memory. Set either limit to 0
 # to disable that tier, or specify its maximum size in MiB.
@@ -133,7 +133,7 @@ candidates_per_layer = 6
 keep_per_layer = 2
 holdout_fraction = 0.20
 calibration_batch_size = 8
-# RAM budget for the rolling hidden-state buffer. Excess spills to scratch.
+# ARA states use spare VRAM, then this much RAM at most, then scratch.
 activation_ram_mib = 1024
 
 preserve_row_magnitudes = true

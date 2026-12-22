@@ -7,7 +7,18 @@ from contextlib import contextmanager
 
 import torch
 
-from .quant_sampling import MIB, host_room
+from .quant_sampling import GIB, MIB, device_room, host_room
+
+
+def resident_layers(model, lanes=1):
+    """Bound retained KL inputs independently of the number of Gumbel draws."""
+    if model.device.type != "cuda" or model.safe:
+        return 0
+    # Vocabulary scratch is shared. Each additional lane has its own
+    # interpolated matrices, temporary gradients and attention workspace.
+    reserve = (16 + 4*(lanes-1))*GIB + model.ref.nbytes
+    room = max(0, device_room(model.device) - reserve)
+    return room // max(1, lanes * model.x.nbytes)
 
 
 class Transfers:
@@ -165,6 +176,7 @@ def evaluate(model, choices, *, check_memory=True):
     incoming = {}
     gates = [torch.as_tensor(c,dtype=torch.float32,device=device) for c in choices]
     layers = range(model.first,model.cfg.num_hidden_layers)
+    resident = resident_layers(model, n)
     current = [model.x]*n
     with Transfers(device,n) as pipe:
         def forward(i, upload):
@@ -172,7 +184,8 @@ def evaluate(model, choices, *, check_memory=True):
 
         for i, payload in pipe.layers(layers,forward):
             progress(layer=["FWD", i+1-model.first, len(layers)])
-            if check_memory and n > 1 and host_room() < n*model.x.numel()*model.x.element_size():
+            keep = i-model.first < resident
+            if not keep and check_memory and n > 1 and host_room() < n*model.x.numel()*model.x.element_size():
                 raise Pressure("Insufficient RAM for parallel KL histories")
             outputs = []
             for j,x in enumerate(current):
@@ -180,7 +193,9 @@ def evaluate(model, choices, *, check_memory=True):
                     outputs.append(model.layer(i,x,gates[j],prepared=payload,choice=choices[j]))
             # The device copy of each input is still alive until its lane finishes.
             # The first layer input is identical for every draw.
-            if i == model.first:
+            if keep:
+                incoming[i] = current
+            elif i == model.first:
                 incoming[i] = [current[0].cpu()]*n
             else:
                 incoming[i] = [v.cpu() for v in current]
@@ -205,7 +220,10 @@ def evaluate(model, choices, *, check_memory=True):
         def backward(i, upload):
             weights = model.read_layer(i, choices, backward=True, upload=upload)
             saved = incoming.pop(i)
-            inputs = [upload(saved[0])]*n if i == model.first else [upload(v) for v in saved]
+            if saved[0].is_cuda:
+                inputs = saved
+            else:
+                inputs = [upload(saved[0])]*n if i == model.first else [upload(v) for v in saved]
             return weights, inputs
 
         for i, payload in pipe.layers(reversed(layers),backward):

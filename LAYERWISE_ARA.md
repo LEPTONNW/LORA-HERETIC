@@ -209,7 +209,7 @@ Gemma 4 31B IT에서 NVFP4를 선택하면 병합 BF16 약 58.25 GiB와 병합 N
 | `vram_target_percent` | 90 | GPU 전체 메모리 중 사용할 목표 비율(%) |
 | `ram_target_percent` | 90 | 전체 물리 RAM 중 사용할 목표 비율(%) |
 | `oom_target_percent` | 85 | 복구 가능한 메모리 할당 실패 후 해당 실행의 VRAM·RAM 목표 비율(%) |
-| `kl_activation_ram_mib` | 1024 | BF16 KL 평가의 층간 은닉 상태에 사용할 RAM 상한. 초과분은 `checkpoints_layerwise` 아래 임시 파일에 저장하고 평가가 끝나거나 중단되면 닫아 삭제한다. |
+| `kl_activation_ram_mib` | 1024 | BF16 KL 평가의 층간 은닉 상태에 사용할 RAM 상한. 작업 공간을 뺀 VRAM을 먼저 쓰고, 그다음 이 한도와 실제 남은 RAM 중 더 작은 범위까지 쓴다. 두 공간에 들어가지 않는 배치만 `checkpoints_layerwise` 아래 임시 파일에 보관한다. ARA 보정 시에는 `activation_ram_mib`가 같은 역할을 한다. |
 | `vram_limit_mib`, `ram_limit_mib` | 생략 | 각 캐시의 선택적 상한. 생략하면 여유분을 제외한 가용량을 쓰고, 0이면 해당 캐시를 끈다. |
 
 전체 용량에 목표 비율을 곱하고 Windows와 다른 프로그램을 포함한 현재 사용량을 뺀 만큼 가중치 캐시를 채운다. RAM은 Windows에서 추가로 할당할 수 있는 용량도 고려한다. 목표는 캐시와 레이어 배치를 정할 때 쓰며 연산 중 임시 버퍼로 순간 사용률이 더 높아질 수 있다. 입력 임베딩과 출력 헤드가 공유하는 가중치는 한 번만 보관한다.

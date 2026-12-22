@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from .config import LayerWeightCacheSettings
+from .memory_tiers import try_buffer
 from .system import empty_cache
 from .tui_bridge import send
 from .utils import print
@@ -96,6 +97,17 @@ class LayerWeightCache:
         host = _host_memory()
         physical = _room(host.ullTotalPhys, host.ullAvailPhys, self.config.ram_target_percent)
         return min(physical, host.ullAvailPageFile)
+
+    def spare_vram(self, *, reserved=0, activations=0):
+        """Optional caches must not crowd out pending llama.cpp or decoder work."""
+        if self.device.type != "cuda":
+            return 0
+        room = self.vram_room() - reserved - (8 if self.safe_mode else 4)*GIB
+        limit = self.config.vram_limit_mib
+        if limit is not None:
+            weights = sum(t.nbytes for t in self.gpu.values())
+            room = min(room, limit*MIB - weights - activations)
+        return max(0, room)
 
     def recover(self, stage):
         """Call outside the exception handler, once failed tensor references unwind."""
@@ -191,12 +203,32 @@ class LayerWeightCache:
             freed += value.nbytes
         return freed
 
-    def reserve_host(self, weight_bytes: int):
+    def _relieve_host(self, deficit, reserved):
+        """Move immutable weights to spare VRAM before dropping cached copies."""
+        room = self.spare_vram(reserved=reserved)
+        moved = 0
+        for key in tuple(reversed(self.ram)):
+            if moved >= deficit or not room:
+                break
+            size = self.ram[key].nbytes
+            if size > room:
+                continue
+            value = try_buffer(lambda: self.ram[key].to(self.device))
+            if value is None:
+                break
+            self.gpu[key] = value
+            del self.ram[key]
+            moved += size
+            room = min(room-size, self.spare_vram(reserved=reserved))
+        dropped = self._trim(self.ram, max(0, deficit-moved))
+        print(f"* RAM pressure · BF16 to VRAM {moved/GIB:.2f} GiB · "
+              f"evicted {dropped/GIB:.2f} GiB")
+
+    def reserve_host(self, weight_bytes: int, *, reserved=0):
         """Make space for llama.cpp CPU layers before it allocates its buffers."""
         deficit = weight_bytes - self.ram_room()
         while deficit > 0 and self.ram:
-            freed = self._trim(self.ram, deficit)
-            print(f"* Released {freed / GIB:.2f} GiB of BF16 cache for CPU weights.")
+            self._relieve_host(deficit, reserved)
             empty_cache()
             deficit = weight_bytes - self.ram_room()
         if deficit > 0:
@@ -209,8 +241,7 @@ class LayerWeightCache:
         self._last_check = now
         room = self.ram_room()
         if room < 0:
-            freed = self._trim(self.ram, -room)
-            print(f"* Low host memory. Released {freed / GIB:.2f} GiB of cached weights.")
+            self._relieve_host(-room, 0)
             self.report()
 
     def reduce_vram(self):

@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from . import disk_guard, quant_calibration as cal
+from .memory_tiers import allocate_rows, try_buffer
 from .project_paths import ROOT
 from .quant_sampling import GIB, host_room, device_room
 
@@ -92,23 +93,42 @@ def sample_positions(seg, dev_windows, dev_samples, seed):
 
 
 @contextmanager
-def streams(folder, n, width, batch):
-    """Use available host memory and put only the overflow on disk."""
+def streams(folder, n, width, batch, device=None, *, safe=False):
+    """Keep contiguous batches on the compute device before spilling to the host."""
     row = LENGTH*width*2
-    count = min(n, max(0, int(host_room(85)-4*GIB)//(row*batch)*batch))
+    parts = []
+    count = 0
+
+    def take(target, room):
+        nonlocal count
+        rows = max(0, int(room)//row)
+        if rows < n-count:
+            rows -= rows % batch
+        slab = allocate_rows(min(n-count, rows), batch, lambda k: torch.empty(
+            (k, LENGTH, width), dtype=torch.bfloat16, device=target))
+        if slab is not None:
+            parts.append((count, slab))
+            count += len(slab)
+
+    # Leave space for the decoder, masks, embeddings and CUDA workspace.
+    if device is not None and device.type == "cuda" and not safe:
+        take(device, device_room(device) - 8*GIB)
+    gpu = count
+    if count < n:
+        take("cpu", host_room(85) - 4*GIB)
     need = (n-count)*row
     if need and shutil.disk_usage(folder).free < need + 26*GIB:
         raise OSError(f"GSQ · 임시 출력 및 활성값 캐시에 {26+need/GIB:.1f} GiB 필요")
-    print(f"GSQ · residuals · RAM {count*row/GIB:.2f} GiB · SSD {need/GIB:.2f} GiB",flush=True)
-    host = torch.empty((count,LENGTH,width),dtype=torch.bfloat16)
+    print(f"GSQ · residuals · VRAM {gpu*row/GIB:.2f} GiB · "
+          f"RAM {(count-gpu)*row/GIB:.2f} GiB · SSD {need/GIB:.2f} GiB", flush=True)
     if not need:
-        yield [(0,host)]
+        yield parts
         return
     disk_guard.check(folder)
     with tempfile.TemporaryFile(dir=folder) as file:
         file.truncate(need)
         mapped = np.memmap(file,mode="r+",dtype=np.uint16,shape=(n-count,LENGTH,width))
-        yield [(0,host),(count,torch.from_numpy(mapped).view(torch.bfloat16))]
+        yield [*parts, (count,torch.from_numpy(mapped).view(torch.bfloat16))]
 
 
 @torch.inference_mode()
@@ -136,19 +156,51 @@ def capture_large(job):
     tc._attn_implementation = "sdpa"
     device = torch.device(d.dev)
     batch = 4 if device.type == "cuda" and device_room(device) > 12*GIB else 1
-    with streams(d.work,len(ids),tc.hidden_size,batch) as stream:
-        embedding = d.read(d.pre+"embed_tokens.weight","cpu")
-        scale = torch.tensor(tc.hidden_size**.5,dtype=d.bf)
-        for offset, chunk in stream:
-            for a in range(0,len(chunk),8):
-                block = chunk[a:a+8]
-                block.copy_(embedding[ids[offset+a:offset+a+len(block)]].mul_(scale))
-        del embedding, block, chunk
-        _capture(d,c,tc,stream,seg,pos,keep,batch,start)
+
+    def run(safe):
+        with streams(d.work, len(ids), tc.hidden_size, batch, device, safe=safe) as stream:
+            _embed(d, stream, ids, tc.hidden_size, device)
+            _capture(d,c,tc,stream,seg,pos,keep,batch,start)
+
+    retry = False
+    try:
+        run(False)
+    except torch.cuda.OutOfMemoryError:
+        if device.type != "cuda":
+            raise
+        retry = True
+    if retry:
+        # Release the traceback and all partially updated batches. Replay the
+        # exact same token IDs and sampling positions from the embedding.
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+        print("GSQ · CUDA OOM · retry capture without a GPU residual cache", flush=True)
+        run(True)
     d.savejson(d.work/"capture.json",dict(schema=2,input=d.cfg.name,signature=d.store.signature,
                layers=60,train_tokens=WINDOWS*LENGTH,validation_tokens=validation[0].numel(),
                sequence_length=LENGTH,sampled_train=SAMPLES,sampled_validation=c.DEV_SAMPLES,
                seed=c.SEED,seconds=time.monotonic()-start,**info))
+
+def _embed(d, stream, ids, width, device):
+    key = d.pre+"embed_tokens.weight"
+    embedding = None
+    if device.type == "cuda" and stream[0][1].is_cuda:
+        from .layer_stream import CHUNK
+        entry = d.store.entries[key]
+        if entry.dtype != "BF16":
+            raise ValueError(key)
+        if device_room(device) >= entry.length + GIB:
+            embedding = try_buffer(lambda: entry.load(device, d.bf, bytearray(CHUNK)))
+    if embedding is None:
+        embedding = d.read(key, "cpu")
+    scale = torch.tensor(width**.5, dtype=d.bf, device=embedding.device)
+    for offset, chunk in stream:
+        for a in range(0, len(chunk), 8):
+            block = chunk[a:a+8]
+            indices = ids[offset+a:offset+a+len(block)].to(embedding.device)
+            block.copy_(embedding[indices].mul_(scale))
+
 
 def _capture(d,c,tc,stream,seg,pos,keep,batch,start):
     rope = c.Gemma4TextRotaryEmbedding(tc,device=d.dev)

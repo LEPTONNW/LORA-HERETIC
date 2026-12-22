@@ -102,7 +102,7 @@ class _TrialEngine:
         if gpu > room:
             raise CapacityLimit(f"KV needs {gpu/2**30:.2f} GiB, {max(0, room)/2**30:.2f} GiB within target.")
         if self.cpu_layers:
-            stream.cache.reserve_host(sum(sizes[:self.cpu_layers]))
+            stream.cache.reserve_host(sum(sizes[:self.cpu_layers]), reserved=gpu)
 
     @contextmanager
     def _adapter(self):
@@ -205,7 +205,7 @@ def _gpu_layers(stream, base):
     if not count:
         raise CapacityLimit("Insufficient VRAM for the output head and BF16 KL workspace.")
     host = base.input_bytes + sum(base.layer_bytes[:-count])
-    stream.cache.reserve_host(host)
+    stream.cache.reserve_host(host, reserved=sum(base.layer_bytes[-count:]) + workspace)
     print(f"* {base.precision} GPU layers {count}/{len(base.layer_bytes)} including head, "
           f"CPU weights ~{host/2**30:.2f} GiB.")
     return count

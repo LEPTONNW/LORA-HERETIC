@@ -60,8 +60,9 @@ class StagedARA(LayerwiseARA):
 
     def init(self, ctx):
         stream = ctx.get_model().layer_stream
-        if stream is None or len(stream.layers) != 60:
-            raise ValueError("StagedARA requires the Gemma 4 Dense 60-layer streaming model.")
+        expected = 40 if getattr(stream, "qwen4", False) else 60
+        if stream is None or len(stream.layers) != expected:
+            raise ValueError("StagedARA requires Gemma 4 Dense (60 layers) or Qwen4 MoE (40 layers).")
         print("* 4단계 ARA  ·  구간 20 → 투영 비교 20 → 재최적화 30 → 층별 조정 30")
         super().init(ctx)
         self.neighbors = min(self.settings.max_neighbors, self.sizes[0], self.sizes[2])

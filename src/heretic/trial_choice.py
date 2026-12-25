@@ -37,20 +37,26 @@ def study_lease(journal):
 
 def choose_format(settings, previous):
     """A cancelled menu must leave the previous run untouched."""
+    from .qwen4_runtime import is_qwen4
+
+    bf16_only = is_qwen4(settings.model)
     selected = questionary.select(
         "새 탐색의 거부율 평가와 최종 모델 병합에 사용할 가중치를 선택하세요.",
-        choices=[
+        choices=([] if bf16_only else [
             Choice("Q8     (Q8_0)   · GPU + CPU", value="Q8_0"),
             Choice("NVFP4           · W4A8", value="NVFP4"),
             Choice("Q6     (Q6_K)   · GPU + CPU", value="Q6_K"),
             Choice("Q4     (Q4_K_M)", value="Q4_K_M"),
+        ]) + [
             Choice("BF16   원본      · 양자화 생략", value="BF16"),
             Choice("취소하고 종료", value=""),
         ],
-        default=settings.trial_format or "NVFP4",
+        default="BF16" if bf16_only else settings.trial_format or "NVFP4",
     ).ask()
     if not selected:
         return False
+    if bf16_only and selected != "BF16":
+        raise ValueError("Qwen4 MoE는 BF16 원본으로만 탐색할 수 있습니다.")
     if previous is not None:
         old = previous.trial_format or "BF16"
         print(f"[bold yellow]기존 {old} 탐색을 종료하고 {selected}로 새로 시작합니다.[/]")

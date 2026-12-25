@@ -30,6 +30,7 @@ from prompt_toolkit.widgets import TextArea
 
 from .tui_log import Log, clip, wrap
 from .project_paths import MODEL, ROOT, STAGED, active_journal, missing_model_file, staged_journal
+from .qwen4_runtime import display_cache_policy
 from .tui_status import Hardware, Snapshot, in_use
 
 STYLE = Style.from_dict({
@@ -129,6 +130,7 @@ class Dashboard:
     def __init__(self):
         with (ROOT / "config.layerwise.toml").open("rb") as file:
             self.config = tomllib.load(file)
+        self.config["layer_weight_cache"] = display_cache_policy(self.config["layer_weight_cache"], MODEL)
         self.events = queue.SimpleQueue()
         self.process = None
         self.question = None

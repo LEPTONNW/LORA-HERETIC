@@ -13,6 +13,17 @@ from heretic import project_paths as paths
 
 
 class ModelReadinessTests(unittest.TestCase):
+    def test_qwen4_uses_tiktoken_instead_of_tokenizer_json(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "config.json").write_bytes(b'{"model_type":"qwen4_moe"}')
+            (folder / "model.safetensors").write_bytes(b"mock")
+            for name in ("tiktoken.model", "encoding_qwen4.py", "tokenization_qwen4.py",
+                         "tokenizer_config.json"):
+                self.assertEqual(paths.missing_model_file(folder), name)
+                (folder / name).write_bytes(b"mock")
+            self.assertEqual(paths.missing_model_file(folder), "")
+
     def test_copying_original_weights_while_the_menu_is_open(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp)

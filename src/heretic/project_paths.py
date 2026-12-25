@@ -10,6 +10,8 @@ import re
 import stat
 from pathlib import Path, PureWindowsPath
 
+from .qwen4_runtime import is_qwen4
+
 # Launchers always import from <folder containing Heretic_TUI.bat>/src.
 # A shortcut's working directory and the drive letter are irrelevant.
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,13 +26,21 @@ PROJECT_ID = hashlib.sha256(str(ROOT).casefold().encode("utf-8")).hexdigest()
 
 
 def missing_model_file(folder: Path) -> str:
-    """Check filenames only, without loading weights or initializing CUDA."""
+    """Check tokenizer files and shard names without loading weights or initializing CUDA."""
     def present(path):
         return path.is_file() and path.stat().st_size > 0
 
     name = "config.json"
     try:
-        for name in ("config.json", "tokenizer.json"):
+        if not present(folder / name):
+            return name
+        try:
+            qwen4 = is_qwen4(folder)
+        except (ValueError, AttributeError):
+            qwen4 = False
+        tokenizer = ("tiktoken.model", "encoding_qwen4.py", "tokenization_qwen4.py",
+                     "tokenizer_config.json") if qwen4 else ("tokenizer.json",)
+        for name in tokenizer:
             if not present(folder / name):
                 return name
         name = "model.safetensors.index.json"

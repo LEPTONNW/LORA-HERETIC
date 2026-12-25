@@ -8,6 +8,7 @@ import tomllib
 from dataclasses import asdict
 
 from .project_paths import MODEL, ROOT, STAGED, PROJECT_ID, active_journal, missing_model_file
+from .qwen4_runtime import display_cache_policy
 from .quantization import PROFILES, TARGETS, RCO, sources, models
 from .quant_budget import MANUAL_LIMITS, MODELSIZE
 from .tui_status import Hardware, Snapshot, in_use
@@ -32,7 +33,7 @@ def monitor():
     from .quant_resume import pending
     with (ROOT / "config.layerwise.toml").open("rb") as config:
         settings = tomllib.load(config)
-    limits = settings["layer_weight_cache"]
+    limits = display_cache_policy(settings["layer_weight_cache"], MODEL)
     hardware = Hardware()
     previous = None
     formats = [dict(profile=name, sub=folder, bpw=TARGETS.get(name), rco=name in RCO,

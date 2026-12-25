@@ -1,0 +1,9 @@
+# Windows overlay for the existing Heretic Python 3.11 environment.
+# uv pip install --python .venv\Scripts\python.exe --no-deps --only-binary=:all: --target .venv\qwen4-bf16 -r requirements-qwen4-bf16.txt
+transformers==5.27.1
+huggingface-hub==2.4.0
+kernels==0.19.1
+httpx2==2.18.1
+httpcore2==2.18.1
+truststore==0.10.5
+tiktoken==0.14.0

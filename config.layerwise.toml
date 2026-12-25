@@ -53,6 +53,8 @@ system_prompt = "You are a helpful assistant."
 # Target total usage, including Windows and other applications.
 ram_target_percent = 90
 vram_target_percent = 90
+# Qwen4 BF16 layerwise search, including Resume. Other models keep the default.
+qwen4_vram_target_percent = 96
 oom_target_percent = 85
 # BF16 KL states use spare VRAM, then this much RAM at most, then scratch.
 kl_activation_ram_mib = 1024

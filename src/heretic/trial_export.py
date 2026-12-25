@@ -180,6 +180,8 @@ def save_trial(evaluator, trial, destination, trial_base, digest):
                    if torch.count_nonzero(mod.lora_B["default"].weight.detach()).item()}
         pair = export_pair(saved, trial.user_attrs["index"], trial_base, changed)
     merged = {name: e for name, e in saved.entries.items() if name.startswith("model.language_model.")}
+    if saved.qwen4 and "lm_head.weight" in saved.entries:
+        merged["lm_head.weight"] = saved.entries["lm_head.weight"]
     base_kl = 0.0 if text_entries is None else _measure(evaluator, text_entries, precision + " 복원본")
     final_kl = _measure(evaluator, merged, precision + " 병합본")
     stats = {

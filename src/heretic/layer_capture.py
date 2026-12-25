@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Layer-major Gemma 4 calibration and full first-token evaluation."""
+"""Layer-major BF16 calibration and full first-token evaluation."""
 
 import time
 from collections import defaultdict
@@ -93,6 +93,13 @@ class _HiddenStates:
         return x.to(device)
 
 
+def _embed(stream, ids):
+    hidden = stream.text.embed_tokens(ids)
+    if getattr(stream, "qwen4", False):
+        hidden = hidden.repeat(1, 1, stream.text.config.hc_count)
+    return hidden
+
+
 def _capture(model, index, batches, states, collect, *, final_tokens=None):
     stream = model.layer_stream
     text = stream.text
@@ -102,13 +109,22 @@ def _capture(model, index, batches, states, collect, *, final_tokens=None):
 
     def hook(key):
         def record(module, inputs, outputs):
+            def last(x):
+                # Qwen4 flattens the shared expert input to (batch * sequence, width).
+                if x.ndim == 2 and x.shape[0] == mask.numel():
+                    x = x.reshape(*mask.shape, -1)
+                if x.ndim != 3 or x.shape[:2] != mask.shape:
+                    raise ValueError(f"Unexpected projection shape {x.shape} at layer {index}, {key}")
+                return x[:, -1].detach().cpu()
+
             pairs[key].append((
-                inputs[0][:, -1].detach().cpu(),
-                outputs[:, -1].detach().cpu(),
+                last(inputs[0]), last(outputs),
             ))
         return record
 
     with ExitStack() as hooks:
+        if getattr(stream, "paged_experts", None):
+            hooks.enter_context(stream.paged_experts[index].reuse())
         if final_tokens is not None:
             hooks.enter_context(stream.norm.active())
         if collect:
@@ -119,16 +135,22 @@ def _capture(model, index, batches, states, collect, *, final_tokens=None):
             x = states.get(i, stream.device)
             mask = batch["attention_mask"].to(stream.device)
             positions = (mask.long().cumsum(-1) - 1).masked_fill(mask == 0, 0)
-            masks = create_masks_for_generate(
-                config=text.config, inputs_embeds=x, attention_mask=mask,
-                cache=None, position_ids=positions,
-            )
-            y = layer(
-                x, position_embeddings=text.rotary_emb(x, positions, layer_type),
-                attention_mask=masks[layer_type], position_ids=positions,
-                cache=None, shared_kv_states=KVSharingDict(),
-            )
-            del x, masks
+            if getattr(stream, "qwen4", False):
+                from .qwen4_stream import forward_layer
+
+                y = forward_layer(text, layer, x, batch, mask, positions)
+            else:
+                masks = create_masks_for_generate(
+                    config=text.config, inputs_embeds=x, attention_mask=mask,
+                    cache=None, position_ids=positions,
+                )
+                y = layer(
+                    x, position_embeddings=text.rotary_emb(x, positions, layer_type),
+                    attention_mask=masks[layer_type], position_ids=positions,
+                    cache=None, shared_kv_states=KVSharingDict(),
+                )
+                del masks
+            del x
             if not torch.isfinite(y[:, -1]).all():
                 raise ValueError(f"Non-finite decoder states at layer {index}.")
             if final_tokens is None:
@@ -136,7 +158,8 @@ def _capture(model, index, batches, states, collect, *, final_tokens=None):
             else:
                 # Keep every position through the final decoder and RMSNorm.
                 # Left padding puts the next-token prediction at the last position.
-                final_tokens.append(text.norm(y)[:, -1:, :].contiguous().cpu())
+                finalizer = text.hyper_connection_mixer if getattr(stream, "qwen4", False) else text.norm
+                final_tokens.append(finalizer(y)[:, -1:, :].contiguous().cpu())
             del y
     result = {}
     for (component, j), pieces in pairs.items():
@@ -168,7 +191,7 @@ def _logits_pass(model, prompts, batch_size):
                     # Match Gemma4Model.forward for the multimodal checkpoint.
                     image, video, audio = stream.net.model.get_placeholder_mask(ids, None)
                     ids = torch.where(image | video | audio, stream.text.config.pad_token_id, ids)
-                states.put(i, stream.text.embed_tokens(ids))
+                states.put(i, _embed(stream, ids))
         states.report()
 
         for index, group in enumerate(stream.layers):
@@ -187,7 +210,7 @@ def _logits_pass(model, prompts, batch_size):
     # Load the tied head only after the last decoder block has been released.
     # Match Gemma 4 softcapping before generate() converts raw logits to FP32.
     cache.check_host_pressure()
-    cap = stream.text.config.final_logit_softcapping
+    cap = getattr(stream.text.config, "final_logit_softcapping", None)
     parts = []
     with stream.head.active():
         for last in final_tokens:
@@ -248,7 +271,7 @@ def scan_layers(model, prompts, config, directory, pending, fit):
         with stream.embedding.active():
             for i, batch in enumerate(batches):
                 ids = batch["input_ids"].to(stream.device)
-                states.put(i, stream.text.embed_tokens(ids))
+                states.put(i, _embed(stream, ids))
         states.report()
 
         # A process started before the cache was added can import this

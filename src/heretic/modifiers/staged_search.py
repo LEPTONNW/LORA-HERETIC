@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Search plans for Gemma 4 Dense. A step is one completed full-model evaluation."""
+"""Search plans for streamed models. A step is one completed full-model evaluation."""
 
 import math
 import random
@@ -180,6 +180,9 @@ def propose(trial, bank_id, records, limit, neighbors, seed):
     step = len(history)
     if step < 20:
         start, end, slot = INTERVALS[step]
+        if len(records) == 40:
+            # Retain the relative depths and half-open intervals of the 60-layer grid.
+            start, end = (round(i * len(records) / 60) for i in (start, end))
         rows = [_choice(rec, slot if start <= i < end else 0, "attn")
                 for i, rec in enumerate(records)]
         return StagedPlan(bank_id, 1, rows)

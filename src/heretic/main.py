@@ -4,6 +4,10 @@
 import os
 import sys
 
+from .qwen4_runtime import activate as activate_qwen4, require_bf16
+
+activate_qwen4()
+
 # Use the native allocator without CUDA virtual-memory expansion on Windows.
 # A mapping failure during batch probing can leave expandable segments unusable.
 if (
@@ -507,6 +511,8 @@ def _run(trial_files: ExitStack, leases: ExitStack):
             return
         check_trial(settings.trial_format)
 
+    if layerwise_job:
+        require_bf16(settings)
     trial_format = settings.trial_format if layerwise_job else None
     use_quantized = trial_format not in (None, "BF16")
     if layerwise_job and settings.batch_size == 0:

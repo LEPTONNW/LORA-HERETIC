@@ -18,6 +18,7 @@ from .utils import print
 
 if TYPE_CHECKING:
     from .layer_stream import Entry
+    from .qwen4_experts import ExpertRow
 
 MIB = 2**20
 GIB = 2**30
@@ -72,13 +73,15 @@ def is_oom(error):
 class LayerWeightCache:
     """Only immutable checkpoint tensors enter these maps. Never cache a LoRA."""
 
+    block_reserve = 0
+
     def __init__(self, device: torch.device, buffer: bytearray, config: LayerWeightCacheSettings):
         self.device = device
         self.buffer = buffer
         self.config = config
         self.safe_mode = False
-        self.gpu: dict[tuple[Entry, torch.dtype], torch.Tensor] = {}
-        self.ram: dict[tuple[Entry, torch.dtype], torch.Tensor] = {}
+        self.gpu: dict[tuple[Entry | ExpertRow, torch.dtype], torch.Tensor] = {}
+        self.ram: dict[tuple[Entry | ExpertRow, torch.dtype], torch.Tensor] = {}
         self.uses: dict[tuple[Entry, torch.dtype], int] = {}
         self.file_bytes = 0
         self._last_check = 0.0
@@ -98,11 +101,16 @@ class LayerWeightCache:
         physical = _room(host.ullTotalPhys, host.ullAvailPhys, self.config.ram_target_percent)
         return min(physical, host.ullAvailPageFile)
 
-    def spare_vram(self, *, reserved=0, activations=0):
+    def spare_vram(self, *, reserved=0, activations=0, for_weights=False):
         """Optional caches must not crowd out pending llama.cpp or decoder work."""
         if self.device.type != "cuda":
             return 0
-        room = self.vram_room() - reserved - (8 if self.safe_mode else 4)*GIB
+        guard = (8 if self.safe_mode else 4) * GIB
+        if for_weights and self.block_reserve and not self.safe_mode:
+            # Paged Qwen4 experts are replaceable. Keep the larger guard for
+            # activation storage, where a long-lived allocation is required.
+            guard = self.block_reserve
+        room = self.vram_room() - reserved - guard
         limit = self.config.vram_limit_mib
         if limit is not None:
             weights = sum(t.nbytes for t in self.gpu.values())
@@ -137,7 +145,7 @@ class LayerWeightCache:
                 key = (entry, placeholder.dtype)
                 self.uses[key] = self.uses.get(key, 0) + 1
         cfg = self.config
-        self._fill(self.gpu, self.device, self.vram_room, cfg.vram_limit_mib)
+        self._fill(self.gpu, self.device, lambda: self.vram_room() - self.block_reserve, cfg.vram_limit_mib)
         # GPU allocation itself can consume Windows commit. Measure RAM afterwards.
         self._fill(self.ram, torch.device("cpu"), self.ram_room, cfg.ram_limit_mib)
         self.report()
@@ -205,7 +213,7 @@ class LayerWeightCache:
 
     def _relieve_host(self, deficit, reserved):
         """Move immutable weights to spare VRAM before dropping cached copies."""
-        room = self.spare_vram(reserved=reserved)
+        room = self.spare_vram(reserved=reserved, for_weights=True)
         moved = 0
         for key in tuple(reversed(self.ram)):
             if moved >= deficit or not room:
@@ -219,7 +227,7 @@ class LayerWeightCache:
             self.gpu[key] = value
             del self.ram[key]
             moved += size
-            room = min(room-size, self.spare_vram(reserved=reserved))
+            room = min(room-size, self.spare_vram(reserved=reserved, for_weights=True))
         dropped = self._trim(self.ram, max(0, deficit-moved))
         print(f"* RAM pressure · BF16 to VRAM {moved/GIB:.2f} GiB · "
               f"evicted {dropped/GIB:.2f} GiB")
@@ -280,8 +288,9 @@ class LayerWeightCache:
             key[0].length * uses for key, uses in self.uses.items()
             if key not in self.gpu and key not in self.ram
         )
+        label = "fixed reads per pass (routed experts extra)" if self.block_reserve else "file reads per full decoder pass"
         print(f"* Weight cache: VRAM {gpu / GIB:.2f} GiB, RAM {ram / GIB:.2f} GiB, "
-              f"file reads per full decoder pass {file_bytes / GIB:.3f} GiB")
+              f"{label} {file_bytes / GIB:.3f} GiB")
 
     def clear(self):
         self.gpu.clear()

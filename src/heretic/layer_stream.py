@@ -22,7 +22,7 @@ from .project_paths import export_directory_in_use
 from .utils import get_file_sha256, print
 
 CHUNK = 16 * 1024**2
-DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
+DTYPES = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I64": torch.int64}
 
 
 @dataclass(frozen=True)
@@ -69,8 +69,11 @@ class Checkpoint:
         mapping = json.loads(index.read_bytes())["weight_map"] if index.exists() else None
         files = sorted(set(mapping.values())) if mapping else [single.name]
         self.entries: dict[str, Entry] = {}
-        signature = hashlib.sha256((self.root / "config.json").read_bytes())
-        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json"):
+        config_bytes = (self.root / "config.json").read_bytes()
+        self.qwen4 = json.loads(config_bytes).get("model_type") == "qwen4_moe"
+        signature = hashlib.sha256(config_bytes)
+        for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json",
+                     "tiktoken.model", "tokenization_qwen4.py", "encoding_qwen4.py"):
             path = self.root / name
             if path.is_file():
                 signature.update(name.encode())
@@ -161,13 +164,19 @@ class Checkpoint:
         # through from_pretrained(directory), including single-shard exports.
         with (out / "model.safetensors.index.json").open("x", encoding="utf8") as f:
             json.dump(dict(metadata={"total_size": count}, weight_map=weight_map), f, indent=2)
-        for name in ("config.json", "generation_config.json", "processor_config.json",
-                     "preprocessor_config.json", "chat_template.jinja"):
+        files = ("config.json", "generation_config.json", "processor_config.json",
+                 "preprocessor_config.json", "chat_template.jinja", "video_preprocessor_config.json")
+        if self.qwen4:
+            files += ("tokenization_qwen4.py", "encoding_qwen4.py", "processing_qwen4.py",
+                      "qwen4_detector.py", "configuration.json")
+        for name in files:
             if (self.root / name).is_file():
                 shutil.copyfile(self.root / name, out / name)
 
     def validate_text(self, entries):
         expected = {key for key in self.entries if key.startswith("model.language_model.")}
+        if self.qwen4 and "lm_head.weight" in self.entries:
+            expected.add("lm_head.weight")
         if not expected or expected != entries.keys():
             raise ValueError("Incomplete replacement text checkpoint.")
         for name, entry in entries.items():
@@ -279,7 +288,7 @@ class _Group:
 
 
 class LayerStream:
-    """A text-only forward path for local, unquantized Gemma 4 safetensors."""
+    """Text-only forward path for local BF16 Gemma 4 Dense and Qwen4 MoE."""
 
     def __init__(self, model_class, settings, *, defer_cache=False):
         if not torch.cuda.is_available():
@@ -288,29 +297,48 @@ class LayerStream:
         self.store = Checkpoint(path)
         cfg = AutoConfig.from_pretrained(path, local_files_only=True)
         text = cfg.get_text_config()
-        if (text.model_type != "gemma4_text" or text.enable_moe_block
-                or text.hidden_size_per_layer_input or text.num_kv_shared_layers
-                or getattr(cfg, "quantization_config", None)):
-            raise ValueError("Expected unquantized Gemma 4 Dense without per-layer inputs or shared KV layers.")
+        self.qwen4 = cfg.model_type == "qwen4_moe" and text.model_type == "qwen4_moe_text"
+        gemma = (text.model_type == "gemma4_text" and not text.enable_moe_block
+                 and not text.hidden_size_per_layer_input and not text.num_kv_shared_layers)
+        if (not (self.qwen4 or gemma) or getattr(cfg, "quantization_config", None)
+                or getattr(text, "quantization_config", None)):
+            raise ValueError("Expected unquantized Gemma 4 Dense or Qwen4 MoE.")
         self.device = torch.device("cuda:0")
         self.dtype = torch.bfloat16
         self.baseline_scores = {}
         self.trial_engine = None
-        with init_empty_weights(include_buffers=False):
+        with (torch.device("meta") if self.qwen4 else init_empty_weights(include_buffers=False)):
             net = model_class.from_config(cfg, dtype=self.dtype, experts_implementation="eager")
         net.config.name_or_path = settings.model
         if (path / "generation_config.json").is_file():
             net.generation_config = GenerationConfig.from_pretrained(path, local_files_only=True)
         net.eval().requires_grad_(False)
         self.net = net
-        prefix = "model.language_model" if cfg.model_type == "gemma4" else "model"
+        prefix = "model.language_model" if cfg.model_type in ("gemma4", "qwen4_moe") else "model"
         self.text = net.get_submodule(prefix)
+        self.paged_lookups = []
+        if self.qwen4:
+            from .qwen4_stream import prepare_text
+
+            self.paged_lookups = prepare_text(self.text, self.store.entries, prefix)
+            print(f"* Qwen4 MoE BF16 · {len(self.text.layers)} layers · PLE on demand "
+                  "· attention output + shared expert down projection")
         # Only one loading operation runs at a time, including nested leases.
-        self.cache = LayerWeightCache(self.device, bytearray(CHUNK), settings.layer_weight_cache)
+        policy = settings.layer_weight_cache
+        if self.qwen4 and policy.qwen4_vram_target_percent is not None:
+            policy = policy.model_copy(update={"vram_target_percent": policy.qwen4_vram_target_percent})
+        self.cache = LayerWeightCache(self.device, bytearray(CHUNK), policy)
+        self.paged_experts = []
+        if self.qwen4:
+            from .qwen4_experts import ExpertPool, prepare_experts
+
+            self.expert_pool = ExpertPool(self.cache)
+            self.paged_experts = prepare_experts(self.text, self.store.entries, prefix, self.expert_pool)
         self.layers = [_Group(layer, self.cache) for layer in self.text.layers]
         self.embedding = _Group(self.text.embed_tokens, self.cache)
         self.head = _Group(net.lm_head, self.cache)
-        self.norm = _Group(self.text.norm, self.cache)
+        self.finalizer = self.text.hyper_connection_mixer if self.qwen4 else self.text.norm
+        self.norm = _Group(self.finalizer, self.cache)
         self.projections = {}
         self.names = {}
         self._passes = 0
@@ -322,7 +350,8 @@ class LayerStream:
             torch.empty(0, device=self.device, dtype=self.dtype), requires_grad=False
         ))
         entries = self.store.entries
-        consumed = set()
+        consumed = {key for lookup in self.paged_lookups for key in lookup.keys}
+        consumed.update(key for experts in self.paged_experts for key in experts.keys)
         modules = list(self.text.named_modules())
         modules = [(prefix + ("." + k if k else ""), v) for k, v in modules]
         modules.append(("lm_head", net.lm_head))
@@ -334,7 +363,7 @@ class LayerStream:
                 group = self.embedding
             elif relative == "lm_head":
                 group = self.head
-            elif relative == "norm":
+            elif relative == "norm" or (self.qwen4 and relative.split(".")[0] == "hyper_connection_mixer"):
                 group = self.norm
             else:
                 group = None
@@ -352,6 +381,8 @@ class LayerStream:
                     raise ValueError(f"Unsupported, missing or incompatible text weight: {key}")
                 if entry.dtype not in DTYPES:
                     raise ValueError(f"Unsupported source dtype {entry.dtype}: {key}")
+                if self.qwen4 and DTYPES[entry.dtype] != tensor.dtype:
+                    raise ValueError(f"Expected {tensor.dtype} for Qwen4 tensor {key}, got {entry.dtype}")
                 if key.endswith((".o_proj.weight", ".down_proj.weight")) and entry.dtype != "BF16":
                     raise ValueError(f"Expected BF16 ARA weights: {key}")
                 if isinstance(tensor, nn.Parameter) and not tensor.is_meta:
@@ -364,6 +395,10 @@ class LayerStream:
         if unused:
             raise ValueError(f"Unmapped decoder weights: {unused[:3]}")
         largest = max(sum(e.length for *_, e in g.weights) for g in self.layers)
+        if self.qwen4:
+            # Decoding streams one routed row at a time. The full set of experts
+            # is never required as additional permanent workspace.
+            self.cache.block_reserve = max(largest, 256 * 2**20)
         print(f"* Layer streaming: {len(self.layers)} blocks, largest {largest / 2**20:.1f} MiB, "
               f"embedding {entries[prefix + '.embed_tokens.weight'].length / 2**30:.2f} GiB")
         self._last_report = time.monotonic()
@@ -374,9 +409,13 @@ class LayerStream:
         """Keep the BF16 cache off the GPU until the quantized setup context is gone."""
         if not self.cache.uses:
             self.cache.populate([self.embedding, *self.layers, self.norm, self.head])
+            if self.paged_experts:
+                self.expert_pool.configure(self.paged_experts)
             self._last_report = time.monotonic()
 
     def _before_pass(self, module, args):
+        if self.paged_experts:
+            self.expert_pool.begin_pass(self._passes)
         self.cache.check_host_pressure()
         self.cache.file_bytes = 0
 
@@ -384,8 +423,9 @@ class LayerStream:
         self._passes += 1
         now = time.monotonic()
         if self._passes == 1 or now - self._last_report >= 60:
+            extra = " · " + self.expert_pool.report() if self.paged_experts else ""
             print(f"* Decoder pass {self._passes} read "
-                  f"{self.cache.file_bytes / 2**30:.3f} GiB from the weight files.")
+                  f"{self.cache.file_bytes / 2**30:.3f} GiB from the weight files.{extra}")
             self._last_report = now
 
     def bind_adapters(self, model):
@@ -395,7 +435,7 @@ class LayerStream:
             if set(targets) != {"attn.o_proj", "mlp.down_proj"} or any(
                 len(modules) != 1 for modules in targets.values()
             ):
-                raise ValueError(f"Unexpected Gemma 4 Dense projection set at layer {i}.")
+                raise ValueError(f"Unexpected streamed projection set at layer {i}.")
             for modules in targets.values():
                 for mod in modules:
                     key = self.names[id(mod.base_layer)]
@@ -410,7 +450,7 @@ class LayerStream:
 
     @contextmanager
     def text_weights(self, entries):
-        """Resolve all decoder and tied-head reads against the supplied snapshot."""
+        """Resolve decoder, embedding and output head reads against the supplied snapshot."""
         groups = [self.embedding, *self.layers, self.norm, self.head]
         if self.trial_engine is not None or any(g.depth for g in groups):
             raise RuntimeError("Cannot switch the base during an active pass.")
@@ -418,10 +458,14 @@ class LayerStream:
         replacement = {self.store.entries[k]: v for k, v in entries.items()}
         old = [group.weights for group in groups]
         try:
+            for lookup in (*self.paged_lookups, *self.paged_experts):
+                lookup.bind(entries)
             for group, original in zip(groups, old, strict=True):
                 group.weights = [(m, attr, p, replacement[e]) for m, attr, p, e in original]
             yield
         finally:
+            for lookup in (*self.paged_lookups, *self.paged_experts):
+                lookup.bind(self.store.entries)
             for group, original in zip(groups, old, strict=True):
                 group.weights = original
 

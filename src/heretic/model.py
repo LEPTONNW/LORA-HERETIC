@@ -159,13 +159,19 @@ class Model:
 
         # PreTrainedTokenizerBase is the "base class for all tokenizer backends"
         # according to the documentation.
-        self.tokenizer = cast(
-            PreTrainedTokenizerBase,
-            AutoTokenizer.from_pretrained(
-                settings.model,
-                **self.revision_kwargs,
-            ),
-        )
+        from .qwen4_runtime import is_qwen4, require_bf16
+
+        self.qwen4_stream = settings.device_map == "layer-stream" and is_qwen4(settings.model)
+        if self.qwen4_stream:
+            from .qwen4_stream import load_tokenizer
+
+            require_bf16(settings)
+            self.tokenizer = load_tokenizer(settings.model)
+        else:
+            self.tokenizer = cast(
+                PreTrainedTokenizerBase,
+                AutoTokenizer.from_pretrained(settings.model, **self.revision_kwargs),
+            )
 
         # Multimodal models have a processor we'll want to save.
         # For text-only modifications (ARA, abliteration), the processor is
@@ -174,7 +180,7 @@ class Model:
         # that has vision/audio sub-processors but we only do text work),
         # gracefully skip it.
         self.processor = None
-        if get_model_class(settings.model) == AutoModelForImageTextToText:
+        if not self.qwen4_stream and get_model_class(settings.model) == AutoModelForImageTextToText:
             try:
                 self.processor = AutoProcessor.from_pretrained(
                     settings.model,
@@ -520,6 +526,11 @@ class Model:
 
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
         layer = self.get_layers()[layer_index]
+        if getattr(self, "qwen4_stream", False):
+            # Routed experts are packed 3-D parameters, not per-token LoRA targets.
+            attn = (layer.linear_attn.out_proj if layer.layer_type == "linear_attention"
+                    else layer.self_attn.o_proj)
+            return {"attn.o_proj": [attn], "mlp.down_proj": [layer.mlp.shared_expert.down_proj]}
 
         modules = {}
 
@@ -648,6 +659,11 @@ class Model:
             )
             for prompt in prompts
         ]
+
+        if getattr(self, "qwen4_stream", False):
+            from .qwen4_stream import encode_chats
+
+            return encode_chats(self.tokenizer, chats, self.settings.response_prefix)
 
         # This cast is valid because list[str] is the return type
         # for batched operation with tokenize=False.
@@ -1051,22 +1067,16 @@ class Model:
 
     def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
         chat = self._apply_system_role(chat)
-        # This cast is valid because str is the return type
-        # for single-chat operation with tokenize=False.
-        chat_prompt = cast(
-            str,
-            self.tokenizer.apply_chat_template(
-                chat,
-                add_generation_prompt=True,
-                tokenize=False,
-            ),
-        )
+        if getattr(self, "qwen4_stream", False):
+            from .qwen4_stream import encode_chats
 
-        inputs = self.tokenizer(
-            chat_prompt,
-            return_tensors="pt",
-            return_token_type_ids=False,
-        ).to(self.layer_stream.device if self.layer_stream else self.model.device)
+            inputs = encode_chats(self.tokenizer, [chat], None)
+        else:
+            chat_prompt = cast(str, self.tokenizer.apply_chat_template(
+                chat, add_generation_prompt=True, tokenize=False,
+            ))
+            inputs = self.tokenizer(chat_prompt, return_tensors="pt", return_token_type_ids=False)
+        inputs = inputs.to(self.layer_stream.device if self.layer_stream else self.model.device)
 
         streamer = TextStreamer(
             # The TextStreamer constructor annotates this parameter with the AutoTokenizer

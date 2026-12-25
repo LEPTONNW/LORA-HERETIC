@@ -1,0 +1,372 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Route with the original Qwen4 gate, then fetch only the selected BF16 rows."""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from .layer_cache import MIB
+from .memory_tiers import try_buffer
+from .utils import print
+
+if TYPE_CHECKING:
+    from .layer_stream import Entry
+
+
+@dataclass(frozen=True)
+class ExpertRow:
+    gate_up: "Entry"
+    down: "Entry"
+    index: int
+
+
+class _ExpertTransfers:
+    """Two pinned host pages shared by all decoder layers, one copy ahead."""
+
+    def __init__(self, device, size):
+        self.device = device
+        self.host = torch.empty((2, size), dtype=torch.bfloat16, device="cpu", pin_memory=True)
+        self.stream = torch.cuda.Stream(device=device)
+        self.ready = [torch.cuda.Event() for _ in range(2)]
+        self.reusable = [torch.cuda.Event() for _ in range(2)]
+        self.slot = 0
+
+    def acquire(self, size):
+        # The CPU must not modify a pinned source while DMA is reading it.
+        done = self.ready[self.slot]
+        if not done.query():
+            done.synchronize()
+        return self.host[self.slot, :size]
+
+    def submit(self, source, dest, compute):
+        slot = self.slot
+        self.slot ^= 1
+        if dest is None:
+            dest = torch.empty_like(source, device=self.device)
+        # Both freshly allocated storage and evicted pages may have earlier
+        # compute-stream uses. Fork before submitting the preceding expert.
+        self.reusable[slot].record(compute)
+        self.stream.wait_event(self.reusable[slot])
+        with torch.cuda.stream(self.stream), torch.inference_mode():
+            dest.copy_(source, non_blocking=True)
+            self.ready[slot].record(self.stream)
+        return dest, self.ready[slot]
+
+
+class ExpertPool:
+    """Use the existing cache tiers so host pressure, OOM recovery and clear still apply."""
+
+    def __init__(self, cache):
+        self.cache = cache
+        self.gpu_slots = self.ram_slots = 0
+        self.transfers = None
+        self.reset_stats()
+
+    def reset_stats(self):
+        self.active = self.possible = self.on_gpu = self.on_host = self.from_file = 0
+        self.transfer_bytes = self.async_pages = 0
+
+    def begin_pass(self, completed):
+        self.reset_stats()
+        cache = self.cache
+        room = cache.vram_room()
+        if room >= cache.block_reserve:
+            return
+        # CUDA's free counter excludes allocator blocks left over from prefill
+        # and KL. Return idle blocks before considering live expert eviction.
+        if room < 0 or completed % 16 == 0:
+            idle = torch.cuda.memory_reserved(cache.device) - torch.cuda.memory_allocated(cache.device)
+            if idle >= 512 * MIB or (room < 0 and idle > 0):
+                torch.cuda.empty_cache()
+                room = cache.vram_room()
+        if room < 0:
+            # An external workload may have grown. Evict only immutable expert
+            # rows and leave loaded attention, shared experts and adapters alone.
+            released = 0
+            for key in reversed(tuple(cache.gpu)):
+                if isinstance(key[0], ExpertRow):
+                    released += cache.gpu.pop(key).nbytes
+                    if released >= cache.block_reserve - room:
+                        break
+            if released:
+                torch.cuda.empty_cache()
+                print(f"* Qwen4 VRAM pressure · released {released / MIB:.0f} MiB of expert cache")
+
+    def room(self, gpu):
+        cache = self.cache
+        pinned = 0
+        if gpu:
+            available = cache.vram_room() - cache.block_reserve
+            limit = cache.config.vram_limit_mib
+            tier = cache.gpu
+        else:
+            available = cache.ram_room() - 256 * MIB
+            limit = cache.config.ram_limit_mib
+            if self.transfers is not None:
+                pinned = self.transfers.host.nbytes
+            tier = cache.ram
+        if limit is not None:
+            available = min(available, limit * MIB - pinned - sum(t.nbytes for t in tier.values()))
+        return max(0, available)
+
+    def configure(self, modules):
+        # Leave space for dense weights and scratch first. Spread the remainder
+        # across layers instead of making the last layers read only from disk.
+        page = sum(m.page_bytes for m in modules)
+        count = modules[0].num_experts
+        size = max(m.size for m in modules)
+        if (self.cache.device.type == "cuda" and not self.cache.safe_mode
+                and self.room(False) >= 2 * max(m.page_bytes for m in modules)):
+            self.transfers = try_buffer(lambda: _ExpertTransfers(self.cache.device, size))
+        if self.transfers is not None:
+            print(f"* Qwen4 CUDA H2D stream · 2 × {size * 2 / MIB:.2f} MiB pinned RAM")
+        else:
+            print("* Qwen4 H2D on compute stream (pinned buffers unavailable or disabled)")
+        self.gpu_slots = min(count, self.room(True) // page)
+        self.ram_slots = min(count - self.gpu_slots, self.room(False) // page)
+        print(f"* Qwen4 BF16 routed experts on demand · {count}/layer · "
+              f"cache up to {self.gpu_slots} VRAM + {self.ram_slots} RAM per layer")
+
+    def report(self):
+        resident = sum(t.nbytes for k, t in self.cache.gpu.items() if isinstance(k[0], ExpertRow))
+        return (f"routed experts {self.active}/{self.possible} · VRAM {self.on_gpu} "
+                f"RAM {self.on_host} file {self.from_file} · "
+                f"expert transfers {self.transfer_bytes / MIB:.1f} MiB · async H2D {self.async_pages} · "
+                f"GPU expert cache {resident / 2**30:.2f} GiB")
+
+
+def _read_row(files, stack, entry, index, target):
+    handle = files.get(entry.file)
+    if handle is None:
+        handle = files[entry.file] = stack.enter_context(entry.reader())
+    handle.seek(entry.offset + index * len(target))
+    while target:
+        n = handle.readinto(target)
+        if not n:
+            raise EOFError(f"Truncated Qwen4 expert {index} in {entry.file}")
+        target = target[n:]
+
+
+class PagedExperts(nn.Module):
+    """Exact eager expert math, with a page for each gate/up and down pair."""
+
+    def __init__(self, original, entries, prefix, pool):
+        super().__init__()
+        self.pool = pool
+        self.act_fn = original.act_fn
+        self.keys = (prefix + ".gate_up_proj", prefix + ".down_proj")
+        self.shapes = (tuple(original.gate_up_proj.shape), tuple(original.down_proj.shape))
+        self.num_experts, twice_mid, width = self.shapes[0]
+        if self.shapes[1] != (self.num_experts, width, twice_mid // 2) or twice_mid % 2:
+            raise ValueError("Unexpected Qwen4 packed expert dimensions.")
+        self.up_size = twice_mid * width
+        self.size = self.up_size + width * (twice_mid // 2)
+        self.page_bytes = 2 * self.size
+        self.local = None
+        self.bind(entries)
+
+    def bind(self, entries):
+        if self.local is not None:
+            raise RuntimeError("Cannot rebind active Qwen4 experts.")
+        up, down = (entries[k] for k in self.keys)
+        if ((up.shape, down.shape) != self.shapes or up.dtype != "BF16" or down.dtype != "BF16"
+                or up.length != self.num_experts * self.up_size * 2
+                or down.length != self.num_experts * (self.size - self.up_size) * 2):
+            raise ValueError(f"Invalid Qwen4 BF16 expert storage for {self.keys[0]}")
+        cache = self.pool.cache
+        for key in getattr(self, "pages", ()):
+            cache.gpu.pop(key, None)
+            cache.ram.pop(key, None)
+        self.pages = [(ExpertRow(up, down, i), torch.bfloat16) for i in range(self.num_experts)]
+        self.frequency = np.zeros(self.num_experts, dtype=np.float64)
+        self.tier = np.zeros(self.num_experts, dtype=np.int8)
+        self.cold = []
+        self.calls = 0
+
+    def _rank(self, active):
+        # Popularity only affects placement. Neither the route nor a computed
+        # activation is cached. Hysteresis limits churn between successive batches.
+        self.frequency[active] += 1
+        self.calls += 1
+        if self.calls % 32 != 1:
+            return
+        pool = self.pool
+        order = np.argsort(-(self.frequency + self.tier * 2), kind="stable")
+        self.frequency *= 0.5
+        self.tier.fill(0)
+        self.tier[order[:pool.gpu_slots + pool.ram_slots]] = 1
+        self.tier[order[:pool.gpu_slots]] = 2
+        # Keep resident rows usable until a new hot expert really needs their
+        # slot. Releasing them all on every rerank fragments the CUDA allocator.
+        self.cold = [self.pages[i] for i in order[pool.gpu_slots:] if self.pages[i] in pool.cache.gpu]
+        for idx, key in enumerate(self.pages):
+            if self.tier[idx] == 0:
+                pool.cache.ram.pop(key, None)
+
+    @contextmanager
+    def reuse(self):
+        # KL and calibration walk all microbatches of a layer in one lease.
+        # Reuse only the union of rows actually requested in this lease.
+        self.local = {}
+        try:
+            yield
+        finally:
+            self.local = None
+
+    def _fetch(self, active, files, stack):
+        pool = self.pool
+        cache = pool.cache
+        transfers = None if cache.safe_mode else pool.transfers
+        compute = torch.cuda.current_stream(cache.device) if transfers is not None else None
+        pages = self._load(active, files, stack, transfers, compute)
+        if transfers is None:
+            for page, _ in pages:
+                yield page
+            return
+        # Join any outstanding copy even if a read or a kernel raises before
+        # its consumer is queued. Destinations belong to the compute stream.
+        stack.callback(compute.wait_stream, transfers.stream)
+        pending = next(pages)
+        for following in pages:
+            page, ready = pending
+            pending = following
+            if ready is not None:
+                compute.wait_event(ready)
+            yield page
+        page, ready = pending
+        if ready is not None:
+            compute.wait_event(ready)
+        yield page
+
+    def _load(self, active, files, stack, transfers, compute):
+        pool = self.pool
+        cache = pool.cache
+        # Check dynamic room only on demand, at most once per tier per layer.
+        gpu_room = host_room = None
+        for position, idx in enumerate(active):
+            key = self.pages[idx]
+            page = cache.gpu.get(key)
+            if page is None and self.local is not None:
+                page = self.local.get(idx)
+            if page is not None:
+                pool.on_gpu += 1
+                yield page, None
+                continue
+            tier = self.tier[idx] if not cache.safe_mode else 0
+            victim = None
+            if tier == 2:
+                while self.cold:
+                    candidate = self.cold.pop()
+                    # With lookahead the previous page has not run yet.
+                    # Defer this promotion rather than overwrite its weights.
+                    if transfers is not None and position and candidate is self.pages[active[position - 1]]:
+                        self.cold.append(candidate)
+                        tier = 1
+                        break
+                    if candidate in cache.gpu:
+                        victim = candidate
+                        break
+            if victim is None and (tier == 2 or self.local is not None):
+                if gpu_room is None:
+                    gpu_room = pool.room(True)
+                    if self.local and cache.config.vram_limit_mib is not None:
+                        cap = cache.config.vram_limit_mib * MIB
+                        used = sum(t.nbytes for t in cache.gpu.values()) + len(self.local) * self.page_bytes
+                        gpu_room = min(gpu_room, cap - used)
+                if tier == 2 and gpu_room < self.page_bytes:
+                    tier = 1
+            host = cache.ram.get(key)
+            pinned = transfers.acquire(self.size) if transfers is not None else None
+            if host is None:
+                row = key[0]
+                if tier == 1 and host_room is None:
+                    host_room = pool.room(False)
+                retain = tier == 1 and host_room >= self.page_bytes
+                # Read directly into the transfer buffer for transient rows.
+                # A long-lived RAM cache entry always owns separate storage.
+                host = (pinned if pinned is not None and not retain else
+                        torch.empty(self.size, dtype=torch.bfloat16, device="cpu"))
+                raw = memoryview(host.view(torch.uint8).numpy())
+                _read_row(files, stack, row.gate_up, idx, raw[:2 * self.up_size])
+                _read_row(files, stack, row.down, idx, raw[2 * self.up_size:])
+                cache.file_bytes += self.page_bytes
+                pool.from_file += 1
+                if retain:
+                    cache.ram[key] = host
+                    host_room -= self.page_bytes
+            else:
+                pool.on_host += 1
+            page = cache.gpu.pop(victim) if victim is not None else None
+            ready = None
+            if pinned is not None:
+                if host is not pinned:
+                    # One contiguous memcpy. Avoid starting a CPU worker team per row.
+                    memoryview(pinned.view(torch.uint8).numpy())[:] = memoryview(host.view(torch.uint8).numpy())
+                page, ready = transfers.submit(pinned, page, compute)
+                pool.async_pages += 1
+            elif page is not None:
+                with torch.inference_mode():
+                    page.copy_(host, non_blocking=True)
+            else:
+                page = host.to(cache.device, non_blocking=True)
+            pool.transfer_bytes += self.page_bytes
+            if tier == 2:
+                cache.gpu[key] = page
+                cache.ram.pop(key, None)
+                if victim is None:
+                    gpu_room -= self.page_bytes
+            elif self.local is not None and not cache.safe_mode and gpu_room >= self.page_bytes:
+                self.local[idx] = page
+                gpu_room -= self.page_bytes
+            yield page, ready
+
+    def forward(self, hidden_states, top_k_index, top_k_weights):
+        # Original eager order is expert ID, then top-k position, then token.
+        # One CPU transfer replaces a CUDA nonzero/where sync for every expert.
+        ids = top_k_index.T.contiguous().cpu().numpy().reshape(-1)
+        output = torch.zeros_like(hidden_states)
+        if not len(ids):
+            return output
+        if ids.min() < 0 or ids.max() > self.num_experts:
+            raise ValueError("Invalid Qwen4 router index.")
+        counts = np.bincount(ids, minlength=self.num_experts + 1)[:self.num_experts]
+        active = np.flatnonzero(counts)
+        if not active.size:
+            return output
+        self._rank(active)
+        self.pool.active += len(active)
+        self.pool.possible += self.num_experts
+        # A sentinel equal to num_experts is sorted last and skipped as in eager.
+        order = np.argsort(ids, kind="stable")[:int(counts.sum())]
+        coordinates = np.stack(np.divmod(order, hidden_states.shape[0]))
+        coordinates = torch.from_numpy(coordinates).to(hidden_states.device)
+        start = 0
+        with ExitStack() as stack:
+            indices = active.tolist()
+            pages = self._fetch(indices, {}, stack)
+            for idx, page in zip(indices, pages, strict=True):
+                end = start + int(counts[idx])
+                pos, tokens = coordinates[:, start:end].unbind()
+                start = end
+                up = page[:self.up_size].view(self.shapes[0][1:])
+                down = page[self.up_size:].view(self.shapes[1][1:])
+                gate, value = F.linear(hidden_states[tokens], up).chunk(2, dim=-1)
+                partial = F.linear(self.act_fn(gate) * value, down)
+                partial = partial * top_k_weights[tokens, pos, None]
+                output.index_add_(0, tokens, partial.to(output.dtype))
+        return output
+
+
+def prepare_experts(text, entries, prefix, pool):
+    modules = []
+    for i, layer in enumerate(text.layers):
+        name = f"{prefix}.layers.{i}.mlp.experts"
+        experts = PagedExperts(layer.mlp.experts, entries, name, pool)
+        layer.mlp.experts = experts.eval()
+        modules.append(experts)
+    return modules

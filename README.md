@@ -35,6 +35,14 @@ I expect most people running models locally to use a quantized model in the end.
 > [!IMPORTANT]
 > **First run** — Install [Python 3.11 x64](https://www.python.org/downloads/windows/) and [Node.js 22 or later](https://nodejs.org/), then **double-click `Heretic_TUI.bat`**. The launcher sets up a local Python environment. The 314 evaluation prompts and Ink packages are included. If the original model is missing, the TUI shows which file belongs in `models\`.
 
+**Qwen4-35B-A3B (experimental)** supports text-only ARA search and merging with the original BF16 weights. Place the full checkpoint in `models\`, including `tiktoken.model` and the original tokenizer scripts. After the launcher creates the environment, run this command once in PowerShell from the project folder before starting a trial.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --no-deps --only-binary=:all: --target .\.venv\qwen4-bf16 -r .\requirements-qwen4-bf16.txt
+```
+
+The 40-layer decoder loads routed experts on demand. Two pinned host buffers let GPU transfers overlap computation. The Qwen4 VRAM target is 96% including other applications. The cache leaves room for temporary activations, so usage can stay below that target. The quantized trial options below apply to Gemma 4.
+
 **Double-click `Heretic_TUI.bat` in Windows File Explorer.** Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
 
 **Live charts.** Press `F4` to cycle through automatic sizing, a single row of readings, and hidden charts. A terminal of 130 columns by 36 rows or larger gives the graphs and logs more room. Smaller windows prioritize controls and logs.

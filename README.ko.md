@@ -35,6 +35,14 @@ Gemma 4 31B IT를 제 RTX 5090 Laptop에서 돌려 보니 BF16 가중치만 약 
 > [!IMPORTANT]
 > **처음 실행하기** — [Python 3.11 64비트](https://www.python.org/downloads/windows/)와 [Node.js 22 이상](https://nodejs.org/)을 설치하고 **`Heretic_TUI.bat`을 더블클릭**하세요. 가상환경과 필요한 패키지는 자동으로 준비합니다. 평가 문항 314개와 Ink 의존성은 저장소에 포함됩니다. 원본 모델이 없으면 TUI 안에서 `models\` 폴더와 필요한 파일을 안내합니다.
 
+**Qwen4-35B-A3B 실험 지원**은 BF16 원본을 사용하는 텍스트 ARA 탐색과 병합에 적용됩니다. `tiktoken.model`과 원본 토크나이저 스크립트를 포함한 전체 체크포인트를 `models\`에 넣으세요. 실행기가 가상환경을 만든 뒤 첫 Trial을 시작하기 전에 프로젝트 폴더에서 PowerShell로 아래 명령을 한 번 실행하세요.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --no-deps --only-binary=:all: --target .\.venv\qwen4-bf16 -r .\requirements-qwen4-bf16.txt
+```
+
+40개 층에서 선택된 전문가 가중치를 필요할 때 불러오고, 고정 메모리 버퍼 두 개로 GPU 전송과 연산을 겹쳐 처리합니다. Qwen4의 VRAM 목표는 다른 프로그램의 사용량을 포함해 96%입니다. 연산용 여유 공간을 남기므로 실제 사용량이 이보다 낮을 수 있습니다. 아래 양자화 Trial 선택지는 Gemma 4에 적용됩니다.
+
 Windows 파일 탐색기에서 프로젝트 폴더의 **`Heretic_TUI.bat`을 더블클릭**하세요. 첫 화면에서 `Start 새 탐색` 또는 `Resume 이어하기`를 고르고 Enter를 누르면 됩니다.
 
 **실시간 차트**는 `F4`를 누를 때마다 자동 크기 → 한 줄 요약 → 숨김 순으로 전환됩니다. 차트와 로그를 함께 보려면 가로 130열, 세로 36행 이상을 권장합니다. 창이 작아지면 조작 메뉴와 로그를 우선 표시합니다.

@@ -38,6 +38,72 @@ def fill(pool, pages):
 
 
 class ExpertCacheTests(unittest.TestCase):
+    def test_trial4_underfilled_quota_lends_idle_slots_to_busy_layers(self):
+        # The live run stayed at 2,463/2,750. Adding 111 physically affordable
+        # pages still falls short of the old ceiling, so uniform growth stalled.
+        pool = make_pool(initial=2750 * PAGE)
+        pool._groups = [[(ExpertRow(i, i, j), torch.bfloat16) for j in range(256)]
+                        for i in range(40)]
+        resident = [pool.slots_for(i) for i in range(35)] + [53, 0, 0, 0, 0]
+        self.assertEqual(sum(resident), 2463)
+        for group, count in zip(pool._groups, resident):
+            for key in group[:count]:
+                pool.cache.gpu[key] = NS(nbytes=PAGE)
+        for step, allowed in enumerate((42, 84, 111)):
+            pool.cache.free = (2574 - len(pool.cache.gpu)) * PAGE
+            sample(pool, 7)
+            for idx in range(150, 250):
+                pool._misses[1, idx] = 1
+            for idx in range(70, 181):
+                pool._misses[0, idx] = 5
+            pool._misses[2, 0] = 8  # Now resident. Never count the same page twice.
+            pool.begin_pass((step + 1) * 8)
+            self.assertEqual(pool.quota, 2463 + allowed)
+            self.assertEqual(pool.slots_for(0), resident[0] + allowed)
+            self.assertEqual(pool.slots_for(1), resident[1])
+            self.assertEqual(pool.slots_for(39), 0)
+            self.assertEqual(sum(map(pool.slots_for, range(40))), pool.quota)
+            for idx in pool._priority[0]:
+                pool.cache.gpu[pool._groups[0][idx]] = NS(nbytes=PAGE)
+        self.assertEqual(pool._resident_pages(), 2574)
+        pool.cache.free = 0
+        sample(pool)
+        self.assertEqual(pool.quota, 2574)
+        self.assertIn("CUDA room after reserve 0 MiB", pool.report())
+
+    def test_reassigned_slot_overrides_stale_ranking_and_preserves_output(self):
+        up = torch.arange(4 * 4 * 8, dtype=torch.bfloat16).reshape(4, 4, 8) / 128
+        down = torch.arange(4 * 8 * 2, dtype=torch.bfloat16).reshape(4, 8, 2) / 64
+        page = (up.nbytes + down.nbytes) // 4
+        pool = make_pool(layers=2, count=4, page=page, initial=4 * page)
+        Entry = namedtuple("Entry", "layer shape length dtype")
+        original = NS(gate_up_proj=up, down_proj=down, act_fn=torch.nn.functional.silu)
+        layers = []
+        for i in range(2):
+            entries = {"moe." + key: Entry(i, t.shape, t.nbytes, "BF16")
+                       for key, t in (("gate_up_proj", up), ("down_proj", down))}
+            layers.append(PagedExperts(original, entries, "moe", pool))
+        pool.configure(layers)
+        layer = layers[0]
+        layer.frequency[:] = [100, 90, 80, 0]
+        for i, key in enumerate(layer.pages):
+            pool.cache.ram[key] = torch.cat([up[i].flatten(), down[i].flatten()])
+        x = torch.ones((1, 8), dtype=torch.bfloat16)
+        ids = torch.tensor([[0, 1, 3]])
+        scales = torch.tensor([[0.5, 0.25, 0.25]], dtype=torch.bfloat16)
+        expected = layer(x, ids, scales)
+        self.assertEqual(len(pool.cache.gpu), 2)
+        pool.cache.free = page
+        for step in range(8):
+            pool.begin_pass(step)
+            self.assertTrue(torch.equal(layer(x, ids, scales), expected))
+        self.assertEqual((pool.slots_for(0), pool.slots_for(1)), (3, 0))
+        self.assertIn(layer.pages[3], pool.cache.gpu)
+        self.assertNotIn(layer.pages[2], pool.cache.gpu)
+        pool.reset_stats()
+        self.assertTrue(torch.equal(layer(x, ids, scales), expected))
+        self.assertEqual((pool.on_gpu, pool.on_host), (3, 0))
+
     def test_approach_96_percent_in_steps_without_using_scratch(self):
         # Same usable memory and starting occupancy as the 5090 Laptop.
         target = int(23.86 * 1024 * MIB * 0.96)

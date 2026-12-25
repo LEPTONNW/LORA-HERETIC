@@ -204,8 +204,8 @@ class LayerWeightCacheSettings(BaseModel, extra="forbid"):
     """Local hardware policy. A missing cap uses available memory after reserves."""
 
     ram_target_percent: int = Field(default=90, ge=1, le=100)
-    vram_target_percent: int = Field(default=90, ge=1, le=100)
-    qwen4_vram_target_percent: int | None = Field(default=None, ge=1, le=100)
+    vram_target_percent: int | float = Field(default=90, ge=1, le=100)
+    qwen4_vram_target_percent: int | float | None = Field(default=None, ge=1, le=100)
     oom_target_percent: int = Field(default=85, ge=1, le=100)
     kl_activation_ram_mib: NonNegativeInt = 1024
     ram_limit_mib: NonNegativeInt | None = None

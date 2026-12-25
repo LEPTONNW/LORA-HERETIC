@@ -137,20 +137,22 @@ class StagedARA(LayerwiseARA):
             if dest.is_file():
                 continue
             send("phase", text=f"ARA 재최적화   {n}/{len(pending)}   ·   {i}층 {row['mode']}")
-            try:
-                self._fit_one(ctx, i, row, dest)
-            except (MemoryError, RuntimeError, OSError) as error:
-                if not is_oom(error):
-                    raise
-            else:
-                continue
-            # Wait for the failed layer's traceback and GPU tensors to unwind.
             engine = stream.trial_engine
-            if engine is not None:
-                engine.lifetime.close()
-            stream.cache.recover("ARA 재최적화")
-            self._fit_one(ctx, i, row, dest)
-            if engine is not None:
+            retried = False
+            while True:
+                try:
+                    self._fit_one(ctx, i, row, dest)
+                    break
+                except (MemoryError, RuntimeError, OSError) as error:
+                    if not is_oom(error) or (retried and (engine is not None or stream.cache.safe_mode)):
+                        raise
+                # Release the failed layer's traceback before recovering. A
+                # quantized session still closes and reloads only once.
+                if engine is not None:
+                    engine.lifetime.close()
+                stream.cache.recover("ARA 재최적화")
+                retried = True
+            if retried and engine is not None:
                 empty_cache()
                 engine.load()
         empty_cache()

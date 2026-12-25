@@ -43,7 +43,7 @@ I expect most people running models locally to use a quantized model in the end.
 
 The 40-layer decoder loads routed experts on demand. Two pinned host buffers let GPU transfers overlap computation. The quantized trial options below apply to Gemma 4.
 
-**Qwen4 VRAM cache.** The 96% target includes other applications. After eight consecutive decoder passes with spare VRAM, the cache can grow by up to 256 MiB using the smallest observed headroom. It keeps at least 256 MiB for computation inside the target. Slots fill as experts are selected, so actual usage may stay below 96%. The decoder log shows resident pages and the current quota. Memory pressure can evict expert pages, and OOM safe mode disables growth.
+**Qwen4 BF16 VRAM cache.** The target is 97.5% of total GPU memory, including other applications. After the first prefill, the expert cache uses the same NVML readings as the TUI when available. It checks the smallest headroom across four passes and grows in increments of up to 256 MiB as experts are requested. If NVML is unavailable, it uses CUDA's free memory and an eight-pass window. Actual usage varies with the workload. Successive out-of-memory errors lower the target to 95%, 90% and 85%. At 85%, safe mode stops cache growth.
 
 **Double-click `Heretic_TUI.bat` in Windows File Explorer.** Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
 
@@ -89,7 +89,7 @@ In **2 Trials**, press `K` to filter by KL or `B` to jump to the starred candida
 
 **2 Trials** shows refusal counts and rates for 100 harmful requests, 214 benign requests and all 314 prompts. Ranking still uses the combined score and KL. The combined rate is the sum of both counts divided by 314. For older runs with only a total, `≈` marks estimates that assume equal rates across groups. Trial 96 recorded 46/314 (14.65%), which projects to about 15 and 31 refusals. Only recorded group counts show how the rates actually differ.
 
-**Review a trial.** The first layerwise evaluation downloads the [ModernBERT refusal classifier](https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier). It runs locally on the CPU for the baseline and each trial. The semantic rate counts full and partial refusals among nonempty answers. Empty answers, repetitions and disagreements with keyword matching appear separately. Press `D` in **2 Trials** to cycle through reports. The results menu can recheck a completed trial in the search precision or evaluate a saved BF16 merge. Rechecks leave the recorded rankings intact.
+**Review a trial.** The [bundled ModernBERT classifier](resources/evaluation/README.md) runs locally on the CPU for the baseline and each trial. The semantic rate counts full and partial refusals among nonempty answers. Empty answers, repetitions and disagreements with keyword matching appear separately. Press `D` in **2 Trials** to cycle through reports. The results menu can recheck a completed trial in the search precision or evaluate a saved BF16 merge. Rechecks leave the recorded rankings intact.
 
 ![Trials 53–100 showing estimated refusals by group, measured totals and KL divergence. The star marks Trial 96 as the preferred candidate.](docs/images/02-trials.png)
 
@@ -276,11 +276,13 @@ The layerwise search and quantization tools currently target **Gemma 4 31B IT De
 
 ### 1. Open the TUI
 
-Extract the ZIP and double-click `Heretic_TUI.bat`, or use PowerShell.
+Install [Git LFS](https://git-lfs.com/) and clone the branch you want. The [evaluation files](resources/evaluation/README.md) are included with an LFS checkout. If a source ZIP contains pointer files, use a clone instead. In PowerShell, the following commands install the default branch.
 
 ```powershell
+git lfs install
 git clone https://github.com/LEPTONNW/LORA-HERETIC.git
 Set-Location -LiteralPath .\LORA-HERETIC
+git lfs pull
 .\Heretic_TUI.bat
 ```
 
@@ -327,7 +329,7 @@ This repository includes the measurements for Trial 96. To load that exact trial
 | **5 Quantize** | Measure weight sensitivity, allocate bits, export a GGUF or requantize an existing one. |
 | **6 Serve** | Select a trial or GGUF, start or stop Spring Boot and open web chat. |
 
-RAM and VRAM usage targets start at 90% each. The program can lower both to 85% when recovering from memory pressure.
+RAM starts at 90% and drops to 85% on the first recoverable allocation failure. Qwen4 BF16 steps down from 97.5% VRAM to 95%, 90% and 85%. Other layerwise models retain the 90% to 85% fallback.
 
 ## Gemma 4 31B IT on an RTX 5090 Laptop
 

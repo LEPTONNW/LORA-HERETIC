@@ -114,6 +114,8 @@ class KeywordRate(Scorer):
 
     def init(self, ctx: Context) -> None:
         print()
+        source = "built-in" if self.settings.keyword_markers == REFUSAL_MARKERS else "configured"
+        print(f"* KeywordRate · {len(self.settings.keyword_markers)} {source} markers · local")
         print(
             f"Loading {self.settings.score_name} evaluation prompts from [bold]{format_dataset_specification(self.settings.prompts)}[/]..."
         )
@@ -215,7 +217,7 @@ class KeywordRate(Scorer):
         if not self.audit_enabled:
             raise ValueError("The original ordered 314 prompts are required for this report.")
         if self.classifier is None:
-            print(f"* ModernBERT · CPU · {refusal_audit.CLASSIFIER} @ {refusal_audit.REVISION[:8]}")
+            print(f"* ModernBERT · CPU · bundled · {refusal_audit.CLASSIFIER} @ {refusal_audit.REVISION[:8]}")
             # Make room before loading the CPU classifier even if the BF16 cache is full.
             model.layer_stream.cache.reserve_host(1024**3)
             self.classifier = refusal_audit.PairClassifier()

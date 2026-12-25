@@ -173,6 +173,18 @@ class Hardware:
         except (KeyError, AttributeError, OSError):
             self.close()
 
+    def read_vram(self):
+        """Board usage on the selected UUID, shared by the TUI and expert cache."""
+        if self.nvml is None:
+            return None
+        try:
+            mem = (C.c_uint64 * 3)()
+            if not self.nvml.nvmlDeviceGetMemoryInfo(self.device, mem) and 0 <= mem[2] <= mem[0] and mem[0]:
+                return mem[2], mem[0]
+        except (AttributeError, OSError):
+            pass
+        return None
+
     def sample(self):
         cpu = psutil.cpu_percent(interval=None)
         self.cpu = cpu if self._cpu_ready else None
@@ -184,9 +196,8 @@ class Hardware:
         if self.nvml is None:
             return
         try:
-            # nvmlMemory_t is three uint64 fields, nvmlUtilization_t two uint32.
-            mem, util = (C.c_uint64 * 3)(), (C.c_uint32 * 2)()
-            self.vram = None if self.nvml.nvmlDeviceGetMemoryInfo(self.device, mem) else (mem[2], mem[0])
+            self.vram = self.read_vram()
+            util = (C.c_uint32 * 2)()
             self.gpu = None if self.nvml.nvmlDeviceGetUtilizationRates(self.device, util) else util[0]
             if self.gpu is not None:
                 self.sensors["memoryBusy"] = util[1]

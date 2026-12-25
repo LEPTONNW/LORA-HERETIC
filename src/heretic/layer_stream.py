@@ -327,7 +327,7 @@ class LayerStream:
         policy = settings.layer_weight_cache
         if self.qwen4 and policy.qwen4_vram_target_percent is not None:
             policy = policy.model_copy(update={"vram_target_percent": policy.qwen4_vram_target_percent})
-        self.cache = LayerWeightCache(self.device, bytearray(CHUNK), policy)
+        self.cache = LayerWeightCache(self.device, bytearray(CHUNK), policy, qwen4=self.qwen4)
         self.paged_experts = []
         if self.qwen4:
             from .qwen4_experts import ExpertPool, prepare_experts

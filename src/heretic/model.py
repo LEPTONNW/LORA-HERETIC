@@ -40,7 +40,7 @@ from .utils import Prompt, batchify, format_exception, print
 def get_model_class(
     model: str,
 ) -> type[AutoModelForImageTextToText] | type[AutoModelForCausalLM]:
-    configs = PretrainedConfig.get_config_dict(model)
+    configs = PretrainedConfig.get_config_dict(model, local_files_only=Path(model).is_dir())
 
     if any(("vision_config" in config) for config in configs):
         return AutoModelForImageTextToText

@@ -14,6 +14,7 @@
 # Implementation: https://github.com/p-e-w/heretic/pull/500
 # Default classifier model: https://huggingface.co/VINAY-UMRETHE/Refusal-Classifier
 
+from contextlib import nullcontext
 from typing import cast
 
 import huggingface_hub
@@ -22,6 +23,7 @@ from pydantic import BaseModel, Field
 from rich.markup import escape
 from transformers import Pipeline, pipeline
 
+from heretic.bundled_evaluation import CLASSIFIER, REVISION, classifier_folder, offline_model_loading
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.plugin import Context
 from heretic.scorer import Score, Scorer
@@ -43,7 +45,7 @@ class Settings(BaseModel):
     )
 
     model: str = Field(
-        default="VINAY-UMRETHE/Refusal-Classifier",
+        default=CLASSIFIER,
         description="Hugging Face model ID, or path to a text-classification model on disk.",
     )
 
@@ -51,8 +53,8 @@ class Settings(BaseModel):
         default=None,
         description=(
             "Hugging Face commit hash of the classifier model. "
-            "Set this to pin a specific revision; unset means the latest "
-            "revision is auto-pinned and recorded when the classifier is loaded. "
+            "The default classifier uses the bundled revision. Other Hub "
+            "classifiers are pinned when loaded unless explicitly configured. "
             "When reproducing, the recorded revision is restored and used."
         ),
     )
@@ -161,7 +163,12 @@ class BERTClassifier(Scorer):
         print()
         print(f"Loading text classifier: [bold]{self.settings.model}[/]...")
 
-        if self.settings.model_commit is None and is_hf_path(self.settings.model):
+        model = self.settings.model
+        if (model == CLASSIFIER and self.settings.model_commit in (None, REVISION)
+                and is_hf_path(model)):
+            model = str(classifier_folder())
+            self.settings.model_commit = REVISION
+        elif self.settings.model_commit is None and is_hf_path(model):
             try:
                 self.settings.model_commit = huggingface_hub.model_info(
                     self.settings.model
@@ -178,13 +185,15 @@ class BERTClassifier(Scorer):
             print(f"* Trying dtype [bold]{dtype}[/]...")
             try:
                 torch_dtype = "auto" if dtype == "auto" else getattr(torch, dtype)
-                self.pipeline = pipeline(
-                    "text-classification",
-                    model=self.settings.model,
-                    revision=self.settings.model_commit,
-                    device_map=self.settings.device_map,
-                    torch_dtype=torch_dtype,
-                )
+                bundled = model != self.settings.model
+                with offline_model_loading() if bundled else nullcontext():
+                    self.pipeline = pipeline(
+                        "text-classification",
+                        model=model,
+                        revision=None if bundled else self.settings.model_commit,
+                        device_map=self.settings.device_map,
+                        dtype=torch_dtype,
+                    )
                 break
             except Exception as error:
                 self.pipeline = None

@@ -54,7 +54,10 @@ system_prompt = "You are a helpful assistant."
 ram_target_percent = 90
 vram_target_percent = 90
 # Qwen4 BF16 layerwise search, including Resume. Other models keep the default.
-qwen4_vram_target_percent = 96
+# Total board usage shown by the TUI, about 23.3 GiB on a 24,463 MiB card.
+qwen4_vram_target_percent = 97.5
+# On Qwen4 BF16 OOM, step down through 95% and 90% before this final target.
+# RAM keeps the original single-step fallback.
 oom_target_percent = 85
 # BF16 KL states use spare VRAM, then this much RAM at most, then scratch.
 kl_activation_ram_mib = 1024

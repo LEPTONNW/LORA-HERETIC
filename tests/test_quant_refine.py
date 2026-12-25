@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Small CPU tensors, generated GGML blocks and private temporary files only."""
 import hashlib
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -12,6 +13,7 @@ import torch
 
 from heretic import quant_refine as ref, quant_resume as resume, quant_scale as scale
 from heretic import quant_repair as repair, quantization as q, quant_codes as codes
+from heretic import quant_groups as groups
 from heretic.quant_teacher import TeacherCache
 if __package__:
     from .test_quant_scale import decoder, job_fixture
@@ -115,10 +117,115 @@ class RefineTests(TestCase):
             q._dispatch(args)
             run.assert_called_once_with("output", "IQ2_S","model-Refine",prior=meta,
                                         save_mode="separate",quality_mode="refine")
+            for mode in ref.MODES:
+                q._dispatch(["--quality",mode,"--protect-ara",*args[2:]])
+                run.assert_called_with("output", "IQ2_S", "model-Refine", prior=meta,
+                                       save_mode="separate", quality_mode=mode, protect_ara=True)
             for invalid in ("--replace-approved","--fresh-measurements","--bpw"):
                 with self.assertRaises(ValueError):
                     q._dispatch(args[:2]+[invalid]+args[2:])
         self.assertEqual(q.output_name("demo-HQ", "refine"), "demo-Refine")
+
+    def test_protection_resume_pins_the_actual_ara_plan(self):
+        with job_fixture() as (outer, _):
+            args = ["--quality", "refine16", "--protect-ara", "a"*32, "b"*64, "out"]
+            job = resume.Job("d"*32, args)
+            layers = [{"slot":0} for _ in range(60)]
+            layers[34] = dict(slot=-1, mode="attn")
+            layers[42] = dict(slot=1, mode="mlp")
+            layers[53] = dict(slot=2, mode="both")
+            path = outer.path("layerwise-ara.json")
+            plan = dict(trial=96, export_kind="merged", plan=dict(stage=4, layers=layers))
+            path.write_text(json.dumps(plan))
+            o, down = "self_attn.o_proj.weight", "mlp.down_proj.weight"
+            expected = {(34,o), (42,down), (53,o), (53,down)}
+            entries = {f"{groups.PREFIX}layers.{i}.{name}" for i,name in expected}
+            with self.assertRaises(ValueError):
+                groups.bind_protection(job,outer.folder,set(),True)
+            groups.bind_protection(job,outer.folder,entries,True)
+            job.bind("output","IQ2_S","out","source","tokens",Path("work"),"allocator","a"*32)
+            self.assertTrue(json.loads(job.path("card.json").read_bytes())["protect_ara"])
+            restored = resume.Job(job.key)
+            self.assertEqual(restored.state["args"],args)
+            groups.bind_protection(restored,outer.folder,entries,True)
+            self.assertEqual(ref._frozen(restored),expected)
+            with self.assertRaises(ValueError):
+                groups.bind_protection(restored,outer.folder,entries,False)
+            layers[42] = dict(slot=0)
+            path.write_text(json.dumps(plan))
+            with self.assertRaises(ValueError):
+                groups.bind_protection(restored,outer.folder,entries,True)
+            layers[34] = dict(slot=1, mode="invalid")
+            path.write_text(json.dumps(plan))
+            with self.assertRaises(ValueError):
+                groups.bind_protection(restored,outer.folder,entries,True)
+
+    def test_gguf_roundtrip_keeps_only_trial_matrices_byte_identical(self):
+        case = fixtures.CodeTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        gguf = case.gguf
+        o, down = "self_attn.o_proj.weight", "mlp.down_proj.weight"
+        frozen = {(i,o) for i in [34,35,36,*range(38,42),*range(43,53),54]} | {(42,down),(53,down)}
+        with job_fixture() as (job, _):
+            source, target = job.path("parent.gguf"), job.path("a.part")
+            writer = gguf.GGUFWriter(source, "gemma4")
+            paths, names, hdr = {}, {}, {}
+            for i in range(60):
+                paths[i] = {}
+                for role, projection in groups._PROJECTIONS.items():
+                    if role == "attn_v" and i%6 == 5:
+                        continue
+                    name = projection+".weight"
+                    key = paths[i][name] = f"{groups.PREFIX}layers.{i}.{name}"
+                    tensor = names[key] = f"blk.{i}.{role}.weight"
+                    block = case.packed("IQ3_S", (1,256))
+                    hdr[key] = dict(shape=block.shape)
+                    writer.add_tensor(tensor,block.data.reshape(1,-1),raw_dtype=block.kind)
+            writer.write_header_to_file()
+            writer.write_kv_data_to_file()
+            writer.write_tensors_to_file()
+            writer.close()
+            def read(path):
+                return {t.name: t.data.tobytes() for t in gguf.GGUFReader(path).tensors}
+            original = read(source)
+            def model(*args):
+                tensors = {t.name: NS(tensor_type=t.tensor_type,n_elements=t.n_elements,
+                                      data=t.data.copy(),data_offset=t.data_offset)
+                           for t in gguf.GGUFReader(source).tensors}
+                return NS(reader=NS(tensors=tensors,names=names),cfg=NS(vocab_size=41))
+            def train(model, cache, job, schedule, shapes, **kw):
+                self.assertEqual(len(shapes),390)
+                params = {}
+                for i,name,shape in shapes:
+                    self.assertNotIn((i,name),frozen)
+                    params.setdefault(i,{})[name] = torch.full(shape,1.02)
+                return params, []
+            job.state["ara_protection"] = dict(trial=96,matrices=sorted(frozen))
+            with (patch.dict(sys.modules,dense31=NS(paths=paths.__getitem__,gguf=gguf,hdr=hdr)),
+                  patch.object(ref,"TeacherCache"), patch.object(ref,"_model",side_effect=model),
+                  patch.object(ref,"_train",side_effect=train)):
+                ref._fit(job, source, target, {"rolling":True}, 0, .001)
+                ref._verify_frozen(source,target,frozen)
+                edited = read(target)
+                same = {(i,n) for i,layer in paths.items() for n,key in layer.items()
+                        if original[names[key]] == edited[names[key]]}
+                self.assertEqual(same,frozen)
+                self.assertEqual(original,read(source))
+                with self.assertRaises(ValueError):
+                    ref._verify_frozen(source,target,{(34,down)})
+
+    def test_frozen_gains_are_absent_during_cpu_backprop(self):
+        with job_fixture() as (job,schedule), decoder() as (model,shapes):
+            exclude = {(1, "mlp.down_proj.weight"), (0, "self_attn.o_proj.weight")}
+            shapes = [s for s in shapes if s[:2] not in exclude]
+            model.defer_teacher = True
+            model.reader.paged_head = lambda key, teacher: model.head
+            cache = TeacherCache(job, schedule, 41)
+            params, _ = scale._train(model, cache, job, schedule, shapes, segment=(0,2,.001))
+            for i, name in exclude:
+                self.assertNotIn(name, params[i])
+                self.assertTrue(any((p != 1).any() for p in params[i].values()))
 
     def test_strict_scores_and_early_stop(self):
         rank = ref._rank(quality(.4))
@@ -260,15 +367,20 @@ class RefineTests(TestCase):
             rows = list(range(500))
             schedule = dict(batches=[rows]*8, iq_batches=[rows]*8, updates_per_step=1)
             quality_data = dict(layers=[dict(selection_hidden_state_nmse=x) for x in (.1,.4)])
+            frozen_name = "self_attn.o_proj.weight"
+            job.state["ara_protection"] = dict(trial=96, matrices=[[1,frozen_name]])
+            # Both projections are in the same selected layer. Only Down can be repacked.
+            matrices = [(1,frozen_name,block),(1,name,block)]
             with (patch.object(d,"read",side_effect=lambda k,*a:teacher if k==key else read(k)),
                   patch.object(ref,"_model",return_value=model),
-                  patch.object(ref,"_packed",side_effect=lambda reader:iter([(1,name,block)]))):
+                  patch.object(ref,"_packed",side_effect=lambda reader:iter(matrices))):
                 dest = ref._proposal(job,parent,schedule,4,quality_data)
                 self.assertEqual(ref._proposal(job,parent,schedule,4,quality_data),dest)
             self.assertEqual(parent.read_bytes(),original)
             self.assertEqual(dest.stat().st_size,len(original))
             self.assertNotIn("iq_progress",job.state)
             row, = job.state["code_stats"]
+            self.assertEqual(row["matrix"],name)
             self.assertEqual((row["windows"],row["tokens"]),(500,8000))
             self.assertEqual(row["examined"],128*512//8//8)
             self.assertGreater(row["changed"],0)

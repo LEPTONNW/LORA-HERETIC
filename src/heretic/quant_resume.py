@@ -190,7 +190,7 @@ class Job:
             _json(self.path("card.json"), dict(id=self.key, updated=time.time(),
                   quality=_quality(args), gsq_percent=int(args[3]) if plus else None,
                   name=title["name"], profile=title["profile"], source=title["source"],
-                  prior=title["prior"],
+                  prior=title["prior"], protect_ara=bool(self.state.get("ara_protection")),
                   save_only=bool((self.state.get("save_offer") or {}).get("terminal")),
                   replace="--replace-approved" in self.state["args"], status=self.state["stage"],
                   elapsed=int(self.state["elapsed"])))

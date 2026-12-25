@@ -487,7 +487,8 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None, target_bpw=No
     return plan_dir
 
 
-def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save_mode=None, quality_mode="fast", gsq_percent=None):
+def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save_mode=None,
+        quality_mode="fast", gsq_percent=None, protect_ara=False):
     from time import monotonic
     started = monotonic()
     if quality_mode == "high_plus":
@@ -497,6 +498,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     elif gsq_percent is not None:
         raise ValueError("--gsq-percent requires --quality high_plus")
     refining = quality_mode in REFINE_MODES
+    if protect_ara and not refining:
+        raise ValueError("--protect-ara requires a refinement preset")
     if quality_mode not in ("fast", "balanced", "high", *REFINE_MODES) or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
         raise ValueError("Choose Fast for fixed formats.")
     if fresh and not prior and profile != "GSQ":
@@ -565,6 +568,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
             from .quant_calibration import ALIGNED
             if not (folder / "layerwise-ara.json").is_file():
                 raise ValueError("ARA 병합 기록이 없습니다.")
+            from .quant_groups import bind_protection
+            bind_protection(job, folder, store.entries, protect_ara)
             from .quant_refine_mix import RECIPE as refine_mix, RECIPES as refine_mixes
             if "identity" not in job.state:
                 job.state.update(kl_recipe=refine_mix, refine_steps=REFINE_MODES[quality_mode])
@@ -881,13 +886,17 @@ def _dispatch(args):
         quality_mode, args = args[1], args[2:]
     if quality_mode in REFINE_MODES:
         from .quant_repair import _approved_pair, _idle
+        options = {}
+        if args[:1] == ["--protect-ara"]:
+            options["protect_ara"] = True
+            args = args[1:]
         if len(args) != 3:
             raise ValueError("Expected GGUF id, receipt and a separate output name")
         key, receipt, name = args
         _, _, prior = _approved_pair(key, receipt)
         _idle(key)
         if not run(prior["source"], prior["profile"], name, prior=prior,
-                   save_mode="separate", quality_mode=quality_mode):
+                   save_mode="separate", quality_mode=quality_mode, **options):
             raise SystemExit(3)
         return
     options = {}

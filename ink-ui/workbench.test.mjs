@@ -642,6 +642,7 @@ test('refinement presets keep the selected parent and start independent runs',as
     tool.confirmRepair(file)
     const originalName=tool.outputName()
     ui.stats.ggufs.push({...file,id:'9'.repeat(32),name:originalName,folder:'quantization/Q4/'+originalName+'.gguf'})
+    tool.input('',{escape:true})
     tool.confirmRepair(file)
     assert.equal(tool.outputName(),originalName.replace('-'+suffix,'-2-'+suffix))
     for(const lang of languages){
@@ -650,10 +651,48 @@ test('refinement presets keep the selected parent and start independent runs',as
       assert.ok(tool.refineHint.includes(String(steps)))
     }
     assert.ok(tool.outputName().endsWith('-'+suffix))
-    await tool.startRefine(tool.approval)
-    assert.deepEqual(calls,[['--quality',mode,file.id,file.receipt,tool.outputName()]])
+    assert.equal(tool.exportPrompt.ara.id,file.id)
+    tool.input('y',{})
+    assert.equal(tool.approval.protectAra,true)
+    tool.input('',{return:true})
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.deepEqual(calls,[['--quality',mode,'--protect-ara',file.id,file.receipt,tool.outputName()]])
     assert.deepEqual(tool.progress.steps,['Prep','Refine','Verify','Save'])
     tool.job.emit('close',0)
+  }
+})
+
+test('ARA protection popup fits all languages, supports mouse and cancels without launching',()=>{
+  const ui=session(),tool=ui.tools
+  const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/Q4/Test.gguf',source:'output',
+    receipt:'7'.repeat(64),bpw:4.85})
+  ui.setTab(4)
+  tool.selectedQuality='refine'
+  tool.launchQuant=()=>assert.fail('unexpected launch')
+  for(const lang of languages){
+    ui.t=translator(lang)
+    tool.confirmRepair(file)
+    assert.equal(tool.exportPrompt.proceed,true)
+    for(const [columns,rows] of [[59,15],[90,21]]){
+      const lines=Screen({ui,columns,rows}).props.children.map(r=>r.props.data.spans.map(s=>s.text).join(''))
+      for(const label of ['qAraAsk','qAraScope','qAraKeep','qAraTune','qAraResume']){
+        assert.ok(lines.join('\n').includes(ui.t(label)),lang+' '+columns+' '+label)
+      }
+      const y=lines.findIndex(s=>s.includes(ui.t('qSaveYes')) && s.includes(ui.t('qSaveNo')))
+      assert.ok(y>=0)
+      for(const [label,expected] of [['qSaveYes','export'],['qSaveNo','later']]){
+        const x=widthOf(lines[y].slice(0,lines[y].indexOf(ui.t(label))))+1
+        assert.equal(exportActionAt(ui,columns,rows,x,y+1),expected)
+      }
+    }
+    tool.input('',{escape:true})
+    assert.equal(tool.exportPrompt,null)
+    assert.equal(tool.confirming,'')
+    tool.confirmRepair(file)
+    tool.input('',{rightArrow:true})
+    tool.input('',{return:true})
+    assert.equal(tool.approval.protectAra,false)
+    tool.input('',{escape:true})
   }
 })
 
@@ -680,16 +719,22 @@ test('refinement locks the selected GGUF, hides rescan and BPW and always saves 
     assert.ok(screen().includes(ui.t('qMode_refine')))
     assert.ok(screen().includes('0.32800'))
     tool.input('',{return:true})
+    assert.ok(screen().includes(ui.t('qAraAsk')))
+    tool.input('',{return:true})
     assert.equal(tool.confirming,'refine')
+    assert.ok(screen().includes(ui.t('qAraOn')))
     assert.ok(screen().includes(ui.t('qRefineSafe')))
     tool.input('',{escape:true})
   }
   tool.input('',{return:true})
+  tool.input('n',{})
   file.receipt='a'.repeat(64)
   tool.input('',{return:true})
   await new Promise(resolve=>setImmediate(resolve))
   assert.equal(calls.length,0)
   tool.input('',{return:true})
+  tool.input('n',{})
+  assert.ok(screen().includes(ui.t('qAraOff')))
   tool.input('',{return:true})
   await new Promise(resolve=>setImmediate(resolve))
   assert.deepEqual(calls,[['--quality','refine',file.id,file.receipt,tool.outputName()]])
@@ -727,8 +772,12 @@ test('refinement locks the selected GGUF, hides rescan and BPW and always saves 
   assert.ok(screen().includes(ui.t('qRefineStart')))
   assert.ok(screen().includes('round-1-scale KL'))
   const saved={id:'b'.repeat(32),quality:'refine',name:tool.outputName(),prior:file.id,source:'output',
-    status:'refine 12/32',profile:file.profile,replace:false}
+    status:'refine 12/32',profile:file.profile,replace:false,protect_ara:true}
   ui.stats.quantResume=[saved]
+  tool.qIndex=7
+  tool.input('',{return:true})
+  assert.ok(screen().includes(ui.t('qAraOn')))
+  tool.input('',{escape:true})
   await tool.resume(saved)
   assert.deepEqual(calls[1],['--resume',saved.id])
   assert.equal(tool.progress.count,'12/32')

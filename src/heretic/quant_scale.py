@@ -711,13 +711,15 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
     return params, history
 
 
-def _apply(parent, scratch, reader, params):
+def _apply(parent, scratch, reader, params, *, frozen=()):
     """Stream one GGUF from the sealed winner, replacing only scale fields."""
     import dense31 as d
     parent.seek(0)
     scratch.seek(0)
     patches = []
     for i, local, block in _packed(reader):
+        if (i, local) in frozen:
+            continue  # copy() streams the original bytes without repacking scales.
         tensor = reader.tensors[reader.names[d.paths(i)[local]]]
         patches.append((int(tensor.data_offset), block, params[i][local]))
 

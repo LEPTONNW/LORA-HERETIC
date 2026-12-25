@@ -90,6 +90,13 @@ export class Workbench {
     this.exportPrompt=null
     ui.dirty=true
     ui.notice=''
+    if(prompt.ara){
+      if(proceed==null)return
+      if(ui.closing || prompt.ara.key!==this.selectionKey()){ui.notice=ui.t('qSelectionChanged');return}
+      this.approval={...prompt.ara,protectAra:proceed}
+      this.confirming='refine'
+      return
+    }
     if(prompt.start){
       if(!proceed){ui.notice=ui.t('qUltraCancelled');return}
       if(ui.closing || prompt.key!==this.selectionKey()){ui.notice=ui.t('qSelectionChanged');return}
@@ -319,8 +326,8 @@ export class Workbench {
       this.format=file.profile
       this.ui.setTab(4)
       this.qIndex=4
-      this.approval={...file,key:this.selectionKey(),output:this.outputName()}
-      this.confirming='refine'
+      this.exportPrompt={ara:{...file,key:this.selectionKey(),output:this.outputName()},proceed:true}
+      this.ui.dirty=true
       return
     }
     if(this.sourcePath!==file.folder)this.filename=''
@@ -342,11 +349,13 @@ export class Workbench {
     try{await this.refresh()}finally{this.preparing=false}
     const ui=this.ui
     if(ui.closing || this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
-    if(!this.refining || !this.repair || file.key!==this.selectionKey() || file.profile!==this.format ||
+    if(!this.refining || !this.repair || typeof file?.protectAra!=='boolean' ||
+       file.key!==this.selectionKey() || file.profile!==this.format ||
        file.receipt!==this.repair.receipt || file.id!==this.repair.id || file.output!==this.outputName()){
       ui.notice=ui.t('qSelectionChanged');ui.dirty=true;return
     }
-    this.runQuant(['--quality',this.quality,file.id,file.receipt,file.output],file.profile,null,null,true)
+    const flags=file.protectAra?['--protect-ara']:[]
+    this.runQuant(['--quality',this.quality,...flags,file.id,file.receipt,file.output],file.profile,null,null,true)
   }
   launchQuant(args){
     return spawn(this.python,['-u','-m','heretic.quantization',...args],
@@ -407,7 +416,7 @@ export class Workbench {
     await this.refresh()
     this.preparing=false
     if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>
-      ['id','replace','quality','gsq_percent','name','profile','source','prior','save_only'].every(k=>c[k]===saved[k]))){
+      ['id','replace','quality','gsq_percent','name','profile','source','prior','save_only','protect_ara'].every(k=>c[k]===saved[k]))){
       this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
     }
     this.selectedQuality=Object.hasOwn(qualitySuffix,saved.quality)?saved.quality:'high'
@@ -439,6 +448,7 @@ export class Workbench {
     this.jobStatus='toolWorking'
     this.jobBpw=targetBpw
     this.detail=profile+(targetBpw==null?'':' · '+formatBpw(targetBpw)+' bpw')+' · '+this.sourcePath
+    if(this.refining)this.detail+=' · '+ui.t((resuming?card?.protect_ara:args[2]==='--protect-ara')?'qAraOn':'qAraOff')
     this.since=Date.now()
     ui.logs.add(this.detail,'STAGE')
     this.log(job,true)
@@ -527,7 +537,7 @@ export class Workbench {
     if(this.exportPrompt?.disk)return this.diskInput(value,key)
     if(this.exportPrompt){
       const prompt=this.exportPrompt
-      if(prompt.decision){
+      if(prompt.decision || prompt.ara){
         const c=value.toLowerCase()
         if(key.escape || key.ctrl && c==='c' || c==='q')this.answerExport(null)
         else if(!key.ctrl && !key.meta && (c==='y' || c==='n'))this.answerExport(c==='y')

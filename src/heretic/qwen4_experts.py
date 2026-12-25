@@ -61,9 +61,14 @@ class _ExpertTransfers:
 class ExpertPool:
     """Use the existing cache tiers so host pressure, OOM recovery and clear still apply."""
 
+    GROW_INTERVAL = 8
+    GROW_STEP = 256 * MIB
+
     def __init__(self, cache):
         self.cache = cache
         self.gpu_slots = self.ram_slots = 0
+        self._layers = self._extra = self._page_bytes = self._capacity = 0
+        self._headroom = []
         self.transfers = None
         self.reset_stats()
 
@@ -75,11 +80,9 @@ class ExpertPool:
         self.reset_stats()
         cache = self.cache
         room = cache.vram_room()
-        if room >= cache.block_reserve:
-            return
         # CUDA's free counter excludes allocator blocks left over from prefill
         # and KL. Return idle blocks before considering live expert eviction.
-        if room < 0 or completed % 16 == 0:
+        if room < 0 or (room < cache.block_reserve and completed % 16 == 0):
             idle = torch.cuda.memory_reserved(cache.device) - torch.cuda.memory_allocated(cache.device)
             if idle >= 512 * MIB or (room < 0 and idle > 0):
                 torch.cuda.empty_cache()
@@ -95,7 +98,53 @@ class ExpertPool:
                         break
             if released:
                 torch.cuda.empty_cache()
+                if self._layers:
+                    self._set_slots(self._resident_pages())
                 print(f"* Qwen4 VRAM pressure · released {released / MIB:.0f} MiB of expert cache")
+        if not self._layers or cache.safe_mode or room <= cache.block_reserve:
+            self._headroom.clear()
+            return
+        # Use the low-water mark, not the brief free space between batches.
+        # Count driver-free bytes only. Allocator slack may still be in use.
+        self._headroom.append(room - cache.block_reserve)
+        if len(self._headroom) == self.GROW_INTERVAL:
+            spare = min(self._headroom)
+            self._headroom.clear()
+            self._grow(spare)
+
+    def _resident_pages(self):
+        return sum(isinstance(key[0], ExpertRow) for key in self.cache.gpu)
+
+    def _set_slots(self, total):
+        self.gpu_slots, self._extra = divmod(min(total, self._capacity), self._layers)
+
+    @property
+    def quota(self):
+        return self.gpu_slots * self._layers + self._extra
+
+    def slots_for(self, layer):
+        return self.gpu_slots + (layer < self._extra)
+
+    def _grow(self, spare):
+        # Size the quota from *resident* rows. Do not allocate the same free
+        # bytes twice when previous promotions have not been requested yet.
+        current = self.quota
+        if current >= self._capacity or spare < self._page_bytes:
+            return
+        limit = self.cache.config.vram_limit_mib
+        if limit is not None:
+            used = sum(t.nbytes for t in self.cache.gpu.values())
+            spare = min(spare, limit * MIB - used)
+        pages = spare // self._page_bytes
+        if pages <= 0:
+            return
+        target = min(
+            self._capacity, self._resident_pages() + pages, current + self.GROW_STEP // self._page_bytes
+        )
+        if target > current:
+            self._set_slots(target)
+            print(f"* Qwen4 GPU expert quota +{target - current} pages · {target} total · "
+                  f"VRAM target {self.cache.config.vram_target_percent}%")
 
     def room(self, gpu):
         cache = self.cache
@@ -117,27 +166,34 @@ class ExpertPool:
     def configure(self, modules):
         # Leave space for dense weights and scratch first. Spread the remainder
         # across layers instead of making the last layers read only from disk.
-        page = sum(m.page_bytes for m in modules)
         count = modules[0].num_experts
+        self._layers = len(modules)
+        self._capacity = count * self._layers
+        self._page_bytes = max(m.page_bytes for m in modules)
+        self._extra = 0
+        self._headroom.clear()
+        for index, module in enumerate(modules):
+            module.cache_index = index
         size = max(m.size for m in modules)
         if (self.cache.device.type == "cuda" and not self.cache.safe_mode
-                and self.room(False) >= 2 * max(m.page_bytes for m in modules)):
+                and self.room(False) >= 2 * self._page_bytes):
             self.transfers = try_buffer(lambda: _ExpertTransfers(self.cache.device, size))
         if self.transfers is not None:
             print(f"* Qwen4 CUDA H2D stream · 2 × {size * 2 / MIB:.2f} MiB pinned RAM")
         else:
             print("* Qwen4 H2D on compute stream (pinned buffers unavailable or disabled)")
-        self.gpu_slots = min(count, self.room(True) // page)
-        self.ram_slots = min(count - self.gpu_slots, self.room(False) // page)
+        self._set_slots(self.room(True) // self._page_bytes)
+        self.ram_slots = min(count - self.gpu_slots, self.room(False) // sum(m.page_bytes for m in modules))
         print(f"* Qwen4 BF16 routed experts on demand · {count}/layer · "
-              f"cache up to {self.gpu_slots} VRAM + {self.ram_slots} RAM per layer")
+              f"GPU quota {self.quota} pages · RAM up to {self.ram_slots}/layer")
 
     def report(self):
         resident = sum(t.nbytes for k, t in self.cache.gpu.items() if isinstance(k[0], ExpertRow))
         return (f"routed experts {self.active}/{self.possible} · VRAM {self.on_gpu} "
                 f"RAM {self.on_host} file {self.from_file} · "
                 f"expert transfers {self.transfer_bytes / MIB:.1f} MiB · async H2D {self.async_pages} · "
-                f"GPU expert cache {resident / 2**30:.2f} GiB")
+                f"GPU expert cache {resident / 2**30:.2f} GiB "
+                f"({self._resident_pages()}/{self.quota} pages)")
 
 
 def _read_row(files, stack, entry, index, target):
@@ -158,6 +214,7 @@ class PagedExperts(nn.Module):
     def __init__(self, original, entries, prefix, pool):
         super().__init__()
         self.pool = pool
+        self.cache_index = 0
         self.act_fn = original.act_fn
         self.keys = (prefix + ".gate_up_proj", prefix + ".down_proj")
         self.shapes = (tuple(original.gate_up_proj.shape), tuple(original.down_proj.shape))
@@ -187,23 +244,28 @@ class PagedExperts(nn.Module):
         self.tier = np.zeros(self.num_experts, dtype=np.int8)
         self.cold = []
         self.calls = 0
+        self._ranked_slots = None
 
     def _rank(self, active):
         # Popularity only affects placement. Neither the route nor a computed
         # activation is cached. Hysteresis limits churn between successive batches.
         self.frequency[active] += 1
         self.calls += 1
-        if self.calls % 32 != 1:
-            return
         pool = self.pool
+        slots = pool.slots_for(self.cache_index)
+        scheduled = self.calls % 32 == 1
+        if not scheduled and slots == self._ranked_slots:
+            return
+        self._ranked_slots = slots
         order = np.argsort(-(self.frequency + self.tier * 2), kind="stable")
-        self.frequency *= 0.5
+        if scheduled:
+            self.frequency *= 0.5
         self.tier.fill(0)
-        self.tier[order[:pool.gpu_slots + pool.ram_slots]] = 1
-        self.tier[order[:pool.gpu_slots]] = 2
+        self.tier[order[:slots + pool.ram_slots]] = 1
+        self.tier[order[:slots]] = 2
         # Keep resident rows usable until a new hot expert really needs their
         # slot. Releasing them all on every rerank fragments the CUDA allocator.
-        self.cold = [self.pages[i] for i in order[pool.gpu_slots:] if self.pages[i] in pool.cache.gpu]
+        self.cold = [self.pages[i] for i in order[slots:] if self.pages[i] in pool.cache.gpu]
         for idx, key in enumerate(self.pages):
             if self.tier[idx] == 0:
                 pool.cache.ram.pop(key, None)

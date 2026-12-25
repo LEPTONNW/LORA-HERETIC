@@ -41,7 +41,9 @@ I expect most people running models locally to use a quantized model in the end.
 .\.venv\Scripts\python.exe -m pip install --no-deps --only-binary=:all: --target .\.venv\qwen4-bf16 -r .\requirements-qwen4-bf16.txt
 ```
 
-The 40-layer decoder loads routed experts on demand. Two pinned host buffers let GPU transfers overlap computation. The Qwen4 VRAM target is 96% including other applications. The cache leaves room for temporary activations, so usage can stay below that target. The quantized trial options below apply to Gemma 4.
+The 40-layer decoder loads routed experts on demand. Two pinned host buffers let GPU transfers overlap computation. The quantized trial options below apply to Gemma 4.
+
+**Qwen4 VRAM cache.** The 96% target includes other applications. After eight consecutive decoder passes with spare VRAM, the cache can grow by up to 256 MiB using the smallest observed headroom. It keeps at least 256 MiB for computation inside the target. Slots fill as experts are selected, so actual usage may stay below 96%. The decoder log shows resident pages and the current quota. Memory pressure can evict expert pages, and OOM safe mode disables growth.
 
 **Double-click `Heretic_TUI.bat` in Windows File Explorer.** Press `4` to open Settings, choose **English** and press Enter. Press Esc to return to Overview, then choose **Start new search** or **Resume**.
 

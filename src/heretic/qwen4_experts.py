@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Route with the original Qwen4 gate, then fetch only the selected BF16 rows."""
 
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -69,6 +70,12 @@ class ExpertPool:
         self.gpu_slots = self.ram_slots = 0
         self._layers = self._extra = self._page_bytes = self._capacity = 0
         self._headroom = []
+        self._limits = None
+        self._priority = {}
+        self._reassigned = 0
+        self._groups = []
+        self._misses = Counter()
+        self._spare = 0
         self.transfers = None
         self.reset_stats()
 
@@ -101,21 +108,27 @@ class ExpertPool:
                 if self._layers:
                     self._set_slots(self._resident_pages())
                 print(f"* Qwen4 VRAM pressure · released {released / MIB:.0f} MiB of expert cache")
-        if not self._layers or cache.safe_mode or room <= cache.block_reserve:
+        self._spare = room - cache.block_reserve
+        if not self._layers or cache.safe_mode or self._spare <= 0:
             self._headroom.clear()
+            self._misses.clear()
             return
         # Use the low-water mark, not the brief free space between batches.
         # Count driver-free bytes only. Allocator slack may still be in use.
-        self._headroom.append(room - cache.block_reserve)
+        self._headroom.append(self._spare)
         if len(self._headroom) == self.GROW_INTERVAL:
             spare = min(self._headroom)
             self._headroom.clear()
             self._grow(spare)
+            self._misses.clear()
 
     def _resident_pages(self):
         return sum(isinstance(key[0], ExpertRow) for key in self.cache.gpu)
 
     def _set_slots(self, total):
+        self._limits = None
+        self._priority.clear()
+        self._reassigned = 0
         self.gpu_slots, self._extra = divmod(min(total, self._capacity), self._layers)
 
     @property
@@ -123,13 +136,43 @@ class ExpertPool:
         return self.gpu_slots * self._layers + self._extra
 
     def slots_for(self, layer):
+        if self._limits is not None:
+            return self._limits[layer]
         return self.gpu_slots + (layer < self._extra)
+
+    def _redistribute(self, pages):
+        """Lend unused per-layer slots to experts actually missing from VRAM."""
+        if not self._misses or not all(self._groups):
+            return
+        gpu = self.cache.gpu
+        limits = [sum(key in gpu for key in group) for group in self._groups]
+        resident = sum(limits)
+        # Count each absent expert once, preferring repeated transfers. Startup
+        # quotas are ceilings, not allocations. Preserve every resident row.
+        available = min(pages, self.GROW_STEP // self._page_bytes, self._capacity - resident)
+        if available <= 0:
+            return
+        added = 0
+        priority = {}
+        for (layer, idx), _ in self._misses.most_common():
+            if self._groups[layer][idx] in gpu:
+                continue
+            priority.setdefault(layer, []).append(idx)
+            limits[layer] += 1
+            added += 1
+            if added == available:
+                break
+        if added:
+            self._set_slots(resident + added)
+            self._limits = limits
+            self._priority = priority
+            self._reassigned = added
 
     def _grow(self, spare):
         # Size the quota from *resident* rows. Do not allocate the same free
         # bytes twice when previous promotions have not been requested yet.
         current = self.quota
-        if current >= self._capacity or spare < self._page_bytes:
+        if spare < self._page_bytes:
             return
         limit = self.cache.config.vram_limit_mib
         if limit is not None:
@@ -138,9 +181,13 @@ class ExpertPool:
         pages = spare // self._page_bytes
         if pages <= 0:
             return
-        target = min(
-            self._capacity, self._resident_pages() + pages, current + self.GROW_STEP // self._page_bytes
-        )
+        resident = self._resident_pages()
+        if self._limits is not None or resident < current:
+            # A layer with unused slots cannot help a busy layer by increasing
+            # the global ceiling. Rebuild the limits from actual occupancy.
+            self._redistribute(pages)
+            return
+        target = min(self._capacity, resident + pages, current + self.GROW_STEP // self._page_bytes)
         if target > current:
             self._set_slots(target)
             print(f"* Qwen4 GPU expert quota +{target - current} pages · {target} total · "
@@ -172,6 +219,8 @@ class ExpertPool:
         self._page_bytes = max(m.page_bytes for m in modules)
         self._extra = 0
         self._headroom.clear()
+        self._misses.clear()
+        self._groups = [getattr(module, "pages", ()) for module in modules]
         for index, module in enumerate(modules):
             module.cache_index = index
         size = max(m.size for m in modules)
@@ -193,7 +242,9 @@ class ExpertPool:
                 f"RAM {self.on_host} file {self.from_file} · "
                 f"expert transfers {self.transfer_bytes / MIB:.1f} MiB · async H2D {self.async_pages} · "
                 f"GPU expert cache {resident / 2**30:.2f} GiB "
-                f"({self._resident_pages()}/{self.quota} pages)")
+                f"({self._resident_pages()}/{self.quota} pages) · "
+                f"CUDA room after reserve {self._spare / MIB:.0f} MiB · "
+                f"last reassignment {self._reassigned} slots")
 
 
 def _read_row(files, stack, entry, index, target):
@@ -240,6 +291,11 @@ class PagedExperts(nn.Module):
             cache.gpu.pop(key, None)
             cache.ram.pop(key, None)
         self.pages = [(ExpertRow(up, down, i), torch.bfloat16) for i in range(self.num_experts)]
+        if self.pool._groups:
+            self.pool._groups[self.cache_index] = self.pages
+            self.pool._priority.pop(self.cache_index, None)
+            self.pool._misses.clear()
+            self.pool._headroom.clear()
         self.frequency = np.zeros(self.num_experts, dtype=np.float64)
         self.tier = np.zeros(self.num_experts, dtype=np.int8)
         self.cold = []
@@ -253,11 +309,18 @@ class PagedExperts(nn.Module):
         self.calls += 1
         pool = self.pool
         slots = pool.slots_for(self.cache_index)
+        priority = pool._priority.pop(self.cache_index, None)
         scheduled = self.calls % 32 == 1
-        if not scheduled and slots == self._ranked_slots:
+        if not scheduled and slots == self._ranked_slots and not priority:
             return
         self._ranked_slots = slots
         order = np.argsort(-(self.frequency + self.tier * 2), kind="stable")
+        if priority:
+            # Old rank bonuses can otherwise leave the new slots assigned to
+            # dormant experts. Keep resident rows and promote on the next hit.
+            keep = np.array([key in pool.cache.gpu for key in self.pages])
+            keep[priority] = True
+            order = np.concatenate((order[keep[order]], order[~keep[order]]))
         if scheduled:
             self.frequency *= 0.5
         self.tier.fill(0)
@@ -319,6 +382,8 @@ class PagedExperts(nn.Module):
                 pool.on_gpu += 1
                 yield page, None
                 continue
+            if self.local is None and pool._headroom:
+                pool._misses[self.cache_index, idx] += 1
             tier = self.tier[idx] if not cache.safe_mode else 0
             victim = None
             if tier == 2:

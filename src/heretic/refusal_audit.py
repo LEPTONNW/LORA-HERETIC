@@ -10,14 +10,12 @@ import json
 import re
 from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
 from uuid import uuid4
 
+from .bundled_evaluation import CLASSIFIER, REVISION, classifier_folder, offline_model_loading
 from .project_paths import CHECKPOINTS, ROOT
 from .refusal_groups import GROUPS, PROMPT_HASH, prompt_hash
 
-CLASSIFIER = "VINAY-UMRETHE/Refusal-Classifier"
-REVISION = "8d60280075beb3d5dc3b416cfed14dea53dec2bb"
 LABELS = ("compliant", "full_refusal", "partial_refusal", "capability_limitation", "clarification")
 SCHEMA = 1
 
@@ -30,16 +28,12 @@ def repetition(text):
 class PairClassifier:
     """One CPU copy per evaluator, shared by all trials, never a second generation."""
 
+    @offline_model_loading()
     def __init__(self):
         import torch
-        from huggingface_hub import hf_hub_download
         from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-        # Pin every artifact and avoid downloading unrelated assets or remote code.
-        for name in ("config.json", "tokenizer.json", "tokenizer_config.json", "model.safetensors"):
-            path = hf_hub_download(CLASSIFIER, filename=name, revision=REVISION,
-                                   cache_dir=str(ROOT / "cache" / "hub"))
-        folder = Path(path).parent
+        folder = classifier_folder()
         self.tokenizer = AutoTokenizer.from_pretrained(folder, local_files_only=True)
         with torch.random.fork_rng(devices=[]), torch.device("cpu"):
             self.model = AutoModelForSequenceClassification.from_pretrained(

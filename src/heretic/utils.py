@@ -30,6 +30,7 @@ from psutil import Process
 from questionary import Question
 from rich.console import Console
 
+from .bundled_evaluation import bundled_prompts
 from .config import DatasetSpecification, Settings, SingleDatasetSpecification
 from .system import (
     get_accelerator_info_dict,
@@ -195,7 +196,10 @@ def _load_prompts_single(
         if specification.column is None:
             raise ValueError(f'The "column" field is required for datasets: {path}')
 
-        if is_hf_path(path):
+        bundled = bundled_prompts(specification, split_str, specification.column)
+        if bundled is not None:
+            dataset = bundled
+        elif is_hf_path(path):
             # Pin to the latest commit if not already set, so the exact dataset
             # version is recorded for reproducibility.
             if specification.commit is None:

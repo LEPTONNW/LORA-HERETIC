@@ -3,12 +3,15 @@
 
 import unittest
 from collections import namedtuple
+from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import torch
 
 from heretic.qwen4_experts import MIB, ExpertPool, ExpertRow, PagedExperts
+from heretic.config import LayerWeightCacheSettings
+from heretic.layer_cache import GIB, LayerWeightCache, _room
 
 
 PAGE = 6 * MIB
@@ -37,7 +40,108 @@ def fill(pool, pages):
         pool.cache.gpu[ExpertRow("up", "down", i), torch.bfloat16] = NS(nbytes=PAGE)
 
 
+class OOMStepTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("heretic.layer_cache.empty_cache"))
+        self.enterContext(patch("heretic.layer_cache.print"))
+        self.send = self.enterContext(patch("heretic.layer_cache.send"))
+        self.enterContext(patch("heretic.layer_cache._host_memory", return_value=NS(
+            ullTotalPhys=64*GIB, ullAvailPhys=20*GIB, ullAvailPageFile=20*GIB)))
+        self.enterContext(patch.object(torch.cuda, "mem_get_info", return_value=(8*GIB, 24*GIB)))
+
+    def cache(self, target=97.5, qwen4=True):
+        policy = LayerWeightCacheSettings(vram_target_percent=target, qwen4_vram_target_percent=97.5)
+        return LayerWeightCache(torch.device("cuda:0"), bytearray(), policy, qwen4=qwen4)
+
+    def test_qwen4_lowers_each_time_and_then_evicts(self):
+        cache = self.cache()
+        for target in [95, 90, 85]:
+            self.assertTrue(cache.recover("BF16"))
+            self.assertEqual(cache.config.vram_target_percent, target)
+            self.assertEqual(cache.config.ram_target_percent, 85)
+            self.assertEqual(cache.safe_mode, target == 85)
+        cache.gpu["temp"] = NS(nbytes=GIB)
+        self.assertTrue(cache.recover("BF16"))
+        self.assertFalse(cache.gpu)
+        self.assertFalse(cache.recover("BF16"))
+        self.assertEqual(self.send.call_args_list, [
+            call("safe", gpu=p, ram=85) for p in (95, 90, 85)
+        ])
+        self.assertEqual(self.cache().config.vram_target_percent, 97.5)
+
+    def test_lower_start_never_increases_and_gemma_keeps_original_fallback(self):
+        cache = self.cache(93)
+        cache.recover("BF16")
+        self.assertEqual(cache.config.vram_target_percent, 90)
+        cache = self.cache(80)
+        cache.recover("BF16")
+        self.assertEqual(cache.config.vram_target_percent, 80)
+        cache = self.cache(90, qwen4=False)
+        cache.recover("BF16")
+        self.assertTrue(cache.safe_mode)
+        self.assertEqual(cache.config.vram_target_percent, 85)
+
+    def test_repeated_oom_retries_same_refit_and_propagates_other_errors(self):
+        from heretic.modifiers.staged_ara import StagedARA
+
+        cache = self.cache()
+        ctx = NS(get_model=lambda: NS(layer_stream=NS(cache=cache, trial_engine=None)))
+        plan = NS(layers=[dict(slot=-1, mode="test", parameters={})])
+        fit = Mock(side_effect=[torch.cuda.OutOfMemoryError("test") for _ in range(3)] + [None])
+        modifier = NS(_fit_one=fit, bank_id="test", directory=Path("absent-test-folder"))
+        with patch("heretic.modifiers.staged_ara.empty_cache"):
+            StagedARA._refit(modifier, ctx, plan)
+            self.assertEqual(fit.call_count, 4)
+            self.assertEqual(cache.config.vram_target_percent, 85)
+            fit.side_effect = RuntimeError("different error")
+            with self.assertRaisesRegex(RuntimeError, "different error"):
+                StagedARA._refit(modifier, ctx, plan)
+            self.assertEqual(fit.call_count, 5)
+
+
 class ExpertCacheTests(unittest.TestCase):
+    def test_board_limit_uses_real_usage_and_counts_allocator_growth(self):
+        pool = make_pool()
+        pool.cache.config.vram_target_percent = 97.5
+        pool.cache.free = -900 * MIB
+        total = 24463 * MIB
+        used = 22597 * MIB
+        pool._sensor = NS(read_vram=lambda: (used, total))
+        pool._overhead = 693 * MIB
+        # No change to first prefill or the longer-lived KL workspace.
+        self.assertEqual(pool.room(True), 0)
+        self.assertIsInstance(_room(total, total - used, 97.5), int)
+        with patch.object(torch.cuda, "memory_reserved", return_value=21904 * MIB):
+            pool.begin_pass(1)
+            self.assertEqual(pool.room(True), pool.GROW_STEP)
+            self.assertEqual(pool.room(True, temporary=True), 0)
+            used = 23845 * MIB
+            self.assertEqual(f"{used / 2**30:.1f}", "23.3")
+            self.assertEqual(pool.room(True), 0)
+            used = 22597 * MIB
+        with patch.object(torch.cuda, "memory_reserved", return_value=23152 * MIB):
+            self.assertEqual(pool.room(True), 0)  # Stale board sample.
+        pool._sensor = NS(read_vram=lambda: None)
+        self.assertEqual(pool.room(True), 0)
+        pool.cache.safe_mode = True
+        pool._sensor = NS(read_vram=lambda: (used, total))
+        self.assertEqual(pool.room(True), 0)
+
+    def test_board_pressure_evicts_only_disposable_pages(self):
+        pool = make_pool(initial=80 * PAGE)
+        fill(pool, 80)
+        dense = ("dense", torch.bfloat16)
+        pool.cache.gpu[dense] = NS(nbytes=PAGE)
+        pool.cache.config.vram_target_percent = 97.5
+        pool._sensor = NS(read_vram=lambda: (23980 * MIB, 24463 * MIB))
+        with (patch.object(torch.cuda, "memory_reserved", return_value=0),
+              patch.object(torch.cuda, "memory_allocated", return_value=0),
+              patch.object(torch.cuda, "empty_cache")):
+            pool.begin_pass(2)
+        self.assertIn(dense, pool.cache.gpu)
+        self.assertLess(pool.quota, 80)
+        self.assertEqual(pool._resident_pages(), pool.quota)
+
     def test_trial4_underfilled_quota_lends_idle_slots_to_busy_layers(self):
         # The live run stayed at 2,463/2,750. Adding 111 physically affordable
         # pages still falls short of the old ceiling, so uniform growth stalled.

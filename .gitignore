@@ -58,6 +58,7 @@ checkpoints/
 *.gguf
 *.gguf.json
 *.safetensors
+!/resources/evaluation/VINAY-UMRETHE/Refusal-Classifier/model.safetensors
 *.cubin
 *.dll
 *.exe

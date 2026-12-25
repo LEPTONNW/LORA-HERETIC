@@ -5,6 +5,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from weakref import finalize
 
 import numpy as np
 import torch
@@ -76,6 +77,9 @@ class ExpertPool:
         self._groups = []
         self._misses = Counter()
         self._spare = 0
+        self._sensor = None
+        self._overhead = 0
+        self._growth_left = None
         self.transfers = None
         self.reset_stats()
 
@@ -83,17 +87,37 @@ class ExpertPool:
         self.active = self.possible = self.on_gpu = self.on_host = self.from_file = 0
         self.transfer_bytes = self.async_pages = 0
 
+    def _budget(self):
+        """Return signed room and admission guard for disposable expert rows."""
+        cache = self.cache
+        if self._sensor is not None and not cache.safe_mode and self._growth_left is not None:
+            reading = self._sensor.read_vram()
+            if reading is not None:
+                used, total = reading
+                # WDDM reports less free CUDA memory than unused board memory.
+                # Charge new allocator segments even if NVML lags or residency stalls.
+                charged = max(used, torch.cuda.memory_reserved(cache.device) + self._overhead)
+                target = min(int(total * cache.config.vram_target_percent / 100),
+                             total - cache.block_reserve)
+                # The physical margin already covers one streaming block. Leave
+                # space inside the target for allocator segment rounding as well.
+                return target - charged, 24 * MIB
+        return cache.vram_room(), cache.block_reserve
+
     def begin_pass(self, completed):
         self.reset_stats()
         cache = self.cache
-        room = cache.vram_room()
+        # Leave first prefill on the conservative CUDA path. Once its workspace
+        # exists, admit bounded increments of useful BF16 rows on subsequent hits.
+        self._growth_left = self.GROW_STEP if completed and self._sensor is not None else None
+        room, guard = self._budget()
         # CUDA's free counter excludes allocator blocks left over from prefill
         # and KL. Return idle blocks before considering live expert eviction.
-        if room < 0 or (room < cache.block_reserve and completed % 16 == 0):
+        if room < 0 or (self._sensor is None and room < guard and completed % 16 == 0):
             idle = torch.cuda.memory_reserved(cache.device) - torch.cuda.memory_allocated(cache.device)
             if idle >= 512 * MIB or (room < 0 and idle > 0):
                 torch.cuda.empty_cache()
-                room = cache.vram_room()
+                room, guard = self._budget()
         if room < 0:
             # An external workload may have grown. Evict only immutable expert
             # rows and leave loaded attention, shared experts and adapters alone.
@@ -108,7 +132,7 @@ class ExpertPool:
                 if self._layers:
                     self._set_slots(self._resident_pages())
                 print(f"* Qwen4 VRAM pressure · released {released / MIB:.0f} MiB of expert cache")
-        self._spare = room - cache.block_reserve
+        self._spare = room - guard
         if not self._layers or cache.safe_mode or self._spare <= 0:
             self._headroom.clear()
             self._misses.clear()
@@ -116,7 +140,8 @@ class ExpertPool:
         # Use the low-water mark, not the brief free space between batches.
         # Count driver-free bytes only. Allocator slack may still be in use.
         self._headroom.append(self._spare)
-        if len(self._headroom) == self.GROW_INTERVAL:
+        interval = 4 if self._sensor is not None else self.GROW_INTERVAL
+        if len(self._headroom) >= interval:
             spare = min(self._headroom)
             self._headroom.clear()
             self._grow(spare)
@@ -193,11 +218,18 @@ class ExpertPool:
             print(f"* Qwen4 GPU expert quota +{target - current} pages · {target} total · "
                   f"VRAM target {self.cache.config.vram_target_percent}%")
 
-    def room(self, gpu):
+    def room(self, gpu, *, temporary=False):
         cache = self.cache
         pinned = 0
         if gpu:
-            available = cache.vram_room() - cache.block_reserve
+            if temporary:
+                # KL and calibration use different, long-lived workspaces.
+                available = cache.vram_room() - cache.block_reserve
+            else:
+                room, guard = self._budget()
+                available = room - guard
+                if self._growth_left is not None:
+                    available = min(available, self._growth_left)
             limit = cache.config.vram_limit_mib
             tier = cache.gpu
         else:
@@ -221,6 +253,23 @@ class ExpertPool:
         self._headroom.clear()
         self._misses.clear()
         self._groups = [getattr(module, "pages", ()) for module in modules]
+        if (self.cache.device.type == "cuda" and self._sensor is None
+                and self.cache.config.qwen4_vram_target_percent is not None):
+            from .tui_status import Hardware
+
+            sensor = Hardware()
+            reading = sensor.read_vram()
+            if reading is not None:
+                used, total = reading
+                self._sensor = sensor
+                finalize(self, sensor.close)
+                self._overhead = max(0, used - torch.cuda.memory_reserved(self.cache.device))
+                percent = self.cache.config.vram_target_percent
+                print(f"* Qwen4 expert cache · NVML board target {percent}% "
+                      f"({total * percent / 100 / 2**30:.2f}/{total / 2**30:.2f} GiB)")
+            else:
+                sensor.close()
+                print("* Qwen4 board telemetry unavailable · using CUDA memory limits")
         for index, module in enumerate(modules):
             module.cache_index = index
         size = max(m.size for m in modules)
@@ -238,12 +287,18 @@ class ExpertPool:
 
     def report(self):
         resident = sum(t.nbytes for k, t in self.cache.gpu.items() if isinstance(k[0], ExpertRow))
+        reading = self._sensor.read_vram() if self._sensor is not None else None
+        if reading is not None:
+            used, total = reading
+            memory = f"board VRAM {used / 2**30:.1f}/{total / 2**30:.1f}G"
+        else:
+            memory = f"CUDA room after reserve {self._spare / MIB:.0f} MiB"
         return (f"routed experts {self.active}/{self.possible} · VRAM {self.on_gpu} "
                 f"RAM {self.on_host} file {self.from_file} · "
                 f"expert transfers {self.transfer_bytes / MIB:.1f} MiB · async H2D {self.async_pages} · "
                 f"GPU expert cache {resident / 2**30:.2f} GiB "
                 f"({self._resident_pages()}/{self.quota} pages) · "
-                f"CUDA room after reserve {self._spare / MIB:.0f} MiB · "
+                f"{memory} · "
                 f"last reassignment {self._reassigned} slots")
 
 
@@ -400,7 +455,7 @@ class PagedExperts(nn.Module):
                         break
             if victim is None and (tier == 2 or self.local is not None):
                 if gpu_room is None:
-                    gpu_room = pool.room(True)
+                    gpu_room = pool.room(True, temporary=self.local is not None)
                     if self.local and cache.config.vram_limit_mib is not None:
                         cap = cache.config.vram_limit_mib * MIB
                         used = sum(t.nbytes for t in cache.gpu.values()) + len(self.local) * self.page_bytes
@@ -447,6 +502,8 @@ class PagedExperts(nn.Module):
                 cache.ram.pop(key, None)
                 if victim is None:
                     gpu_room -= self.page_bytes
+                    if self.local is None and pool._growth_left is not None:
+                        pool._growth_left -= self.page_bytes
             elif self.local is not None and not cache.safe_mode and gpu_room >= self.page_bytes:
                 self.local[idx] = page
                 gpu_room -= self.page_bytes

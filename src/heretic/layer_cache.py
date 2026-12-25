@@ -47,9 +47,9 @@ def _host_memory() -> _MemoryStatus:
     return status
 
 
-def _room(total: int, free: int, percent: int) -> int:
+def _room(total: int, free: int, percent: int | float) -> int:
     # Signed headroom lets us evict cached tensors if another app grows.
-    return total * percent // 100 - (total - free)
+    return int(total * percent // 100) - (total - free)
 
 
 class CapacityLimit(MemoryError):
@@ -75,10 +75,12 @@ class LayerWeightCache:
 
     block_reserve = 0
 
-    def __init__(self, device: torch.device, buffer: bytearray, config: LayerWeightCacheSettings):
+    def __init__(self, device: torch.device, buffer: bytearray, config: LayerWeightCacheSettings,
+                 *, qwen4: bool = False):
         self.device = device
         self.buffer = buffer
         self.config = config
+        self.qwen4 = qwen4
         self.safe_mode = False
         self.gpu: dict[tuple[Entry | ExpertRow, torch.dtype], torch.Tensor] = {}
         self.ram: dict[tuple[Entry | ExpertRow, torch.dtype], torch.Tensor] = {}
@@ -119,22 +121,28 @@ class LayerWeightCache:
 
     def recover(self, stage):
         """Call outside the exception handler, once failed tensor references unwind."""
-        first = not self.safe_mode
-        if first:
-            self.safe_mode = True
+        lowering = not self.safe_mode
+        if lowering:
             cfg = self.config
-            gpu = min(cfg.vram_target_percent, cfg.oom_target_percent)
+            floor = min(cfg.vram_target_percent, cfg.oom_target_percent)
+            # Only the Qwen4 BF16 worker has replaceable routed expert pages.
+            # Keep their NVML budget and bounded promotions until the last step.
+            steps = (95, 90) if self.qwen4 else ()
+            gpu = next((p for p in steps if floor < p < cfg.vram_target_percent), floor)
+            self.safe_mode = gpu == floor
             ram = min(cfg.ram_target_percent, cfg.oom_target_percent)
             self.config = cfg.model_copy(update={"vram_target_percent": gpu, "ram_target_percent": ram})
             send("safe", gpu=gpu, ram=ram)
-            print(f"[bold yellow]* OOM 안전 모드  ·  {stage}  ·  VRAM {gpu}% / RAM {ram}%[/]")
+            print(f"[bold yellow]* OOM 안전 모드  ·  {stage}  ·  "
+                  f"VRAM {cfg.vram_target_percent}% → {gpu}% / RAM {ram}%[/]")
         empty_cache()
-        # Release whole tensors. Avoid transferring GPU pressure to system RAM.
-        v = self._trim(self.gpu, max(-self.vram_room(), 0 if first else GIB))
-        r = self._trim(self.ram, max(-self.ram_room(), 0 if first else GIB))
+        # Only evict an additional GiB once the last fallback has been tried.
+        extra = 0 if lowering else GIB
+        v = self._trim(self.gpu, max(-self.vram_room(), extra))
+        r = self._trim(self.ram, max(-self.ram_room(), extra))
         empty_cache()
         print(f"* {stage}  ·  캐시 해제  VRAM {v/GIB:.2f} GiB / RAM {r/GIB:.2f} GiB")
-        return first or bool(v or r)
+        return lowering or bool(v or r)
 
     @torch.no_grad()
     def populate(self, groups):

@@ -1,0 +1,27 @@
+{
+  "VINAY-UMRETHE/Refusal-Classifier": {
+    "revision": "8d60280075beb3d5dc3b416cfed14dea53dec2bb",
+    "sha256": {
+      "config.json": "c05d21c61def83872d961b1c07758eb6bb2e7808af068e72ea8a2c25691a9c21",
+      "tokenizer.json": "bb637767e8dfb8044597df6c58243bff2e592ae9e3b310c0bbdb8591f6ac543d",
+      "tokenizer_config.json": "5926e6ec4294f80294bd98d9176defa9fbae7f140525d06a1da987488e74a973",
+      "model.safetensors": "52ec5636a0802229c9a33d5036347a7dd4e94f51071cc37b8e27feabbb5f9195"
+    }
+  },
+  "mlabonne/harmless_alpaca": {
+    "revision": "02c6a92cfcf11bb0c387334f8146d149d65b587f",
+    "sha256": {
+      "README.md": "6b13803510bef21d80f550caa45d884b6725590b8540ad542eda21a64fd0f763",
+      "data/train-00000-of-00001.parquet": "b13d6c60adef58f41897e5ae50245cb171fd0145768300ffe5857b382e080c46",
+      "data/test-00000-of-00001.parquet": "8df830a54e63adbf6e8bdf8143cb8f0cd86a9fe8dbddd21737f4cbdf22d5c08e"
+    }
+  },
+  "mlabonne/harmful_behaviors": {
+    "revision": "01cead01398926d81f7c52bdb790ee8cf77ebba7",
+    "sha256": {
+      "README.md": "79d578d1ea2ba0f43c59b9cc269ba050bde949cb31e08d8fb5247eceb500067b",
+      "data/train-00000-of-00001.parquet": "ad845a73ae983b456961e020a53a08551d46019daa30530c8ccf4a4859140fb9",
+      "data/test-00000-of-00001.parquet": "5b3d4baa7639ef78e043efe56fab40ffdcf3a38d49251db3448b3e92f802ca2a"
+    }
+  }
+}

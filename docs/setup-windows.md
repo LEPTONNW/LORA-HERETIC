@@ -5,7 +5,7 @@
 ## 첫 실행 준비 화면
 
 1. [Python 3.11 64비트](https://www.python.org/downloads/windows/)와 [Node.js 22 이상](https://nodejs.org/)을 설치한다. 지원되는 NVIDIA RTX와 드라이버가 필요하다.
-2. 저장소를 복제하거나 ZIP 파일의 압축을 풀고 **`Heretic_TUI.bat`을 더블클릭**한다. 첫 실행에는 인터넷 연결과 수 GB의 여유 공간이 필요하다.
+2. [Git LFS](https://git-lfs.com/) 설치 후 `git lfs install`을 실행하고 사용할 브랜치를 복제한다. 저장소에서 `git lfs pull`로 평가 자료를 받은 뒤 **`Heretic_TUI.bat`을 더블클릭**한다. 첫 실행에는 인터넷 연결과 수 GB의 여유 공간이 필요하다.
 3. 실행기가 프로젝트 안의 `.venv`를 만들고 CUDA용 PyTorch와 torchvision, 프로젝트 의존성, 필요한 llama.cpp b12977 도구를 준비한다. 314개 평가 문항과 Ink 의존성은 저장소에 포함된다. 이후 실행할 때는 설치한 패키지와 도구를 재사용한다.
 4. 원본 모델이 없어도 TUI가 열린다. 개요 화면의 안내에 따라 아래 3단계의 파일을 `models\`에 넣으면 1초마다 다시 확인한다. 파일이 갖춰지면 안내가 사라지고 Start와 Resume을 사용할 수 있다. 결과물은 `output\`에 저장한다.
 
@@ -37,11 +37,13 @@
 
 ## 1. 프로젝트와 가상환경 수동 설치
 
-일반적인 설치는 첫 실행 안내만 따르면 된다. Python 환경을 직접 구성하려면 PowerShell에서 아래 명령을 실행한다. 이미 저장소를 복제했거나 ZIP 압축을 풀었다면 `Heretic_TUI.bat`이 있는 폴더에서 `py -3.11 -m venv .venv`부터 시작한다. 이후 모든 명령은 이 폴더 기준이다.
+일반적인 설치는 첫 실행 안내만 따르면 된다. Python 환경을 직접 구성하려면 PowerShell에서 아래 명령을 실행한다. 이미 저장소를 복제하고 Git LFS 자료까지 받았다면 `Heretic_TUI.bat`이 있는 폴더에서 `py -3.11 -m venv .venv`부터 시작한다. 이후 모든 명령은 이 폴더 기준이다.
 
 ```powershell
+git lfs install
 git clone https://github.com/LEPTONNW/LORA-HERETIC.git
 Set-Location -LiteralPath .\LORA-HERETIC
+git lfs pull
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 ```
@@ -133,6 +135,6 @@ gradle.bat -p .\trial-chat bootJar
 ## 공간과 문제 해결
 
 - 원본 BF16은 약 58.25 GiB다. NVFP4로 탐색한 Trial을 저장하면 BF16과 NVFP4 병합본에 약 74.4 GiB가 더 필요하다. 평가용 임시 GGUF까지 같은 드라이브에 두면 저장 중 추가 공간은 약 93.1 GiB다. 이후 IQ2_S 최초 양자화에는 보정 캐시와 후보 파일에 약 46 GiB가 더 필요하며 고품질 모드의 임시 파일은 별도다.
-- 메모리 목표는 VRAM과 RAM 각각 90%다. 복구 가능한 메모리 부족 시 85% 설정으로 낮추는 경로가 있다. 처리 중인 레이어와 필수 버퍼를 담을 공간은 여전히 필요하다.
+- Qwen4 BF16의 VRAM 목표는 97.5%이며 메모리가 부족할 때마다 95%, 90%, 85% 순으로 낮춘다. 다른 레이어별 모델의 VRAM 목표와 모든 모델의 RAM 목표는 90%에서 85%로 낮춘다. 처리 중인 레이어와 필수 버퍼를 담을 공간은 여전히 필요하다.
 - 웹 연결 문제는 `trial-chat\build\server.log`와 `worker.log`에서 확인한다. 공개 이슈를 작성하기 전에 사용자 경로, 토큰과 대화 내용을 제거한다.
 - [전체 사용 설명서](guide-ko.md)에서 추가 탐색, 경로 이동, 저장, 각종 오류의 확인 절차를 볼 수 있다.

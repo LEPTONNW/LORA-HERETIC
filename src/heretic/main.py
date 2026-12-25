@@ -35,11 +35,13 @@ for stream in (sys.stdout, sys.stderr):
 
 if os.name == "nt" and os.environ.get("HERETIC_DEVICE_MAP") == "layer-stream":
     os.environ.setdefault("HERETIC_AUTO_CUDA", "1")
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 if os.environ.get("HERETIC_AUTO_CUDA") == "1" and not {"-h", "--help"}.intersection(sys.argv[1:]):
     from .trial_runtime import ensure_torch
 
     ensure_torch()
 
+from .bundled_evaluation import offline_model_loading
 from .config import Settings
 from .project_paths import (
     OUTPUT, STAGED, active_journal, checkpoint_model, export_directory_in_use, journal_path, old_filename,
@@ -545,7 +547,11 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         print(f"* 이번 탐색의 평가 및 병합 기준 [bold]{trial_format or 'BF16'}[/]")
 
     quant_setup = use_quantized and (settings.trial_batch_size == 0 or settings.response_prefix is None)
-    model = Model(settings, defer_layer_cache=quant_setup)
+    local_model = layerwise_job and Path(settings.model).is_dir()
+    if local_model:
+        print("* Local layerwise model · HF Hub offline during loading")
+    with offline_model_loading() if local_model else nullcontext():
+        model = Model(settings, defer_layer_cache=quant_setup)
     if (model.layer_stream is not None and existing_study is not None
             and not reproduction_mode and settings.evaluate_model is None):
         expected = existing_study.user_attrs.get("layer_model")

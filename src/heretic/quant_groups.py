@@ -17,6 +17,52 @@ OUTPUTS = {"attn": "self_attn.o_proj", "mlp": "mlp.down_proj"}
 GROUPS = ("attention", "mlp", "ara_attention", "ara_mlp")
 
 
+def ara_projections(path):
+    """Resolve the exported plan to (zero-based layer, local projection name)."""
+    meta = json.loads(path.read_bytes())
+    plan = meta["plan"]
+    layers = plan["layers"]
+    if (meta.get("export_kind", "merged") != "merged"
+            or not isinstance(layers, list) or len(layers) != 60):
+        raise ValueError("Expected a merged Gemma 4 31B ARA plan")
+    edited = set()
+    for i, row in enumerate(layers):
+        if not isinstance(row, dict) or type(row.get("slot")) is not int or row["slot"] < -1:
+            raise ValueError(f"Invalid ARA slot at layer {i}")
+        if not row["slot"]:
+            continue
+        # The old, unstaged bank applied both projections per nonzero slot.
+        mode = row.get("mode", "both" if "stage" not in plan else None)
+        if mode not in ("attn", "mlp", "both"):
+            raise ValueError(f"Invalid ARA mode at layer {i}")
+        for tag, component in OUTPUTS.items():
+            if mode in (tag, "both"):
+                edited.add((i, component + ".weight"))
+    return meta["trial"], edited
+
+
+def bind_protection(job, folder, entries, enabled):
+    """Resolve the user's choice before calibration and pin it across resumes."""
+    policy = None
+    if enabled:
+        try:
+            trial, edited = ara_projections(folder / "layerwise-ara.json")
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError("ARA 행렬 보호에 필요한 병합 기록을 확인할 수 없습니다.") from exc
+        if type(trial) is not int or trial < 1 or not edited or any(
+            f"{PREFIX}layers.{i}.{local}" not in entries for i, local in edited
+        ):
+            raise ValueError("ARA 보호 대상과 입력 모델이 일치하지 않습니다.")
+        policy = dict(trial=trial, matrices=[list(key) for key in sorted(edited)])
+    if "identity" in job.state and job.state.get("ara_protection") != policy:
+        raise ValueError("ARA 행렬 보호 설정 또는 병합 대상이 체크포인트와 다릅니다.")
+    if policy:
+        job.state["ara_protection"] = policy
+        print(f"Refine · ARA protection ON · Trial {trial} · {len(edited)} matrices", flush=True)
+    else:
+        print("Refine · ARA protection OFF", flush=True)
+
+
 def partition(rows, folder, pair=None):
     """Identify modified *projections*, never every matrix in an edited layer."""
     names = {r["name"] for r in rows}
@@ -28,22 +74,9 @@ def partition(rows, folder, pair=None):
         edited, trial, source = set(), None, "no_ara_metadata"
         path = folder / "layerwise-ara.json"
         if path.is_file():
-            meta = json.loads(path.read_bytes())
-            plan = meta["plan"]
-            layers = plan["layers"]
-            if meta.get("export_kind", "merged") != "merged" or len(layers) != 60:
-                raise ValueError("Expected a merged Gemma 4 31B ARA plan")
-            trial, source = meta["trial"], "layerwise_plan"
-            for i, row in enumerate(layers):
-                if not row["slot"]:
-                    continue
-                # The old, unstaged bank applied both projections per nonzero slot.
-                mode = row.get("mode", "both" if "stage" not in plan else None)
-                if mode not in ("attn", "mlp", "both"):
-                    raise ValueError(f"Invalid ARA mode at layer {i}")
-                for tag, component in OUTPUTS.items():
-                    if mode in (tag, "both"):
-                        edited.add(f"{PREFIX}layers.{i}.{component}.weight")
+            trial, projections = ara_projections(path)
+            source = "layerwise_plan"
+            edited = {f"{PREFIX}layers.{i}.{name}" for i, name in projections}
     if not edited <= names or any(not k.endswith((".self_attn.o_proj.weight", ".mlp.down_proj.weight"))
                                   for k in edited):
         raise ValueError("ARA projection list differs from the sensitivity table")

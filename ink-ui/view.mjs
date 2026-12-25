@@ -560,7 +560,16 @@ function exportDialog(ui,w,height){
   const center=value=>line(pad(Math.floor((inner-size(parts(value)))/2)),value)
   const roomy=height>=19
   edge('╭','╮')
-  if(prompt.decision){
+  if(prompt.ara){
+    line(title(t('qAraAsk'),gold))
+    line(sub(fileTail(prompt.ara.folder,inner)))
+    if(roomy)line()
+    line(title(t('qAraScope'),blue))
+    line(piece(t('qAraKeep'),proceed?mint:soft))
+    line(piece(t('qAraTune'),proceed?soft:mint))
+    if(roomy)line()
+    line(sub(t('qAraResume')))
+  }else if(prompt.decision){
     const d=prompt.decision
     const stage={block_joint:'qStageJoint',scale_kl:'qStageScale',actual_kl:'qStageKL'}[d.stage]
     line(title('!  '+t('qSaveGate'),gold))
@@ -614,13 +623,14 @@ function exportDialog(ui,w,height){
   }
 
   const button=(label,active)=>piece(' '+(active?'› ':'  ')+label+'  ',active?black:ink,true,active?mint:raised)
-  const start=button(t(prompt.decision?'qSaveYes':prompt.disk?'qDiskSave':prompt.start?'qUltraConfirm':'qExport'),proceed)
-  const later=button(t(prompt.decision?'qSaveNo':prompt.start || prompt.disk?'qUltraCancel':'qLater'),proceed===false)
+  const yesNo=prompt.decision || prompt.ara
+  const start=button(t(yesNo?'qSaveYes':prompt.disk?'qDiskSave':prompt.start?'qUltraConfirm':'qExport'),proceed)
+  const later=button(t(yesNo?'qSaveNo':prompt.start || prompt.disk?'qUltraCancel':'qLater'),proceed===false)
   const gap=3, a=widthOf(start.text), b=widthOf(later.text)
   const offset=Math.floor((inner-a-b-gap)/2)
   const buttonRow=lines.length
   line(pad(offset),start,pad(gap),later)
-  center(sub(t(prompt.decision?'qSaveGateKeys':prompt.disk?'qDiskKeys':prompt.start?'qUltraKeys':'qNextKeys')))
+  center(sub(t(prompt.decision?'qSaveGateKeys':prompt.disk?'qDiskKeys':prompt.start || prompt.ara?'qUltraKeys':'qNextKeys')))
   edge('╰','╯')
   const top=Math.floor((height-lines.length)/2)
   const x=left+3+offset+1
@@ -703,6 +713,7 @@ function toolRows(ui,w,space,leftPane=false){
     const c=tool.resumeChoice
     banner(t('qResume'),t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')+' · '+c.status)
     rows.push(inset(w,panel,title(c.source+' · '+c.profile+' · '+c.name,blue)))
+    if(c.quality?.startsWith('refine'))rows.push(inset(w,panel,title(t(c.protect_ara?'qAraOn':'qAraOff'),mint)))
     if(c.status==='save decision')rows.push(inset(w,raised,title(t('qSaveDeferred'),gold)))
     else if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
     rows.push(inset(w,panel,title(t('qResumeAsk'),gold)))
@@ -711,6 +722,7 @@ function toolRows(ui,w,space,leftPane=false){
   if(q && tool.confirming==='refine'){
     const file=tool.approval
     banner(t('qMode_'+tool.quality),file.profile+' · '+formatBpw(file.bpw)+' bpw')
+    rows.push(inset(w,panel,title(t(file.protectAra?'qAraOn':'qAraOff'),mint)))
     rows.push(inset(w,panel,sub(fileTail(file.folder,w-6))))
     rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-9),blue)))
     rows.push(inset(w,panel,piece(tool.refineHint,mint)))

@@ -43,6 +43,34 @@ LEGACY_PAIRED_LR = .003
 VECTOR_KINDS = {kind for kind, (_, width) in SPECS.items() if width > 1}
 
 
+def _frozen(job):
+    policy = job.state.get("ara_protection") if job is not None else None
+    return frozenset(map(tuple, policy["matrices"])) if policy else frozenset()
+
+
+def _verify_frozen(original, candidate, frozen):
+    """Verify the selected GGUF payload against the initial input, across all rounds."""
+    import dense31 as d
+    from .quant_budget import _PROJECTIONS
+
+    roles = {path + ".weight": role for role, path in _PROJECTIONS.items()}
+    expected = {f"blk.{i}.{roles[local]}.weight" for i, local in frozen}
+
+    def fingerprints(path):
+        tensors = {}
+        for tensor in d.gguf.GGUFReader(path).tensors:
+            if tensor.name in expected:
+                digest = hashlib.sha256(memoryview(tensor.data).cast("B")).digest()
+                tensors[tensor.name] = (tensor.tensor_type, tuple(tensor.shape), digest)
+        if tensors.keys() != expected:
+            raise ValueError("GGUF에서 ARA 보호 대상 행렬을 찾을 수 없습니다.")
+        return tensors
+
+    if fingerprints(original) != fingerprints(candidate):
+        raise ValueError("ARA 보호 행렬이 입력 GGUF와 다릅니다. 저장을 중단합니다.")
+    print(f"Refine · ARA · {len(frozen)} protected matrices verified", flush=True)
+
+
 @contextmanager
 def _vram_phase(label):
     """Keep benchmark and optimizer pools separate, including on resume."""
@@ -269,8 +297,9 @@ def _codes(model, path, output, indices, targets, *, job=None, step=None):
     import dense31 as d
 
     matrices = {}
+    frozen = _frozen(job)
     for i, name, block in _packed(model.reader):
-        if i in targets and block.kind.name in VECTOR_KINDS:
+        if i in targets and (i, name) not in frozen and block.kind.name in VECTOR_KINDS:
             matrices.setdefault(i, []).append((name, block))
     full = job is not None
     legacy = not full and len(indices) == 2
@@ -403,7 +432,9 @@ def _proposal(job, parent, schedule, start, quality):
         if "updates_per_step" in schedule:
             if sample != indices:
                 raise ValueError("IQ calibration must cover the full refinement step")
-            eligible = {i for i, _, block in _packed(model.reader) if block.kind.name in VECTOR_KINDS}
+            frozen = _frozen(job)
+            eligible = {i for i, name, block in _packed(model.reader)
+                        if (i, name) not in frozen and block.kind.name in VECTOR_KINDS}
             order = _targets(quality, len(quality["layers"]))
             targets = [i for i in order if i in eligible][:FULL_IQ_LAYERS]
             details = _codes(model, parent, path, sample, targets, job=job, step=start+1)
@@ -427,9 +458,16 @@ def _fit(job, path, scratch, schedule, start, rate):
     shapes = [(i, name, b.data.shape[:2]) for i, name, b in _packed(model.reader)]
     if len(shapes) != 410 or len({i for i, _, _ in shapes}) != 60:
         raise ValueError("Expected 60 Gemma 4 layers and 410 decoder projections")
+    frozen = _frozen(job)
+    if frozen:
+        if not frozen.issubset((i, name) for i, name, _ in shapes):
+            raise ValueError("ARA protection does not match the GGUF decoder")
+        # Omit gains entirely. The frozen weights still participate in the forward
+        # pass and propagate gradients to earlier layers without receiving updates.
+        shapes = [s for s in shapes if s[:2] not in frozen]
     params, history = _train(model, cache, job, schedule, shapes, segment=(start, HALF, rate))
     with path.open("rb") as source, scratch.open("w+b") as target:
-        _apply(source, target, model.reader, params)
+        _apply(source, target, model.reader, params, frozen=frozen)
         checksum = job.seal(target)
     return history, checksum
 
@@ -617,6 +655,11 @@ def refine(job, prior, tmp):
                   calibration_sha256=schedule["sha256"], calibration_tokens=state["kl_calibration"]["tokens"],
                   tokens=sum(s["tokens"] for r in history for s in r["steps"]),
                   kl_direction="source || gguf", optimizer="Lion", teacher="merged ARA BF16")
+    frozen = _frozen(job)
+    report["protect_ara"] = bool(frozen)
+    if frozen:
+        _verify_frozen(original, parent, frozen)
+        report["ara_protection"] = dict(state["ara_protection"], verified=True, count=len(frozen))
     if expanded:
         info = state["kl_calibration"]
         report.update(requested_steps=total, epochs=epochs, inputs_per_step=tokens*epochs//total,

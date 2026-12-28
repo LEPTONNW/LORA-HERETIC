@@ -226,6 +226,47 @@ test('history distinguishes measured group rates from proportional estimates',()
   }
 })
 
+test('trial counts use the search audit and distinguish zero from unmeasured',()=>{
+  const ui=session()
+  const report=(trial,repetition,empty,role='trial')=>{
+    const group=total=>({total,classified:total,keyword:0,semantic:0,
+      keyword_pct:0,semantic_pct:0,full:0,partial:0,empty:0,repetition:0,disagreements:0})
+    const groups={harmful:group(100),xstest:group(214),all:{...group(314),repetition,empty}}
+    return {role,trial,precision:'BF16',groups,file:'mock'}
+  }
+  const details={layers:21,attention:14,mlp:7,refusals:{harmful:3,xstest:5},stage:1}
+  ui.study={scores:[[1,'8/314',.23],[2,'8/314',.01],[3,'8/314',.26]],
+    details:{1:details,2:details,3:details},kl_limit:.1,complete:3,
+    audits:{1:{trial:report(1,209,12),review:report(1,7,8,'review')},
+      2:{trial:report(2,0,0)},3:{saved:report(3,6,1,'saved')}}}
+  ui.setTab(1)
+  for(const lang of languages){
+    ui.t=translator(lang)
+    for(const columns of [59,80,87,88,120,160]){
+      const rows=Screen({ui,columns,rows:36}).props.children
+        .map(line=>line.props.data.spans.map(s=>s.text).join(''))
+      assert.ok(rows.every(r=>widthOf(r)===columns-1))
+      const header=rows.find(r=>r.includes('KL') && r.includes(ui.t('trial')) && !r.includes('★'))
+      const checks=id=>{
+        const i=rows.findIndex(r=>r.includes('#'+id) && r.includes('2.55%'))
+        assert.ok(i>=0)
+        return columns<88?rows[i+1]:rows[i].split(/0\.\d{6}/).at(-1)
+      }
+      if(columns<88){
+        assert.ok(checks(1).includes(ui.t('histRepeat')))
+        assert.ok(checks(1).includes(ui.t('auditEmpty')))
+      }else{
+        assert.ok(header.includes(ui.t('histRepeat')) && header.includes(ui.t('auditEmpty')))
+        assert.ok(!header.includes('층 수'))
+      }
+      assert.match(checks(1),/209\D+12\b/)
+      assert.match(checks(2),/\b0\D+0\b/)
+      assert.match(checks(3),/—\D+—/)
+      if(columns>=120)assert.match(checks(1),/209\s+12\s+14\s+7\b/)
+    }
+  }
+})
+
 test('Korean audit keeps the 214-group label and both metrics visible',()=>{
   const ui=session()
   ui.language='ko'

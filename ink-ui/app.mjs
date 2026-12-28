@@ -21,7 +21,7 @@ function App() {
     // Ink's key object currently omits function keys.
     function functionKeys(bytes) {
       const seq=String(bytes)
-      if (/^\x1b(?:OS|\[14~|\[\[D|\[S)$/.test(seq) && !ui.tools.exportPrompt && !ui.editing && !ui.tools.editing) {
+      if (/^\x1b(?:OS|\[14~|\[\[D|\[S)$/.test(seq) && !ui.trialSave && !ui.tools.exportPrompt && !ui.editing && !ui.tools.editing) {
         ui.telemetry.mode=(ui.telemetry.mode+1)%3
         refresh()
       }
@@ -36,6 +36,7 @@ function App() {
         if(action){ui.tools.answerExport(action==='export'); refresh()}
         return
       }
+      if(ui.trialSave)return
       const tab=tabAt(ui,process.stdout.columns,process.stdout.rows,x,y)
       if (tab<0 || tab===ui.tab) return
       ui.notice=''
@@ -60,7 +61,7 @@ function App() {
   })
   usePaste(text=>{
     if(ui.tools.exportPrompt?.disk){ui.tools.input(text,{});refresh();return}
-    if(ui.tools.exportPrompt)return
+    if(ui.tools.exportPrompt || ui.trialSave)return
     if (ui.tab===4 && ui.tools.editing) {ui.tools.input(text,{});refresh();return}
     if (ui.editing && !ui.tab) {ui.edit(text,{}); refresh()}
   })

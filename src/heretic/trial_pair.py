@@ -95,7 +95,7 @@ def entry_for(original, item, gg, path, size, handle=None):
                        item, codec, handle)
 
 
-def trial_entries(store, base, precision, expected, destination):
+def trial_entries(store, base, precision, expected, destination, *, gg=None):
     """Verify the same name/scale/code stream as Trial evaluation, once before writing."""
     from .trial_llama import libraries
 
@@ -113,7 +113,8 @@ def trial_entries(store, base, precision, expected, destination):
     if free < required:
         raise OSError(f"ARA BF16과 {precision} 동시 저장에 약 {required/2**30:.2f} GiB가 필요합니다. "
                       f"{parent} 여유 공간은 {free/2**30:.2f} GiB입니다.")
-    _, gg = libraries()
+    if gg is None:
+        _, gg = libraries()
     entries = {}
     size = os.fstat(file.fileno()).st_size
     digest = hashlib.sha256(precision.encode())
@@ -135,7 +136,7 @@ def trial_entries(store, base, precision, expected, destination):
     return entries
 
 
-def export_pair(saved, trial, base, changed):
+def export_pair(saved, trial, base, changed, *, gg=None, progress=None):
     """Copy unchanged packed matrices verbatim. Re-encode updated matrices from the merged shards."""
     from .trial_llama import libraries
 
@@ -147,10 +148,12 @@ def export_pair(saved, trial, base, changed):
     target = saved.root/(name+".gguf")
     part = target.with_suffix(".gguf.partial")
     stream = SimpleNamespace(store=saved, layers=range(60), cache=SimpleNamespace(safe_mode=False))
-    _, gg = libraries()
+    if gg is None:
+        _, gg = libraries()
     print(f"* ARA · BF16 + {precision} · re-encoding {len(changed)} projections", flush=True)
     with part.open("x+b") as f:
-        result = write_base(stream, gg, f, precision, export_name=name, reuse=(source, packed, changed))
+        result = write_base(stream, gg, f, precision, export_name=name, reuse=(source, packed, changed),
+                            progress=progress)
         f.flush()
         os.fsync(f.fileno())
         size = f.tell()

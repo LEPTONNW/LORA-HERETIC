@@ -27,6 +27,19 @@ CUDA = Path(os.environ.get("HERETIC_CHAT_CUDA", TOOLS / "cuda-b12977"))
 RUNTIME = Path(os.environ.get("HERETIC_CHAT_RUNTIME", TOOLS / "runtime-b12977"))
 
 
+def quantizer():
+    """Load the Trial codecs for CPU conversions without initializing a CUDA backend."""
+    # prepare_windows installs the same CPU codec even when chat hasn't run yet.
+    packaged = TOOLS / "bin-b12977"
+    if ("HERETIC_CHAT_CUDA" not in os.environ
+            and (not (CUDA / "ggml-base.dll").is_file() or not RUNTIME.is_dir())
+            and (packaged / "ggml-base.dll").is_file()):
+        with os.add_dll_directory(str(packaged)):
+            return C.CDLL(str(packaged / "ggml-base.dll"))
+    with os.add_dll_directory(str(CUDA)), os.add_dll_directory(str(RUNTIME)):
+        return C.CDLL(str(CUDA / "ggml-base.dll"))
+
+
 def _tools():
     # Use the same converter and GGUF tensor layout as this installation of ggml.
     old = sys.path[:]

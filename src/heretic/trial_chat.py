@@ -114,13 +114,18 @@ def selection(req):
     return s, digest, plan
 
 
-def adapter_pairs(store, names, run, plan):
+def adapter_pairs(store, names, run, plan, *, journal_dir=STAGED):
+    """Replay immutable A/B factors for GGUF chat or a native history export."""
     from safetensors import safe_open
     from .modifiers.staged_search import COMPONENTS
 
-    directory = STAGED / "layers" / run
+    if not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{64})", run):
+        raise ValueError("Invalid Trial bank directory")
+    directory = journal_dir / "layers" / run
     for i, row in enumerate(plan["layers"]):
         slot = row["slot"]
+        if type(slot) is not int:
+            raise ValueError(f"{i}층 후보 번호 오류")
         if slot == 0:
             continue
         if slot == -1:
@@ -138,14 +143,25 @@ def adapter_pairs(store, names, run, plan):
             if slot > 0:
                 info = json.loads(metadata["record"])
                 if (info["bank_id"] != plan["bank_id"] or info["layer"] != i
+                        or slot >= len(info["choices"]) or info["choices"][slot]["slot"] != slot
                         or info["choices"][slot]["parameters"] != row["parameters"]):
                     raise ValueError(f"{i}층 후보 기록 불일치")
             elif metadata["key"] != key:
                 raise ValueError(f"{i}층 재최적화 가중치 불일치")
-            for component in COMPONENTS[row["mode"]]:
-                name = f"model.language_model.layers.{i}." + component.replace("attn.", "self_attn.") + ".weight"
+            # Before staged search, a nonzero slot always included both projections.
+            mode = row.get("mode", "both" if "stage" not in plan else None)
+            for component in COMPONENTS[mode]:
+                base = f"model.language_model.layers.{i}."
+                if component == "attn.o_proj":
+                    targets = ("self_attn.o_proj", "linear_attn.out_proj") if store.qwen4 else ("self_attn.o_proj",)
+                else:
+                    targets = ("mlp.shared_expert.down_proj",) if store.qwen4 else ("mlp.down_proj",)
+                matches = [base + key + ".weight" for key in targets if base + key + ".weight" in store.entries]
+                if len(matches) != 1:
+                    raise ValueError(f"{i}층 {component} 대상 가중치를 확인할 수 없습니다.")
+                name = matches[0]
                 a, b = (f.get_tensor(f"{prefix}{component}.0.{side}") for side in "AB")
-                yield names[name], a, b, store.entries[name].shape, 1
+                yield name if names is None else names[name], a, b, store.entries[name].shape, 1
 
 
 @contextmanager
@@ -234,10 +250,8 @@ def base_file(s, store, expected):
             yield paths[0], *inspect_base(file, s.precision, store, expected)
         return
     from .trial_engine import _scratch
-    from .trial_gguf import CUDA, RUNTIME, write_base
-    # Conversion needs only the quantizer, not the llama.cpp CPU backend.
-    with os.add_dll_directory(str(CUDA)), os.add_dll_directory(str(RUNTIME)):
-        gg = C.CDLL(str(CUDA / "ggml-base.dll"))
+    from .trial_gguf import quantizer, write_base
+    gg = quantizer()
     emit("status", text=f"평가용 {s.precision} 임시 파일 준비 중")
     stream = SimpleNamespace(store=store, layers=range(60), cache=SimpleNamespace(safe_mode=True))
     with _scratch("chat-base") as file:

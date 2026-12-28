@@ -150,3 +150,29 @@ class PairTests(TestCase):
 
     def test_existing_bf16_only(self):
         self.assertEqual(pair.paired_source(self.store,None),({},None))
+
+    def test_history_export_without_inference_backend(self):
+        from heretic import history_export, trial_engine
+        from heretic.layer_stream import AdapterFactors
+
+        target = self.root / "history"
+        target.mkdir()
+        key = pair.PREFIX + "layers.0.self_attn.o_proj.weight"
+        projections = {key: AdapterFactors(torch.full((1, 256), .25), torch.ones(2, 1))}
+        with (self.root / "reference.gguf").open("x+b") as file:
+            packed = tg.write_base(self.stream, self.gg, file, "NVFP4")
+        events = []
+        with (patch.object(trial_engine, "PROJECT", self.root),
+              patch.object(tg, "TOOLS", QUANT_TOOLS),
+              patch.object(tg, "CUDA", self.root / "missing-cuda"),
+              patch.object(tg, "RUNTIME", self.root / "missing-runtime"),
+              patch.dict(os.environ),
+              patch.object(trial_llama, "libraries", side_effect=AssertionError("GPU backend"))):
+            os.environ.pop("HERETIC_CHAT_CUDA", None)
+            info = history_export.save_merged(target, self.store, projections, 2**20, "NVFP4",
+                                              packed.digest, 8, lambda phase, **kw: events.append(phase))
+        self.assertEqual(info["repacked"], [key])
+        self.assertEqual(info["reused"], 410)
+        self.assertEqual(info["signature"], Checkpoint(target).signature)
+        self.assertTrue((target / info["name"]).is_file())
+        self.assertTrue({"weights", "base", "pair", "verify"} <= set(events))

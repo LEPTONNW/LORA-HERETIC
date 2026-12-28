@@ -17,6 +17,43 @@ from .project_paths import CHECKPOINTS, ROOT, STAGED, active_journal
 from .refusal_groups import trial_counts
 
 
+def model_label(folder: Path) -> str:
+    """Identify the local model without opening weights or loading Transformers."""
+    try:
+        cfg = json.loads((folder / "config.json").read_bytes())
+    except (OSError, ValueError):
+        return "—"
+    if not isinstance(cfg, dict):
+        return "—"
+    text = cfg.get("text_config") or cfg
+    if not isinstance(text, dict):
+        return "—"
+    kind = cfg.get("model_type") or text.get("model_type")
+    layers = text.get("num_hidden_layers")
+    name = ""
+    for key in ("model_id", "_name_or_path", "name_or_path"):
+        value = cfg.get(key)
+        if isinstance(value, str) and value.isprintable():
+            name = Path(value.strip()).name
+            if name and name.casefold() != "models":
+                break
+            name = ""
+
+    if kind in ("qwen4_moe", "qwen4_moe_text"):
+        if (layers == 40 and text.get("hidden_size") == 2048
+                and text.get("num_experts") == 256 and text.get("num_experts_per_tok") == 8):
+            return "Qwen4 35B A3B"
+        return name or "Qwen4 MoE"
+    if kind in ("gemma4", "gemma4_text"):
+        if layers == 60 and not text.get("enable_moe_block"):
+            it = name.lower().endswith("-it") or (not name and (folder / "chat_template.jinja").is_file())
+            return "Gemma 4 31B IT" if it else "Gemma 4 31B"
+        return name or "Gemma 4"
+    if name:
+        return name
+    return kind.replace("_", " ") if isinstance(kind, str) and kind and kind.isprintable() else "—"
+
+
 @dataclass
 class Snapshot:
     precision: str = ""

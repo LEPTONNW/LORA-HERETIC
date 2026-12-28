@@ -11,7 +11,7 @@ from .project_paths import MODEL, ROOT, STAGED, PROJECT_ID, active_journal, miss
 from .qwen4_runtime import display_cache_policy
 from .quantization import PROFILES, TARGETS, RCO, sources, models
 from .quant_budget import MANUAL_LIMITS, MODELSIZE
-from .tui_status import Hardware, Snapshot, in_use
+from .tui_status import Hardware, Snapshot, in_use, model_label
 
 
 def _catalog():
@@ -61,7 +61,7 @@ def monitor():
                 sources=[s for s in sources() if not missing or s["folder"] != "models"],
                 ggufs=list(_catalog()),
                 **sample, busy=in_use(),
-                model=str(MODEL), journal=str(STAGED), fresh=str(STAGED),
+                model=str(MODEL), modelLabel=model_label(MODEL), journal=str(STAGED), fresh=str(STAGED),
                 legacy=False, total=settings["n_trials"],
                 limits=[limits["vram_target_percent"], limits["ram_target_percent"]],
             )

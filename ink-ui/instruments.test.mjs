@@ -91,6 +91,25 @@ test('calibration and holdout metrics stay separate, including across jobs',()=>
   assert.equal(ui.telemetry.comparison,null)
 })
 
+test('the header follows model metadata even when the study does not change',()=>{
+  const ui=uiForTest()
+  ui.study.precision='BF16'
+  const path='D:\\Heretic\\models'
+  for(const modelLabel of ['Gemma 4 31B IT','Qwen4 35B A3B','—']){
+    ui.accept({...ui.stats,model:path,modelLabel})
+    for(const [columns,rows] of [[140,38],[80,26],[59,15]]){
+      const header=lines(ui,columns,rows).slice(0,rows<20?1:4).join('\n')
+      assert.ok(header.includes(modelLabel),header)
+      assert.ok(header.includes('BF16'),header)
+      assert.equal(header.includes('Gemma'),modelLabel.startsWith('Gemma'))
+      assert.ok(!header.includes(path))
+    }
+  }
+  ui.accept({...ui.stats,modelLabel:'테스트 모델 '.repeat(24)})
+  assert.equal(width(lines(ui,100,26)[0]),99)
+  assert.ok(lines(ui,100,26)[0].includes('…'))
+})
+
 test('six screens and navigation remain aligned in all locales and compact mode',()=>{
   const ui=uiForTest()
   for(const lang of languages){

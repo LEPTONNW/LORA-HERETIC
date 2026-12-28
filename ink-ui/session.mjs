@@ -2,7 +2,7 @@
 import {Workbench} from './workbench.mjs'
 import {Telemetry} from './telemetry.mjs'
 import {spawn} from 'node:child_process'
-import {readdirSync} from 'node:fs'
+import {readdirSync, statSync} from 'node:fs'
 import {homedir} from 'node:os'
 import {dirname, join, sep} from 'node:path'
 import {createInterface} from 'node:readline'
@@ -45,6 +45,7 @@ export class Session {
   index = 0
   historyIndex = null
   historyStart = null
+  trialSave = null
   auditRole = ''
   openingChat = false
   eligible = false
@@ -106,6 +107,7 @@ export class Session {
     return {focus,start,lastStart}
   }
   scrollHistory(delta) {
+    if (this.trialSave) return
     const length=this.historyRows.length
     if (!length) return
     this.notice=''
@@ -114,6 +116,80 @@ export class Session {
     const next=Math.max(0,Math.min(length-1,focus+delta))
     this.historyIndex=next===length-1 ? null : next
     this.historyStart=this.historyIndex===null ? null : Math.max(0,Math.min(lastStart,start+delta))
+  }
+  openTrialSave() {
+    if (this.stats.missingModel) {this.notice=this.t('missingModel');return}
+    const list=this.historyRows
+    const {focus}=this.historyWindow(list.length)
+    const row=list[focus]
+    if(!row){this.notice=this.t('noResults');return}
+    if(this.tools.job || this.tools.preparing){this.notice=this.t('qBusy');return}
+    const {run_id:run,layer_model:signature,precision}=this.study
+    if(this.issue || !signature || !precision){this.notice=this.t('checkpointError');return}
+    // Freeze the displayed Trial, including when the history was following the newest row.
+    this.historyIndex=focus
+    let bytes=0
+    try {
+      const folder=join(root,'models')
+      for(const name of readdirSync(folder)){
+        if(/^model(?:-.*)?\.safetensors$/i.test(name))bytes+=statSync(join(folder,name)).size
+      }
+    } catch {bytes=0}
+    this.trialSave={trial:row[0],run:run||'',signature,precision,label:this.stats.modelLabel,
+      bytes,merged:false,state:'select'}
+  }
+  trialSaveInput(c,key) {
+    const p=this.trialSave
+    if(p.state==='saving')return
+    if(key.escape || c==='q' || (key.ctrl && c==='c') || (p.state!=='select' && key.return)){
+      this.trialSave=null
+      return
+    }
+    if(p.state!=='select')return
+    if(key.upArrow || key.downArrow || key.leftArrow || key.rightArrow || key.tab)p.merged=!p.merged
+    if(!key.return)return
+    const s=this.study
+    if(this.issue || (s.run_id||'')!==p.run || s.layer_model!==p.signature ||
+       s.precision!==p.precision || !s.scores.some(([id])=>id===p.trial)){
+      this.trialSave=null
+      this.notice=this.t('qSelectionChanged')
+      return
+    }
+    this.startTrialSave(p)
+  }
+  startTrialSave(p,launch=spawn) {
+    p.state='saving'
+    p.phase='check'
+    const kind=p.merged?'merged':'adapter'
+    const proc=launch(python,['-u','-m','heretic.history_export','--trial',String(p.trial),
+      '--run',p.run,'--signature',p.signature,'--precision',p.precision,'--kind',kind],
+      {...childOptions,env:{...childOptions.env,HF_HUB_OFFLINE:'1',CUDA_VISIBLE_DEVICES:'-1'}})
+    proc.stdin.end()
+    this.logs.add('Trial #'+p.trial+' · '+this.t(p.merged?'trialMerged':'trialAdapter')+' → output','SAVE')
+    lines(proc.stdout,msg=>{
+      if(msg.event==='done')p.folder=msg.folder
+      else if(msg.event==='error')p.error=clean(msg.message)
+      else if(['check','bank','base','adapter','weights','verify','pair'].includes(msg.event)){
+        p.phase=msg.event
+        p.percent=msg.percent
+      }
+      this.dirty=true
+    },line=>{if(line)this.logs.add(clean(line),'SAVE')})
+    createInterface({input:proc.stderr,crlfDelay:Infinity}).on('line',line=>{
+      if(line){p.lastLine=clean(line);this.logs.add(p.lastLine,'WARN')}
+    })
+    proc.once('error',error=>{p.error=error.message})
+    proc.once('close',code=>{
+      if(code===0 && p.folder){
+        p.state='done'
+        this.logs.add(join(root,'output',p.folder),'SAVE')
+      }else{
+        p.state='error'
+        p.error=p.error||p.lastLine||this.t('exitCode',code)
+        this.logs.add(p.error,'ERROR')
+      }
+      this.dirty=true
+    })
   }
   openTrialChat() {
     if (this.stats.missingModel) {this.notice=this.t('missingModel');return}
@@ -390,6 +466,7 @@ export class Session {
     this.notice = ''
     const c = value.toLowerCase()
     const interrupt = key.ctrl && c === 'c'
+    if (this.trialSave && !this.tools.exportPrompt) {this.trialSaveInput(c,key);return}
     if ((this.tools.exportPrompt || this.tab>=4) && this.tools.input(value,key))return
     if (this.tools.job && (interrupt || (!this.tab && (key.escape || c==='q')))){
       this.setTab(4); this.tools.confirming='cancel';return
@@ -428,6 +505,7 @@ export class Session {
       return
     }
     if (this.tab === 1) {
+      if (key.return) {this.openTrialSave();return}
       if (c==='w') {this.openTrialChat();return}
       if (c==='d') {
         const {focus}=this.historyWindow(this.historyRows.length)

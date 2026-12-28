@@ -59,6 +59,14 @@ class Entry:
         return result.to(dtype)
 
 
+@dataclass(frozen=True)
+class AdapterFactors:
+    """An immutable selection from the Trial bank, without a live PEFT model."""
+    a: torch.Tensor
+    b: torch.Tensor
+    scale: float = 1.0
+
+
 class Checkpoint:
     def __init__(self, root: Path):
         self.root = root.resolve(strict=True)
@@ -111,7 +119,7 @@ class Checkpoint:
             raise ValueError("Missing tensors from the checkpoint index.")
         self.signature = signature.hexdigest()
 
-    def export(self, directory, limit, projections, *, precision, text_entries):
+    def export(self, directory, limit, projections, *, precision, text_entries, progress=None):
         """Merge a selected trial into its own base. Keep vision and other weights intact."""
         if precision == "BF16":
             if text_entries is not None:
@@ -139,6 +147,7 @@ class Checkpoint:
             shards[-1].append(name)
             used += entry.length
         weight_map = {}
+        written = 0
         for number, keys in enumerate(shards, 1):
             filename = f"model-{precision}-{number:05}-of-{len(shards):05}.safetensors"
             offset = 0
@@ -158,6 +167,9 @@ class Checkpoint:
                 f.write(data)
                 for name in keys:
                     self._write_tensor(f, entries[name], projections.get(name), precision != "BF16")
+                    written += entries[name].length
+                    if progress:
+                        progress(written, count)
                 if f.tell() != 8 + len(data) + offset:
                     raise IOError(f"Unexpected shard length in {filename}")
         # The conventional index makes precision-tagged files discoverable
@@ -188,8 +200,12 @@ class Checkpoint:
     @torch.no_grad()
     def _write_tensor(output, entry, projection, trial_fp16):
         if projection is not None:
-            a = projection.lora_A["default"].weight.detach().cpu()
-            b = projection.lora_B["default"].weight.detach().cpu()
+            if isinstance(projection, AdapterFactors):
+                a, b, scale = projection.a, projection.b, projection.scale
+            else:
+                a = projection.lora_A["default"].weight.detach().cpu()
+                b = projection.lora_B["default"].weight.detach().cpu()
+                scale = projection.scaling["default"]
             if trial_fp16:
                 # write_adapter feeds FP16 factors to the quantized evaluator.
                 # Round exactly once, then accumulate the merge in FP32.
@@ -218,7 +234,7 @@ class Checkpoint:
                 if len(buf) != n * row_size:
                     raise EOFError(str(entry.file))
                 w = torch.frombuffer(buf, dtype=dtype).view(n, cols)
-                w.add_((b[start : start + n] @ a) * projection.scaling["default"])
+                w.add_((b[start : start + n] @ a) * scale)
                 if not torch.isfinite(w).all():
                     raise ValueError("Non-finite weight while merging the adapter.")
                 output.write(buf)

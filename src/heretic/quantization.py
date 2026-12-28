@@ -46,7 +46,8 @@ def plain(path):
 def sources():
     candidates = [OUTPUT]
     if OUTPUT.is_dir() and plain(OUTPUT):
-        candidates.extend(sorted(OUTPUT.iterdir()))
+        candidates.extend(sorted(p for p in OUTPUT.iterdir()
+                                 if not (p.name.startswith(".trial-") and p.name.endswith(".partial"))))
     candidates.append(MODEL)
     result = []
     for folder in candidates:

@@ -17,6 +17,7 @@ from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 from .project_paths import MODEL, PROJECT_ID, ROOT, STAGED, checkpoint_model, staged_journal
+from .study_lock import marker_busy
 from .tui_status import Hardware, Snapshot
 from .trial_chat_context import (
     ANSWER, BUDGET, CACHES, CONTEXT, CONTEXTS, kv_sizes, options, prepare_chat,
@@ -79,7 +80,7 @@ def catalog():
 def selection(req):
     path = staged_journal()
     s = Snapshot.read(path)
-    if not s.finished and path.with_suffix(".jsonl.active").exists():
+    if not s.finished and marker_busy(path.with_suffix(".jsonl.active")):
         raise ValueError("탐색이 진행 중입니다. 결과 선택 메뉴가 열리면 다시 시도하세요.")
     if not s.staged or s.precision not in FORMATS:
         raise ValueError("양자화된 4단계 ARA 기록을 선택해 주세요.")

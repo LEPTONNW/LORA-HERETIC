@@ -15,6 +15,7 @@ import psutil
 
 from .project_paths import CHECKPOINTS, ROOT, STAGED, active_journal
 from .refusal_groups import trial_counts
+from .study_lock import marker_busy
 
 
 def model_label(folder: Path) -> str:
@@ -185,7 +186,7 @@ class Snapshot:
 
 
 def in_use():
-    return any(any(d.glob("*.jsonl.active")) for d in (STAGED, CHECKPOINTS)) or any(
+    return any(marker_busy(p) for d in (STAGED, CHECKPOINTS) for p in d.glob("*.jsonl.active")) or any(
         ROOT.glob(".heretic-trial-*.gguf")
     )
 

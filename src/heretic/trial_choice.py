@@ -11,6 +11,7 @@ from uuid import uuid4
 from questionary import Choice
 
 from .project_paths import ROOT, journal_path
+from .study_lock import acquire_marker
 from .tui_bridge import prompts as questionary
 from .utils import print
 from .win_recycle import recycle as _recycle
@@ -23,10 +24,7 @@ def study_lease(journal):
     if any(ROOT.glob(".heretic-trial-*.gguf")):
         raise RuntimeError("평가용 임시 GGUF가 사용 중입니다. 기존 Heretic 작업을 먼저 종료해 주세요.")
     try:
-        fd = os.open(
-            str(journal) + ".active",
-            os.O_CREAT | os.O_EXCL | os.O_TEMPORARY | os.O_RDWR,
-        )
+        fd = acquire_marker(journal)
     except FileExistsError as error:
         raise RuntimeError("같은 체크포인트를 다른 Heretic 작업에서 사용 중입니다.") from error
     try:

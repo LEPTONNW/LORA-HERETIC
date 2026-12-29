@@ -735,14 +735,47 @@ class Model:
             skip_special_tokens=skip_special_tokens,
         )
 
-    def _evaluation_batches(self, prompts: list[Prompt], evaluate: Callable):
+    def _evaluation_batches(self, prompts: list[Prompt], evaluate: Callable, *, pipeline=False):
         """Retry only failed streamed batches, preserving prompt order and count."""
         size = self.settings.batch_size
         if size < 1:
             raise ValueError("Choose a batch size before evaluation.")
+        pool = getattr(self.layer_stream, "expert_pool", None) if pipeline else None
         offset = 0
         while offset < len(prompts):
             batch = prompts[offset : offset + size]
+            if (pool is not None and pool.schedule is not None and pool.schedule.peer is not None
+                    and not pool.pair_disabled
+                    and not pool.reference_mode and pool.transfers is not None
+                    and 1 < size <= 32 and offset + 2 * size <= len(prompts)
+                    and not self.model.training and self.layer_stream.trial_engine is None
+                    and not torch.is_autocast_enabled("cuda")):
+                from .qwen4_pipeline import PipelineMismatch, generate_pair
+
+                following = prompts[offset + size : offset + 2 * size]
+                try:
+                    pair = generate_pair(self.layer_stream, lambda: evaluate(batch),
+                                         lambda: evaluate(following), rows=size)
+                except PipelineMismatch as error:
+                    pool.pair_disabled = True
+                    recover = False
+                    print(f"* {error} · retrying both BF16 batches in order")
+                except (MemoryError, RuntimeError, OSError) as error:
+                    if not is_oom(error):
+                        raise
+                    pool.pair_disabled = True
+                    recover = True
+                    print("* Qwen4 dual KV memory limit · retrying one original batch at a time")
+                else:
+                    yield from pair
+                    offset += 2 * size
+                    continue
+                # Neither lane has published a result. Release both KV caches
+                # before retrying at the unchanged physical batch size.
+                if recover:
+                    self.layer_stream.cache.recover("Qwen4 BF16 dual batch")
+                else:
+                    empty_cache()
             try:
                 result = evaluate(batch)
             except (MemoryError, RuntimeError, OSError) as error:
@@ -765,7 +798,8 @@ class Model:
         responses = []
 
         for result in self._evaluation_batches(
-            prompts, lambda batch: self.get_responses(batch, skip_special_tokens=skip_special_tokens)
+            prompts, lambda batch: self.get_responses(batch, skip_special_tokens=skip_special_tokens),
+            pipeline=True,
         ):
             responses.extend(result)
             if self.layer_stream is not None:

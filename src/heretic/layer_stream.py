@@ -18,7 +18,6 @@ from torch import nn
 from transformers import AutoConfig, GenerationConfig
 
 from .layer_cache import LayerWeightCache
-from .project_paths import export_directory_in_use
 from .utils import get_file_sha256, print
 
 CHUNK = 16 * 1024**2
@@ -131,7 +130,7 @@ class Checkpoint:
             self.validate_text(text_entries)
             entries = self.entries | text_entries
         out = Path(directory).resolve()
-        if out.is_relative_to(self.root) or export_directory_in_use(out):
+        if out.is_relative_to(self.root) or out.exists() and any(out.iterdir()):
             raise ValueError("Choose a new or empty output folder for the merged model.")
         out.mkdir(exist_ok=True, parents=True)
         budget = parse_size_to_int(limit) if isinstance(limit, str) else limit
@@ -348,6 +347,13 @@ class LayerStream:
         if self.qwen4:
             from .qwen4_experts import ExpertPool, prepare_experts
 
+            self.decode_batch = settings.batch_size
+            self.decode_top_k = text.num_experts_per_tok
+            # The Qwen4 reference Gated DeltaNet carries one FP32 matrix per
+            # value head and linear-attention layer for each live sequence.
+            self.recurrent_bytes = (text.layer_types.count("linear_attention")
+                                    * text.linear_num_value_heads * text.linear_key_head_dim
+                                    * text.linear_value_head_dim * 4)
             self.expert_pool = ExpertPool(self.cache)
             self.paged_experts = prepare_experts(self.text, self.store.entries, prefix, self.expert_pool)
         self.layers = [_Group(layer, self.cache) for layer in self.text.layers]
@@ -426,19 +432,31 @@ class LayerStream:
         if not self.cache.uses:
             self.cache.populate([self.embedding, *self.layers, self.norm, self.head])
             if self.paged_experts:
-                self.expert_pool.configure(self.paged_experts)
+                self.expert_pool.configure(self.paged_experts, self.paged_lookups,
+                                           batch_size=self.decode_batch, top_k=self.decode_top_k)
             self._last_report = time.monotonic()
 
     def _before_pass(self, module, args):
         if self.paged_experts:
-            self.expert_pool.begin_pass(self._passes)
+            pipeline = self.expert_pool.pipeline
+            if pipeline is not None and not pipeline.begin():
+                return
+            prefill = pipeline is not None and pipeline.paired and not pipeline.decoding
+            state_bytes = 2 * pipeline.rows * self.recurrent_bytes if prefill else 0
+            self.expert_pool.begin_pass(self._passes, state_bytes=state_bytes)
         self.cache.check_host_pressure()
         self.cache.file_bytes = 0
 
     def _report(self, module, args, output):
-        self._passes += 1
+        pipeline = self.expert_pool.pipeline if self.paged_experts else None
+        completed = pipeline.end() if pipeline is not None else 1
+        if not completed:
+            return
+        if pipeline is not None:
+            self.expert_pool.prefill_floor = 0
+        self._passes += completed
         now = time.monotonic()
-        if self._passes == 1 or now - self._last_report >= 60:
+        if self._passes == completed or now - self._last_report >= 60:
             extra = " · " + self.expert_pool.report() if self.paged_experts else ""
             print(f"* Decoder pass {self._passes} read "
                   f"{self.cache.file_bytes / 2**30:.3f} GiB from the weight files.{extra}")

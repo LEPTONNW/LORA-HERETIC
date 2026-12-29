@@ -127,6 +127,25 @@ class ExpertCacheTests(unittest.TestCase):
         pool._sensor = NS(read_vram=lambda: (used, total))
         self.assertEqual(pool.room(True), 0)
 
+    def test_prefill_charges_only_unreserved_recurrent_state(self):
+        pool = make_pool(initial=0)
+        fill(pool, 200)
+        used = 16 * 1024 * MIB
+        requested = 960 * MIB
+        with (patch.object(torch.cuda, "memory_allocated", return_value=used),
+              patch.object(torch.cuda, "memory_reserved", return_value=used + requested),
+              patch.object(torch.cuda, "empty_cache")):
+            pool.begin_pass(1, state_bytes=requested)
+            self.assertEqual(pool._resident_pages(), 200)
+        with (patch.object(torch.cuda, "memory_allocated", return_value=used),
+              patch.object(torch.cuda, "memory_reserved", return_value=used),
+              patch.object(torch.cuda, "empty_cache")):
+            pool.begin_pass(2, state_bytes=requested)
+            self.assertEqual(pool._resident_pages(), 200 - requested // PAGE)
+            pool.begin_pass(3)
+            self.assertEqual(pool.prefill_floor, 0)
+            self.assertEqual(pool._budget(), (RESERVE, RESERVE))
+
     def test_board_pressure_evicts_only_disposable_pages(self):
         pool = make_pool(initial=80 * PAGE)
         fill(pool, 80)
@@ -141,6 +160,21 @@ class ExpertCacheTests(unittest.TestCase):
         self.assertIn(dense, pool.cache.gpu)
         self.assertLess(pool.quota, 80)
         self.assertEqual(pool._resident_pages(), pool.quota)
+
+    def test_small_board_overrun_does_not_discard_an_extra_layer(self):
+        pool = make_pool(layers=2, count=16, initial=24 * PAGE)
+        pool._groups = [[(ExpertRow(i, i, j), torch.bfloat16) for j in range(16)] for i in range(2)]
+        for group in pool._groups:
+            for key in group[:12]:
+                pool.cache.gpu[key] = NS(nbytes=PAGE)
+        with (patch.object(pool, "_budget", return_value=(-MIB, 24 * MIB)),
+              patch.object(torch.cuda, "memory_reserved", return_value=0),
+              patch.object(torch.cuda, "memory_allocated", return_value=0),
+              patch.object(torch.cuda, "empty_cache")):
+            pool.begin_pass(3)
+        self.assertEqual(pool.quota, 19)  # 1 MiB over + 24 MiB guard, rounded to 6 MiB rows.
+        self.assertEqual((pool.slots_for(0), pool.slots_for(1)), (12, 7))
+        self.assertEqual(pool.residency_epoch, 1)
 
     def test_trial4_underfilled_quota_lends_idle_slots_to_busy_layers(self):
         # The live run stayed at 2,463/2,750. Adding 111 physically affordable

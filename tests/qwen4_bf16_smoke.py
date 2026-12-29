@@ -92,7 +92,8 @@ def check_routes(directory, config):
     pool.configure([pages])
     transfers = pool.transfers
     assert transfers.stream != torch.cuda.current_stream(cache.device)
-    assert transfers.host.is_pinned() and transfers.host.nbytes == 2 * pages.page_bytes
+    assert transfers.slots in (2, 3, 4, 6, 8, 12)
+    assert transfers.host.is_pinned() and transfers.host.nbytes == transfers.slots * pages.page_bytes
     pool.gpu_slots = pool.ram_slots = 16
 
     def compare(indices):
@@ -104,11 +105,13 @@ def check_routes(directory, config):
         expected = original(x, indices, scale)
         actual = pages(x, indices, scale)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert pool.active == indices.unique().numel()
+        assert pool.active == indices[indices < config.num_experts].unique().numel()
         assert pool.on_gpu + pool.on_host + pool.from_file == pool.active
         assert cache.file_bytes == pool.from_file * pages.page_bytes
         expected_async = 0 if cache.safe_mode or pool.transfers is None else pool.on_host + pool.from_file
         assert pool.async_pages == expected_async
+        if pool.dispatch is not None and not cache.safe_mode:
+            assert pool.native_pages == pool.active
         assert all(not p.is_pinned() for p in cache.ram.values())
 
     distinct = torch.arange(64).view(8, 8)
@@ -117,6 +120,20 @@ def check_routes(directory, config):
     assert len(cache.gpu) == len(cache.ram) == 16
     compare(distinct)
     assert (pool.on_gpu, pool.on_host, pool.from_file) == (16, 16, 32)
+    if pool.schedule is not None:
+        assert pool.schedule.hits == 16 and pool.schedule.misses == 112
+        if pool.schedule.hot is not None:
+            assert pool.schedule.hot.pages_run == 16
+            assert pool.schedule.cold is not None and pool.schedule.cold.pages_run > 0
+            assert pool.schedule.ordered is not None and pool.schedule.ordered.replays == 2
+            compare(distinct % 16)  # Exactly four tokens per expert.
+            masked = distinct.clone()
+            masked[:, -1] = 256
+            before = pool.schedule.ordered.replays
+            compare(masked)
+            assert pool.schedule.ordered.replays == before
+        for _ in range(5):
+            compare(torch.rand(8, 24).topk(8, dim=1).indices)
     compare(distinct + 192)
     assert pool.from_file == 64
     overlap = torch.stack([torch.roll(distinct[0], i) for i in range(8)])
@@ -150,9 +167,58 @@ def check_routes(directory, config):
         assert pages.pages[15] in cache.gpu
         compare(distinct + 16)
         assert pages.pages[16] in cache.gpu and pages.pages[15] not in cache.gpu
+        if pool.schedule is not None and pool.schedule.peer is not None:
+            # Protect a hit in the other lane while replacing cold victims.
+            # Mix reused, cold and independently masked routes in both orders.
+            schedule = pool.schedule
+            previous = schedule.reused
+            for shift in (0, 1, 4, 15, 16, 55, 112, 0):
+                inputs = []
+                for lane in (0, 1):
+                    ids = (distinct + shift + lane * 7).cuda()
+                    if shift == 4 and lane == 1:
+                        ids[3:, -1] = 256
+                    x = torch.randn(8, config.hidden_size, device="cuda", dtype=torch.bfloat16)
+                    scales = torch.randn(8, 8, device="cuda").softmax(-1).bfloat16()
+                    inputs.append((x, ids, scales, torch.zeros_like(x)))
+                results = schedule.execute_pair(pages, *inputs)
+                for args, result in zip(inputs, results, strict=True):
+                    expected = original(*args[:3])
+                    assert torch.equal(expected.view(torch.int16), result.view(torch.int16))
+            assert schedule.reused > previous
+            print("PASS paired eviction, shared and masked experts on a non-default stream")
     torch.cuda.current_stream().wait_stream(compute)
     assert pool.transfers is transfers
-    print("PASS pinned double buffer, async copies, cache replacement and non-default compute stream")
+    print("PASS pinned ring, async copies, cache replacement and non-default compute stream")
+    if pool.dispatch is not None:
+        from heretic.qwen4_staging import TripleTransfers
+
+        assert isinstance(transfers, TripleTransfers) and transfers.workers == 2
+        assert transfers.staged > 0 and transfers.submissions > 0
+        # Invalidate a previously resident row without refreshing the mask.
+        # The native route must repair the stale hit and load the actual row.
+        pages.bind(entries)
+        compare(distinct)
+        pages.resident_mask()
+        cache.gpu.pop(pages.pages[0])
+        compare(distinct)
+        with patch("heretic.qwen4_staging._stage", side_effect=OSError("staging fault")):
+            try:
+                compare(distinct)
+                raise AssertionError("worker failure lost")
+            except OSError as exc:
+                assert str(exc) == "staging fault"
+        compare(distinct)
+        pages.bind(entries)
+        with patch("heretic.qwen4_staging._Window.flush", side_effect=RuntimeError("DMA fault")):
+            try:
+                compare(distinct)
+                raise AssertionError("failed submission published pages")
+            except RuntimeError as exc:
+                assert str(exc) == "DMA fault"
+        assert not cache.gpu
+        compare(distinct)
+        print("PASS triple buffer, stale mask, copy worker failure and uncommitted page rollback")
     # Simulate external pressure. Dense weights must remain untouched.
     fixed = (entries["test.down_proj"], torch.bfloat16)
     cache.gpu[fixed] = torch.zeros(1, device=cache.device)
@@ -162,7 +228,8 @@ def check_routes(directory, config):
     cache.gpu.pop(fixed)
     pages.bind(entries)
     assert not cache.gpu and not cache.ram
-    with patch("heretic.qwen4_experts._ExpertTransfers", side_effect=MemoryError):
+    with (patch("heretic.qwen4_experts._ExpertTransfers", side_effect=MemoryError),
+          patch("heretic.qwen4_experts.TripleTransfers", side_effect=MemoryError)):
         other = ExpertPool(cache)
         other.configure([pages])
         assert other.transfers is None
@@ -244,6 +311,54 @@ def smoke(directory):
                 p.copy_(weights[key])
     adapted = model.model.generate(**data, do_sample=False, max_new_tokens=2, pad_token_id=0)
     assert adapted.shape[1] == 11
+    if stream.expert_pool.dispatch is not None:
+        stream.cache.config = stream.cache.config.model_copy(update={"ram_limit_mib": 2})
+        stream.expert_pool.configure(stream.paged_experts, stream.paged_lookups,
+                                     batch_size=2, top_k=stream.decode_top_k)
+        assert stream.expert_pool.schedule is not None
+    if stream.expert_pool.schedule is not None:
+        from heretic.qwen4_pipeline import generate_pair
+
+        schedule = stream.expert_pool.schedule
+        assert schedule.peer is not None
+        short = encode([2, 0])
+        short = {key: value[:, 2:].contiguous().cuda() for key, value in short.items()}
+
+        def a():
+            return model.model.generate(**data, **options)
+
+        def b():
+            return model.model.generate(**short, **dict(options, max_new_tokens=5))
+
+        expected_pair = a(), b()
+        paired = generate_pair(stream, a, b, rows=2)
+        assert not schedule.disabled and schedule.pairs == 8 and schedule.reused
+        assert stream.expert_pool.pipeline is None and all(not g.depth for g in stream.layers)
+        for original, partner in zip(expected_pair, paired, strict=True):
+            assert torch.equal(original.sequences, partner.sequences)
+            for left, right in zip(original.logits, partner.logits, strict=True):
+                assert torch.equal(left.view(torch.int16), right.view(torch.int16))
+        print("PASS paired generation with LoRA, different prefix lengths and early finish:", schedule.report())
+
+        settings.max_response_length = 4
+        model.tokenizer = NS(pad_token_id=0, batch_decode=lambda x, **kw: x.cpu().tolist())
+        prompts = [0, 1, 2, 0, 2]
+        stream.expert_pool.pair_disabled = True
+        serial = model.get_responses_batched(prompts)
+        stream.expert_pool.pair_disabled = False
+        before = schedule.pairs
+        with torch.inference_mode():
+            assert model.get_responses_batched(prompts) == serial
+        assert schedule.pairs > before and not stream.expert_pool.pair_disabled
+        print("PASS ordered response batches, independent final partial batch")
+        from unittest.mock import patch
+        with (patch.object(schedule, "execute_pair", side_effect=torch.cuda.OutOfMemoryError("mock")),
+              patch.object(stream.cache, "recover", return_value=True) as recover):
+            assert model.get_responses_batched(prompts) == serial
+            recover.assert_called_once()
+        assert stream.expert_pool.pair_disabled and stream.expert_pool.pipeline is None
+        assert not stream.expert_pool.prefill_floor and all(not g.depth for g in stream.layers)
+        print("PASS dual KV OOM retries both batches, identical outputs and all leases released")
 
     merged = directory / "out"
     stream.save_merged(merged, 300000, precision="BF16", text_entries=None)
@@ -265,6 +380,26 @@ def smoke(directory):
     assert restored.expert_pool.async_pages > 0
     assert all(layer.pool is restored.expert_pool for layer in restored.paged_experts)
     torch.testing.assert_close(lm[:2], reloaded.logits[0].cpu(), rtol=0, atol=0)
+    schedule = restored.expert_pool.schedule
+    if schedule is not None:
+        assert not schedule.disabled and schedule.checked and schedule.shared > 0
+        print("PASS overlap:", schedule.report())
+        # Force a disagreement in a synthetic first-use check. The original
+        # result must be returned immediately and all future overlap disabled.
+        schedule.checked.clear()
+        original_reduce = schedule.reduce
+
+        def corrupt(output, *args):
+            original_reduce(output, *args)
+            output.add_(1)
+
+        schedule.reduce = corrupt
+        fallback = restored.net.generate(**data, **options)
+        assert schedule.disabled
+        assert torch.equal(reloaded.sequences, fallback.sequences)
+        for a, b in zip(reloaded.logits, fallback.logits, strict=True):
+            assert torch.equal(a.view(torch.int8), b.view(torch.int8))
+        print("PASS forced mismatched result rejected, serial fallback bitwise identical")
     for instance in (stream, restored):
         for lookup in instance.paged_lookups:
             lookup.maps.clear()

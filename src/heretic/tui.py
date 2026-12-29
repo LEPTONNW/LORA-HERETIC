@@ -31,7 +31,7 @@ from prompt_toolkit.widgets import TextArea
 from .tui_log import Log, clip, wrap
 from .project_paths import MODEL, ROOT, STAGED, active_journal, missing_model_file, staged_journal
 from .qwen4_runtime import display_cache_policy
-from .tui_status import Hardware, Snapshot, in_use
+from .tui_status import Hardware, Snapshot, in_use, model_label
 
 STYLE = Style.from_dict({
     "": "bg:#0d1522 #d2dfed",
@@ -195,6 +195,7 @@ class Dashboard:
     def poll(self):
         self.hardware.sample()
         self.missing_model = missing_model_file(MODEL)
+        self.model_label = model_label(MODEL)
         busy = not self.process and in_use()
         if self.external != busy:
             self.external = busy
@@ -605,7 +606,8 @@ class Dashboard:
         if self.targets and self.process:
             brand.append(("gold", f"   안전 모드 {self.targets['VRAM']}%"))
         elif width >= 76:
-            brand.append(("muted", "    /    Gemma 4 31B   ·   Layerwise ARA"))
+            available = width - sum(get_cwidth(s) for _, s in brand) - get_cwidth(mode) - 14
+            brand.append(("muted", clip(f"    /    {self.model_label}   ·   Layerwise ARA", available)))
         clock = datetime.now().strftime("%H:%M:%S")
         gap = width - sum(get_cwidth(s) for _, s in brand) - get_cwidth(mode) - 13
         brand += [("green", " " * max(1, gap) + mode), ("muted", "   " + clock)]

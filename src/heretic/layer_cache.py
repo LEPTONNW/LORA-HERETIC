@@ -74,6 +74,7 @@ class LayerWeightCache:
     """Only immutable checkpoint tensors enter these maps. Never cache a LoRA."""
 
     block_reserve = 0
+    placement_epoch = 0
 
     def __init__(self, device: torch.device, buffer: bytearray, config: LayerWeightCacheSettings,
                  *, qwen4: bool = False):
@@ -139,6 +140,7 @@ class LayerWeightCache:
         # Only evict an additional GiB once the last fallback has been tried.
         extra = 0 if lowering else GIB
         v = self._trim(self.gpu, max(-self.vram_room(), extra))
+        self.placement_epoch += 1
         r = self._trim(self.ram, max(-self.ram_room(), extra))
         empty_cache()
         print(f"* {stage}  ·  캐시 해제  VRAM {v/GIB:.2f} GiB / RAM {r/GIB:.2f} GiB")
@@ -237,6 +239,8 @@ class LayerWeightCache:
             moved += size
             room = min(room-size, self.spare_vram(reserved=reserved, for_weights=True))
         dropped = self._trim(self.ram, max(0, deficit-moved))
+        if moved:
+            self.placement_epoch += 1
         print(f"* RAM pressure · BF16 to VRAM {moved/GIB:.2f} GiB · "
               f"evicted {dropped/GIB:.2f} GiB")
 
@@ -262,6 +266,7 @@ class LayerWeightCache:
 
     def reduce_vram(self):
         """Called outside the failed forward/optimization and its exception scope."""
+        self.placement_epoch += 1
         # If RAM can hold the displaced entries, keep them off the disk path.
         # A system with a full RAM cache must still be able to release VRAM.
         cfg = self.config
@@ -301,6 +306,7 @@ class LayerWeightCache:
               f"{label} {file_bytes / GIB:.3f} GiB")
 
     def clear(self):
+        self.placement_epoch += 1
         self.gpu.clear()
         self.ram.clear()
         empty_cache()

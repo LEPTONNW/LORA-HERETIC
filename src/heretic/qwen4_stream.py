@@ -62,6 +62,7 @@ class PagedNGram(nn.Module):
         super().__init__()
         self.keys = keys
         self.rows, self.width = shape
+        self.tags = self.values = None
         self.bind(entries)
 
     @property
@@ -79,12 +80,24 @@ class PagedNGram(nn.Module):
             raise ValueError("Incomplete Qwen4 PLE embedding")
         self.parts = parts
         self.maps = {}
+        if self.tags is not None:
+            self.tags.fill(-1)
+        self.hits = self.requests = 0
 
-    def forward(self, ids):
-        idx = ids.detach().to(device="cpu", dtype=torch.long).reshape(-1).numpy()
-        unique, inverse = np.unique(idx, return_inverse=True)
-        if unique.size and (unique[0] < 0 or unique[-1] >= self.rows):
-            raise IndexError("Qwen4 PLE row outside checkpoint")
+    @property
+    def cache_bytes(self):
+        return 0 if self.tags is None else self.tags.nbytes + self.values.nbytes
+
+    def reserve(self, budget):
+        """Direct-mapped immutable BF16 rows. Collisions only change the hit rate."""
+        self.tags = self.values = None
+        count = min(self.rows, budget // (8 + 2 * self.width))
+        if count:
+            tags = np.full(count, -1, dtype=np.int64)
+            values = np.empty((count, self.width), dtype=np.uint16)
+            self.tags, self.values = tags, values
+
+    def _read(self, unique):
         data = np.empty((len(unique), self.width), dtype=np.uint16)
         bounds = np.searchsorted(unique, self.offsets)
         for part in np.flatnonzero(np.diff(bounds)):
@@ -95,6 +108,34 @@ class PagedNGram(nn.Module):
                 )
             a, b = bounds[part:part + 2]
             data[a:b] = self.maps[part][unique[a:b] - self.offsets[part]]
+        return data
+
+    def forward(self, ids):
+        idx = ids.detach().to(device="cpu", dtype=torch.long).reshape(-1).numpy()
+        unique, inverse = np.unique(idx, return_inverse=True)
+        if unique.size and (unique[0] < 0 or unique[-1] >= self.rows):
+            raise IndexError("Qwen4 PLE row outside checkpoint")
+        self.requests += len(unique)
+        if self.tags is None:
+            data = self._read(unique)
+        else:
+            slots = unique % len(self.tags)
+            hit = self.tags[slots] == unique
+            self.hits += int(hit.sum())
+            if hit.all():
+                data = self.values[slots]
+            else:
+                # Copy hits out before replacing any colliding slots. Never return
+                # a view of the cache to a caller, even for a single token.
+                data = np.empty((len(unique), self.width), dtype=np.uint16)
+                data[hit] = self.values[slots[hit]]
+                missing = unique[~hit]
+                fetched = self._read(missing)
+                data[~hit] = fetched
+                dest, pick = np.unique(slots[~hit], return_index=True)
+                self.tags[dest] = -1
+                self.values[dest] = fetched[pick]
+                self.tags[dest] = missing[pick]
         return torch.from_numpy(data[inverse]).view(torch.bfloat16).reshape(*ids.shape, self.width)
 
 

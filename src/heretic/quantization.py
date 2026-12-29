@@ -629,8 +629,13 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     work.mkdir(parents=True, exist_ok=True)
     plus = None
     if gsq_percent is not None:
-        from .quant_plus import prepare
-        plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
+        if job and job.state.get("post_recipe") and job.state.get("joint_finished"):
+            # No need to read the High+ corpus again for a Refine-only resume.
+            from types import SimpleNamespace
+            plus = SimpleNamespace(metadata=job.state["gsq_plus"])
+        else:
+            from .quant_plus import prepare
+            plus = prepare(folder, ROOT/"cache"/"gsq-plus", tokenizer_hash(folder), gsq_percent, job)
     os.environ.update(HERETIC_GSQ_INPUT=str(folder), HERETIC_GSQ_WORK=str(work),
                       HERETIC_GSQ_WIDE="1" if not job or job.state["capture_windows"] in (1024,4000) else "0",
                       HERETIC_GSQ_ALIGNED="1" if not job or job.state.get("evaluation_policy") == evaluation_version else "0",
@@ -652,7 +657,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                   "배정할 수 없어 Q8_0 기본 배정을 사용합니다.", flush=True)
     sys.path.insert(0, str(TOOLS))
     if job and any(job.state.get(stage + "_recipe") and not job.state.get(stage + "_finished")
-                   for stage in ("joint", "kl", "scale_kl")):
+                   for stage in (("joint", "kl") if job.state.get("post_recipe") else ("joint", "kl", "scale_kl"))):
         from .quant_calibration import prepare as prepare_calibration
         prepare_calibration(job, folder, "high" if refining else quality_mode)
         if job.state.get("block_recipe") and not job.state.get("joint_finished"):

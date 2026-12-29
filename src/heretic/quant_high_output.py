@@ -98,7 +98,7 @@ class OutputKL:
         layout = [slice(0,1)]
         history = []
         cfg = self.cfg
-        y = replay(public.reader, cfg, index+1, cfg.num_hidden_layers, output.detach().cpu(),
+        y = replay(public.reader, cfg, index+1, cfg.num_hidden_layers, output.detach(),
                    pos, seg, layout, device, parts, history=history)
         used = points(seg)
         with torch.enable_grad():
@@ -107,9 +107,11 @@ class OutputKL:
             value, adj = kl_adjoint(hidden, self.head, self.cap, self.train_ref[anchor].to(device))
             gradient = torch.zeros_like(y, device=device)
             gradient[0,used.to(device)] = torch.autograd.grad(hidden,last,adj)[0]
+        cache = {} if parts == 1 else None
         for i in reversed(range(index+1, cfg.num_hidden_layers)):
             check_pause()
-            block, ctx, weights = _layer(public.reader, cfg, i, pos, seg, layout, device, parts, False)
+            block, ctx, weights = _layer(public.reader, cfg, i, pos, seg, layout, device, parts,
+                                         False, cache=cache)
             with torch.enable_grad():
                 x = history.pop().to(device).detach().requires_grad_(True)
                 h = forward(block, x, weights, None, *ctx[0], parts)[1]

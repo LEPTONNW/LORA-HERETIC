@@ -331,10 +331,25 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         streams = 2 * 2 * 2 * positions * hidden
         extra += sum(path.stat().st_size for slot in ("stream0.bin", "stream1.bin")
                      if (path := job.path(slot)).exists())
-    scale_stage = bool(job and quality_mode == "high" and job.state.get("scale_kl_recipe")
+    post = job.state.get("post_recipe") if job else None
+    scale_stage = bool(job and (post or (quality_mode == "high" and job.state.get("scale_kl_recipe")))
                        and not job.state.get("scale_kl_finished"))
     teacher_bytes = 0
-    if scale_stage:
+    if scale_stage and post:
+        from .quant_refine_data import EXTENT, UNIT, STRIDE
+        vocab = int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][0])
+        teacher_bytes = EXTENT * (UNIT // STRIDE) * vocab * 2
+        # Sealed parent, two refinement slots and the current IQ proposal.
+        slots += 2
+        elements = sum(math.prod(v["shape"]) for k, v in d.hdr.items()
+                       if ".layers." in k and len(v["shape"]) == 2)
+        streams = max(streams, 6*4*((elements+31)//32))
+        extra += sum(path.stat().st_size for slot in ("scale-teacher.bin", "scale0.bin", "scale1.bin",
+                     "refine-grad0.bin", "refine-grad1.bin", "codes.part")
+                     if (path := job.path(slot)).exists())
+        print(f"GGUF · post-joint {post['mode']} · {post['steps']} steps · "
+              f"rolling BF16 reference {teacher_bytes/2**30:.2f} GiB", flush=True)
+    elif scale_stage:
         from .quant_teacher import required_bytes
         teacher_bytes = required_bytes(job, int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][0]))
         # The two optimizer slots replace the residual streams after the joint
@@ -745,7 +760,52 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         if archiving:
             archive.publish(job, "BlockJoint")
             result["stage_archives"] = copy.deepcopy(state["archives"])
-        if scale_stage:
+        if scale_stage and post:
+            from .quant_post import run as post_refine
+            for stream in ("stream0.bin", "stream1.bin"):
+                path = job.path(stream)
+                if path.is_file():
+                    with path.open("r+b") as f:
+                        f.truncate(0)
+            begin = time.monotonic()
+            slot, candidate = post_refine(job, result)
+            scratch = job.open(stack, slot, keep=True)
+            report = candidate["refinement"]
+            quality = candidate["quality"]
+            selection = quality["selection"]
+            if (selection["token_ids_sha256"] != records[0]["token_ids_sha256"]
+                    or candidate["plan"] != result["plan"]):
+                raise ValueError("Post-joint inputs or tensor formats changed")
+            if search.groups:
+                verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
+            rank = key_for(quality)
+            row = dict(selection, tag="scale_kl", mean_hidden_nmse=rank[-1],
+                       actual_bpw=result["actual_bpw"], types=result["types"], parent=tag,
+                       eligible=True, seconds=round(time.monotonic()-begin,3),
+                       report_metrics=quality["metrics"], selection_score=rank[0],
+                       refinement_mode=post["mode"], refinement_tag=report["selected"])
+            records.append(row)
+            passed = consider(row, quality, rank, key_for(result["quality"]))
+            row["refinement_passed"] = report["passed"]
+            if not report["passed"]:
+                passed = False
+                row.update(promoted=False, reason="refinement validation gate")
+            result["scale_refinement"] = dict(mode=post["mode"], parent=tag,
+                steps=report["steps"], selected=passed, refinement=report)
+            offer = None
+            if passed:
+                winner.close()
+                winner, tag = scratch, "scale_kl"
+                result["quality"] = quality
+                state.update(slot=slot, tag=tag, digest=candidate["sha256"])
+            else:
+                state["post_offer_slot"] = slot
+                offer = stage_offer(job, "scale_kl", scratch, result, quality, records)
+                scratch.close()
+            print(f"GGUF · post-joint {post['mode']} · selected {tag}", flush=True)
+            commit_stage(job, "publish", offer, scale_kl_finished=True, post_state=None,
+                         records=copy.deepcopy(records), winner=copy.deepcopy(result))
+        elif scale_stage:
             from .quant_scale import refine_scales
             # Never change the sealed post-joint winner. Only the other
             # candidate slot is used, including on interrupted materialization.

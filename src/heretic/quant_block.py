@@ -52,6 +52,14 @@ class Packed:
         from .quant_repair import _unpack
         return _unpack(self.data, self.kind, self.shape, 1., device="cpu")
 
+    def materialize(self, device):
+        if device.type == "cuda":
+            from .quant_cuda import decode
+            decoded = decode(self.data, self.kind, self.shape, device)
+            if decoded is not None:
+                return decoded
+        return self.decode().to(device)
+
     def scaled(self, gain):
         if tuple(gain.shape) != self.data.shape[:2]:
             raise ValueError("GGML scale count mismatch")
@@ -208,7 +216,7 @@ class LongAttention:
         return torch.cat(pieces, dim=2).transpose(1, 2).contiguous()
 
 
-def _context(config, index, state, positions, segments, device, *, spans=None):
+def _context(config, index, state, positions, segments, device, *, spans=None, cache=None):
     from transformers.models.gemma4.modeling_gemma4 import (
         Gemma4TextDecoderLayer, Gemma4TextRotaryEmbedding,
     )
@@ -225,6 +233,10 @@ def _context(config, index, state, positions, segments, device, *, spans=None):
             or block.mlp.intermediate_size % 256):
         raise ValueError("Expected Gemma 4 dense unshared decoder layers")
     block.eval().requires_grad_(False)
+    # A replay has fixed positions, segments, layout and device. Only the
+    # attention type varies. Never share these across independent cohorts.
+    if cache is not None and config.layer_types[index] in cache:
+        return block, cache[config.layer_types[index]]
     rope = Gemma4TextRotaryEmbedding(config, device=device)
     rows = []
     if spans is None:
@@ -256,6 +268,8 @@ def _context(config, index, state, positions, segments, device, *, spans=None):
         angles = rope(mask, pos[None].to(device), config.layer_types[index])
         contexts[key] = angles, mask[None, None]
         rows.append(contexts[key])
+    if cache is not None:
+        cache[config.layer_types[index]] = rows
     return block, rows
 
 
@@ -322,6 +336,16 @@ def guard_block_rows(index, state, packed, proposed, device):
     from .quant_measure import tile_size
     from .quant_repair import _unpack
 
+    device = torch.device(device)
+
+    def unpack_rows(data, kind, shape):
+        if device.type == "cuda":
+            from .quant_cuda import decode
+            values = decode(data, kind, shape, device)
+            if values is not None:
+                return values
+        return _unpack(data, kind, shape, 1., device=device)
+
     kept, changes = {}, {}
     with safe_open(d.capture_name(index), framework="pt", device="cpu") as capture:
         for name, p in proposed.items():
@@ -336,8 +360,8 @@ def guard_block_rows(index, state, packed, proposed, device):
                 old = base.data[start:start+tile]
                 new = p.data[start:start+tile]
                 shape = (len(old),p.shape[1])
-                before = _unpack(old,p.kind,shape,1.,device=device)
-                after = _unpack(new,p.kind,shape,1.,device=device)
+                before = unpack_rows(old,p.kind,shape)
+                after = unpack_rows(new,p.kind,shape)
                 use, _, _ = choose_rows(state[key][start:start+tile].to(device).float(),
                                          before, after, h, z, x[iq.SAMPLES:])
                 mask = use.cpu().numpy()
@@ -387,6 +411,11 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     # Keep long calibration streams off the GPU. Only the current window and
     # its teacher outputs have to participate in the live autograd graph.
     stream_device = torch.device("cpu") if rows.train > TRAIN or high else device
+    if high and gpu_bytes is None and parts == 1 and device.type == "cuda":
+        from .quant_sampling import device_room
+        fixed, variable, _ = sizing(config, index, packed, rows)
+        if device_room(device) > fixed + variable + storage(packed) + 4*rows.student.nbytes:
+            stream_device = device
     inputs = rows.student.to(stream_device)
     teacher = rows.teacher.to(stream_device)
     original = {k: state[v].to(host) for k, v in NAMES.items() if v in state}
@@ -404,7 +433,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         targets = [tuple(y.to(stream_device) for y in run(teacher, i, original))
                    for i in range(len(contexts))]
     del original, teacher
-    base = {name: value.decode().to(host) for name, value in packed.items()}
+    base = {name: value.materialize(host) for name, value in packed.items()}
     gains = {name: torch.ones(v.data.shape[:2], device=host, requires_grad=True)
              for name, v in packed.items()}
     moments = {k: torch.zeros_like(p) for k, p in gains.items()}
@@ -529,7 +558,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         candidate, changed = search.candidate(packed, gains)
                         with torch.no_grad():
                             for name, p in candidate.items():
-                                base[name].copy_(p.decode())
+                                base[name].copy_(p.materialize(host))
                             breakdown = {} if high else None
                             score = evaluate(base, by_length=breakdown)
                         if minimum is None or score < minimum:
@@ -570,7 +599,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         if proposed and rows.guarded and rows.compare_full:
             def evaluate_filtered(filtered):
                 for name, p in filtered.items():
-                    base[name].copy_(p.decode())
+                    base[name].copy_(p.materialize(host))
                 return evaluate(base)
 
             proposed, best, changes, comparison = compare_block(
@@ -582,14 +611,14 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         elif proposed and rows.guarded:
             retained, changes = guard_block_rows(index, state, packed, proposed, device)
             for name, p in proposed.items():
-                base[name].copy_(p.decode())
+                base[name].copy_(p.materialize(host))
             best = evaluate(base)
             if best >= before or not any(retained.values()):
                 proposed, best, best_step = None, before, 0
                 changes = dict.fromkeys(packed, 0)
                 retained = dict.fromkeys(packed, 0)
         for name, p in (proposed or packed).items():
-            base[name].copy_(p.decode())
+            base[name].copy_(p.materialize(host))
         # Carry only the hard accepted block into the next layer.
         nxt = torch.empty_like(inputs, device="cpu")
         ref = torch.empty_like(nxt)
@@ -602,7 +631,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                 proposed, best, best_step, after_lengths = None, before, 0, before_lengths
                 retained = changes = dict.fromkeys(packed, 0)
                 for name, p in packed.items():
-                    base[name].copy_(p.decode())
+                    base[name].copy_(p.materialize(host))
                 if comparison:
                     comparison.update(selected="original", tail_veto=True)
         for i in range(len(contexts)):
@@ -685,7 +714,7 @@ def propagate(config, index, state, packed, rows, device, parts):
         return out
 
     ref = advance(rows.teacher, {k: state[NAMES[k]].to(host) for k in packed})
-    nxt = advance(rows.student, {k: value.decode().to(host) for k, value in packed.items()})
+    nxt = advance(rows.student, {k: value.materialize(host) for k, value in packed.items()})
     return ref, nxt
 
 

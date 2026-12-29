@@ -349,7 +349,7 @@ function quantLogRows(ui,w,height,menu=false){
   const statusKey={done:'qpDone',kept:'qpKept',failed:'qpFailed',ready:'qpReady',paused:'qpPaused'}
   const step=t('qpStep',index+1,steps.length)
   const progressLabel=p.count || (active?t('qpCurrent'):t(statusKey[status]))
-  const layer=active && p.phase==='Refine' && p.count.split(' · ').slice(1).join(' · ')
+  const layer=active && ['Scale','Refine'].includes(p.phase) && p.count.split(' · ').slice(1).join(' · ')
   const spare=height-1-steps.length
   const dense=(active || menu) && ui.telemetry.mode===0 && spare>=5 && spare<12
   if(spare>=2 && (!dense || spare>=10))contents.push(split(inside,muted(t('qpStages')),sub(active?step:t(statusKey[status]))))
@@ -673,7 +673,7 @@ function exportDialog(ui,w,height){
     const steps=[]
     if(quality==='high_plus')steps.push('qNextPlus')
     steps.push(!mixed?'qNextFixed':quality==='fast'?'qNextFast':'qNextRco')
-    if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint','qNextScale')
+    if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint',quality==='high_plus'?'qNextPost24':'qNextScale')
     if(mixed && quality==='balanced')steps.push('qNextBalanced')
     steps.push('qNextSave')
     line(split(inner,title('✓ '+t('qMeasured'),mint),title(format+' · '+t('qMode_'+quality),blue)))

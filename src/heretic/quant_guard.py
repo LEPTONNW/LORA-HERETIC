@@ -188,7 +188,11 @@ def publish_allowed(result, job, work, *, separate, remeasure=None):
 
     policy = job.state.get("acceptance_policy")
     bounded = policy in POLICIES
-    gate = compare_files(result, job.state["identity"], models(), remeasure=remeasure,
+    # Saving a rejected stage for inspection must not create a new baseline
+    # against which this very same job's incumbent can be rejected.
+    existing = (item for item in models()
+                if (item[2].get("plan_selection") or {}).get("stage_job") != job.key)
+    gate = compare_files(result, job.state["identity"], existing, remeasure=remeasure,
                          bounded=bounded, policy=policy)
     if bounded:
         plan = result["plan_selection"]

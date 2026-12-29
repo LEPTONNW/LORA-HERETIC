@@ -97,7 +97,7 @@ def stage_offer(job, stage, handle, result, quality, records, *, candidate=None)
     if candidate:
         item.update(candidate)
     item.update(ctx, quality=quality, plan_selection=dict(selected=stage, candidates=copy.deepcopy(records),
-                selection_override="user_saved_stage"), sha256=job.seal(handle),
+                selection_override="user_saved_stage", stage_job=job.key), sha256=job.seal(handle),
                 size=os.fstat(handle.fileno()).st_size)
     return _offer(name, stage, slot, item, False)
 

@@ -70,7 +70,15 @@ class PhaseExports(unittest.TestCase):
     def test_high_plus_keeps_its_suffix(self):
         self._run_phases("high_plus", True)
 
-    def _run_phases(self, preset, improve):
+    def test_post_joint_promotion_and_guard(self):
+        for mode,passed in (("high",True),("balanced",False)):
+            with self.subTest(mode=mode):
+                self._run_phases(mode,True,post=passed)
+
+    def test_post_veto_separate_save_preserves_both(self):
+        self._run_phases("high_plus",True,post=False,save_veto=True)
+
+    def _run_phases(self, preset, improve, post=None, save_veto=False):
         profile = "IQ3_S"
         mode = "balanced" if preset=="balanced" else "high"
         written = []
@@ -105,6 +113,17 @@ class PhaseExports(unittest.TestCase):
             self.assertTrue(path.read_bytes().startswith(b"GGUF"))
             return dict(plan=kw.get("existing_plan", {"token_embd.weight":"Q4_K"}))
 
+        def follow_up(job, result):
+            from heretic.quant_post import PostJob
+            self.assertTrue(job.state["joint_finished"])
+            self.assertEqual(job.path(job.state["slot"]+".part").read_bytes(), b"GGUFjoint")
+            slot = PostJob(job).slots["b"]
+            job.path(slot+".part").write_bytes(b"GGUFrefined")
+            scores = quality(.4, 1., 9500, 10000, .02)
+            scores.update(by_group={},layers=scores["layers"]*60)
+            return slot,dict(plan=result["plan"],quality=scores,sha256=hashlib.sha256(b"GGUFrefined").hexdigest(),
+                             refinement=dict(steps=job.state["post_recipe"]["steps"],passed=post,selected="round-1-scale"))
+
         original = q._publish_manifest
         def interrupt(target, manifest, result, **kw):
             original(target, manifest, result, **kw)
@@ -128,11 +147,18 @@ class PhaseExports(unittest.TestCase):
                   patch("heretic.quant_kl.refine", return_value=(None if improve else
                         dict(embedding_type="Q4_K", payload_bpw=3.5, counts={}, kl=True), {}, dict(steps=1))),
                   patch("heretic.quant_block.refine_blocks", side_effect=joint),
+                  patch("heretic.quant_post.run",side_effect=follow_up) as follow,
+                  patch("heretic.quant_decision._ask",return_value="yes" if save_veto else "no") as ask,
                   patch("heretic.quant_selection.shutil.disk_usage", return_value=SimpleNamespace(free=2**38))):
                 job = qr.Job("a"*32, ["--quality",preset,"output",profile,"mock"])
+                if post is not None:
+                    from heretic.quant_post import policy
+                    job.state.update(post_recipe=policy(preset))
+                    sys.modules["dense31"].hdr["model.language_model.embed_tokens.weight"] = {"shape":[32,8]}
                 job.state.update(quality_policy=guard.VERSION, acceptance_policy=guard.OUTPUT_FIRST)
                 job.bind("output",profile,"mock","sig","tok",root,q._TIED,None)
                 def start(job):
+                    job.benchmark = object()
                     job.export_context = dict(model="gemma4-31b", profile=profile, source="output",
                                               signature="sig", tokenizer="tok", quality_mode=preset)
                     with patch.object(qr, "active", job):
@@ -150,14 +176,20 @@ class PhaseExports(unittest.TestCase):
                 result = start(job)
                 self.assertEqual(written, encoded)
                 self.assertEqual(written[:2], ["Q4_K0", "Q3_K1"])
-                self.assertEqual(result["plan_selection"]["selected"], "block_joint" if improve else "fast_q4_k")
+                self.assertEqual(follow.call_count,int(post is not None))
+                self.assertEqual(ask.call_count,int(post is False))
+                self.assertEqual(result["plan_selection"]["selected"], "scale_kl" if post else "block_joint" if improve else "fast_q4_k")
                 self.assertEqual(result["same_bpw_comparison"]["checked"], [])
-                self.assertEqual(job.path("publish.part").read_bytes(), b"GGUFjoint" if improve else b"GGUFQ4_K0")
+                self.assertEqual(job.path("publish.part").read_bytes(), b"GGUFrefined" if post else b"GGUFjoint" if improve else b"GGUFQ4_K0")
                 self.assertEqual(set(result["stage_archives"]), set(archive.STAGES))
                 job.finish()
                 items = list(q.models())
-                self.assertEqual(len(items),3)
-                saved = {m["stage_archive"]["stage"]:p.read_bytes() for _,p,m in items}
+                self.assertEqual(len(items),3+int(save_veto))
+                if save_veto:
+                    extra, = [(p,m) for _,p,m in items if "stage_archive" not in m]
+                    self.assertEqual(extra[0].read_bytes(),b"GGUFrefined")
+                    self.assertEqual(extra[1]["save_decision"]["choice"],"yes")
+                saved = {m["stage_archive"]["stage"]:p.read_bytes() for _,p,m in items if "stage_archive" in m}
                 self.assertEqual(saved["Fast"], b"GGUFQ4_K0")
                 self.assertTrue(saved["RCO"].startswith(b"GGUFRCO"))
                 if not improve:

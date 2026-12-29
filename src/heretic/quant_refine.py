@@ -495,7 +495,7 @@ def _policy(records, initial_lr=LR):
     return plateau, rate * (.5 if len(records)%2 else 1.)
 
 
-def refine(job, prior, tmp):
+def refine(job, prior, tmp, *, embedded=None):
     """Resume from an immutable incumbent. Scratch is reusable only after the next commit."""
     import export31
     from .quantization import resolve_model
@@ -511,7 +511,7 @@ def refine(job, prior, tmp):
     total = state["refine_steps"] if expanded else STEPS
     if expanded and total not in MODES.values():
         raise ValueError("Invalid refinement length")
-    original, record = resolve_model(prior["id"])
+    original, record = resolve_model(prior["id"]) if embedded is None else (embedded, prior)
     if record != prior or state.get("refine_recipe", recipe) != recipe:
         raise ValueError("Refinement input or recipe changed")
     _check(original, prior["sha256"])
@@ -538,7 +538,13 @@ def refine(job, prior, tmp):
     reference = {} if host_room() >= 10*GIB else None
     if "refine_initial" not in state:
         print("Refine · ARA BF16 · baseline", flush=True)
-        base, elapsed = _measure(original, "baseline", reference)
+        if embedded is None:
+            base, elapsed = _measure(original, "baseline", reference)
+        else:
+            # The outer search already measured this exact sealed GGUF on both splits.
+            from .quant_bench import _check_result
+            base, elapsed = prior["quality"], 0.
+            _check_result(job, base)
         job.save(f"refine 0/{total}", refine_recipe=recipe, refine_initial=base, refine_best=base,
                  baseline_seconds=elapsed, digest=prior["sha256"], refine_history=[])
     baseline = state["refine_initial"]
@@ -683,6 +689,14 @@ def refine(job, prior, tmp):
         if report["tokens"] != info["tokens"] * report["epochs"]:
             raise ValueError("Incomplete refinement token coverage")
     progress(phase="Verify", done=1, total=1)
+    if embedded is not None:
+        # The caller owns publication. A fallback proposal must never displace
+        # the sealed input when either independent validation gate fails.
+        _check(parent, state["digest"])
+        report.pop("published")
+        report.update(embedded=True, baseline_reused=True)
+        result.update(quality=best, refinement=report, sha256=state["digest"])
+        return parent, result
     if not passed:
         from .quant_resume import _json
         _json(job.path("refinement.json"), report)

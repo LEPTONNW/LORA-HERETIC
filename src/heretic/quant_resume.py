@@ -55,7 +55,12 @@ def _quality(args):
 
 
 def progress(**data):
-    """Send small UI-only updates without changing the checkpoint format."""
+    """Map embedded Refine telemetry to the parent workflow's final stage."""
+    if getattr(active, "post_active", False):
+        if data.get("phase") == "Refine":
+            data["phase"] = "Scale"
+        elif data.get("phase") in ("Prep", "Verify", "Save"):
+            return
     if os.environ.get("HERETIC_INK_PROGRESS") == "1":
         print("HERETIC-QUANT " + json.dumps(data, separators=(",", ":")), flush=True)
 
@@ -150,14 +155,15 @@ class Job:
             if self.state["version"] != VERSION or self.state["stage"] == "done":
                 raise ValueError("Incompatible or finished checkpoint")
             if os.environ.get("HERETIC_INK_PROGRESS") == "1":
-                report_point("baseline", self.state.get("refine_initial"))
-                rows = self.state.get("refine_history") or self.state.get("records") or []
+                current = self.state.get("post_state") or self.state
+                report_point("baseline", current.get("refine_initial"))
+                rows = current.get("refine_history") or current.get("records") or []
                 if isinstance(rows, list):
                     for entry in rows[-64:]:
                         if isinstance(entry, dict) and entry.get("report_metrics"):
                             report_point(entry.get("tag", "GGUF"), entry)
-                if self.state.get("kl_calibration",{}).get("guard"):
-                    recent = self.state.get("scale_progress",{}).get("history") or (
+                if current.get("kl_calibration",{}).get("guard"):
+                    recent = current.get("scale_progress",{}).get("history") or (
                         rows[-1].get("steps") if rows else [])
                     if recent:
                         guard_point(recent[-1])
@@ -208,7 +214,7 @@ class Job:
             self.folder.mkdir(parents=True, exist_ok=False)
         self.save(identity=identity)
         progress(status=self.state["stage"], progress=dict(
-            scale=bool(self.state.get("scale_kl_recipe")),
+            scale=bool(self.state.get("post_recipe") or self.state.get("scale_kl_recipe")),
             second=bool(self.state.get("quality_policy")) and _quality(self.state["args"]) != "fast",
             repair=bool(prior),
             lionSteps=((self.state.get("gsq_plus") or {}).get("steps")
@@ -226,6 +232,9 @@ class Job:
         # The best RCO candidate can differ from the overall winner. Neither
         # may be overwritten until the phase snapshot is durably published.
         protected = (self.state.get("stage_best") or {}).get("slot")
+        offered = self.state.get("post_offer_slot")
+        if offered in ("a","b","c") and offered not in (self.state["slot"],protected):
+            return offered
         return next(s for s in ("a","b","c") if s not in (self.state["slot"], protected))
 
     def free_slots(self):

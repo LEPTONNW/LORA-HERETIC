@@ -153,12 +153,13 @@ def expand(packed, device):
         ids = read_ids(src, kind)
         buf = src.copy()
         part = replace(packed, data=buf[:, None, :], shape=(len(buf), packed.width))
-        values = torch.empty((ids.size, count, width), dtype=table.dtype)
+        values = table[start//width:start//width+ids.size]
         for slot in range(count):
             if slot:
                 write_ids(buf, kind, lookup[ids, slot])
-            values[:, slot].copy_(part.decode().view(-1, width))
-        table[start//width:start//width+ids.size].copy_(values)
+            # Decode packed alternatives at the table's destination. CPU
+            # streaming keeps the host table, without a second staging table.
+            values[:, slot].copy_(part.materialize(table.device).view(-1, width))
     return table
 
 

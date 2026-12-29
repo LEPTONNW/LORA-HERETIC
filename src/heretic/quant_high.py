@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from contextlib import nullcontext
 from collections import Counter
 from dataclasses import dataclass
 
@@ -302,7 +303,8 @@ def _dev(folder, cache, info, n):
     return (extra, positions, segments), take, labels, tok, sources
 
 
-def _layer(reader, cfg, i, pos, seg, layout, device, parts, teacher):
+def _layer(reader, cfg, i, pos, seg, layout, device, parts, teacher, *,
+           cache=None, upload=None):
     """Load one frozen decoder layer, from either the BF16 reference or packed GGUF."""
     import dense31 as d
     from .quant_block import _context, NAMES
@@ -313,32 +315,68 @@ def _layer(reader, cfg, i, pos, seg, layout, device, parts, teacher):
         if name in NAMES.values():
             if teacher:
                 value = reader.store.entries[key].load(torch.device("cpu"), d.bf, None)
+                if upload:
+                    value = upload(value)
             else:
-                value = reader.pair(key, i, measure=False, student_only=True)[1]
+                value = None
+                if dest.type == "cuda":
+                    from .quant_cuda import decode
+                    t = reader.tensors[reader.names[key]]
+                    entry = reader.store.entries[key]
+                    if t.n_elements != math.prod(entry.shape) or entry.dtype != "BF16":
+                        raise ValueError(f"Wrong GSQ matrix layout: {key}")
+                    decoded = decode(t.data, t.tensor_type, entry.shape, dest, upload=upload)
+                    if decoded is not None:
+                        value = decoded.to(d.bf)
+                    del decoded
+                if value is None:
+                    value = reader.pair(key, i, measure=False, student_only=True)[1]
             state[name] = value.to(dest)
         else:
             state[name] = d.read(key, "cpu")
-    block, ctx = _context(cfg, i, state, pos, seg, device, spans=layout)
+    block, ctx = _context(cfg, i, state, pos, seg, device, spans=layout, cache=cache)
     return block, ctx, {k:state[v] for k,v in NAMES.items() if v in state}
 
 
 @torch.no_grad()
 def replay(reader, cfg, begin, end, inputs, pos, seg, layout, device, parts, *,
            teacher=False, history=None):
-    """One layer at a time, using only CPU storage for inactive residuals."""
+    """Keep the current cohort on device when safe. The split path still streams."""
     from .quant_block import forward
-    x = inputs
-    for i in range(begin, end):
-        check_pause()
-        if history is not None:
-            history.append(x)
-        block, contexts, weights = _layer(reader, cfg, i, pos, seg, layout, device, parts, teacher)
-        out = torch.empty_like(x, device="cpu")
-        for s, ctx in zip(layout, contexts, strict=True):
+    from .quant_pipeline import Transfers
+    from .quant_sampling import GIB, device_room, host_room
+
+    room = device_room(device) if device.type == "cuda" and parts == 1 else 0
+    residuals = (2 + (end-begin if history is not None else 0))*inputs.nbytes
+    resident = room >= 6*GIB + residuals
+    prefetch = end-begin > 1 and room >= 8*GIB + residuals and host_room() >= GIB
+    x = inputs.to(device if resident else "cpu")
+    cache = {} if parts == 1 else None
+
+    def load(i, upload=None):
+        return _layer(reader, cfg, i, pos, seg, layout, device, parts, teacher,
+                      cache=cache, upload=upload)
+
+    with (Transfers(device, 1) if prefetch else nullcontext()) as pipe:
+        indices = range(begin, end)
+        layers = pipe.layers(indices, load) if pipe else ((i,load(i)) for i in indices)
+        for i, (block, contexts, weights) in layers:
             check_pause()
-            view(out, s).copy_(forward(block, view(x, s).to(device), weights, None, *ctx, parts)[1])
-        x = out
-        del block, contexts, weights
+            if history is not None:
+                history.append(x)
+            with (pipe.lane(0) if pipe else nullcontext()):
+                out = torch.empty_like(x)
+                for s, ctx in zip(layout, contexts, strict=True):
+                    check_pause()
+                    view(out, s).copy_(forward(block, view(x, s).to(device), weights, None, *ctx, parts)[1])
+                x = out
+            if pipe:
+                pipe.join()
+                # A later replay may reuse this lane while the caller is
+                # still reading a retained hidden state on its main stream.
+                if history is not None or i == end-1:
+                    x.record_stream(pipe.main)
+            del block, contexts, weights
     return x
 
 
@@ -364,8 +402,11 @@ class HighCohorts(Cohorts):
         _, contexts = _context(config, index, state, pos, seg, device, spans=layout)
         original = {k:state[v].to("cpu" if parts > 1 else device) for k,v in NAMES.items() if v in state}
         targets = []
+        from .quant_sampling import GIB, device_room
+        target_device = (device if ref.is_cuda and device_room(device) > 6*GIB + 2*ref.nbytes
+                         else "cpu")
         for s, ctx in zip(layout, contexts, strict=True):
             check_pause()
-            targets.append(tuple(y.cpu() for y in forward(
+            targets.append(tuple(y.to(target_device) for y in forward(
                 block, view(ref, s).to(device), original, None, *ctx, parts)))
         return [view(inp,s) for s in layout], targets, contexts

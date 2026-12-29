@@ -18,7 +18,7 @@ function stages({mixed,measure,quality,repair,second,scale}){
   const high=quality==='high' || quality==='high_plus'
   if(high)steps.push('Kl')
   if(high || quality==='balanced')steps.push('Joint')
-  if(high && scale!==false)steps.push('Scale')
+  if((high || quality==='balanced') && scale!==false)steps.push('Scale')
   steps.push('Save')
   return steps
 }
@@ -120,7 +120,7 @@ export class QuantProgress {
     if((m=text.match(/^([^ ]+) KL · layer (\d+)\/(\d+)/))){
       this.track('KL',+m[2],+m[3],m[1],at)
     }else if(changed){
-      if(this.phase==='Refine' && (m=this.count.match(/^(.* · (BF16|FWD|BWD) .*?) · (\d+)\/(\d+)$/))){
+      if(['Scale','Refine'].includes(this.phase) && (m=this.count.match(/^(.* · (BF16|FWD|BWD) .*?) · (\d+)\/(\d+)$/))){
         this.track(m[2],+m[3],+m[4],m[1],at)
       }else if(this.phase==='Joint' && (m=this.count.match(/^(\d+)\/(\d+)/))){
         this.track('GSQ',+m[1],+m[2],this.phase,at)
@@ -154,8 +154,8 @@ export class QuantProgress {
       if(data.calibration || data.report || data.layer || data.checkpoint)return true
       if(data.phase==='Save' && data.total>1)
         this.move('Save',data.done/data.total,data.done>data.total/2?'SHA-256':'GGUF')
-      else if(data.phase==='Refine' && data.detail && data.total>0)
-        this.move('Refine',data.done/data.total,data.done+'/'+data.total+' · '+data.detail)
+      else if(['Scale','Refine'].includes(data.phase) && data.detail && data.total>0)
+        this.move(data.phase,data.done/data.total,data.done+'/'+data.total+' · '+data.detail)
       else if(data.phase)this.units(data.phase,data.done,data.total)
       else this.restore(data)
       return true

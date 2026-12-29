@@ -458,6 +458,11 @@ class ModelKL:
         from .quant_repair import _unpack
 
         def decode(data, kind, shape):
+            if self.device.type == "cuda" and not self.safe:
+                from .quant_cuda import decode as cuda_decode
+                decoded = cuda_decode(data, kind, shape, self.device, upload=upload)
+                if decoded is not None:
+                    return decoded.to(d.bf)
             if hasattr(self.reader, "paged_head") and not upload and len(shape) == 2:
                 # Avoid an entire FP32 matrix plus its BF16 copy in host memory.
                 out = torch.empty(shape, dtype=d.bf, device=self.device)
@@ -762,7 +767,7 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
             model = (ModelKL(reader, options, job.kl_data, schedule["position_stride"],
                              schedule.get("chat_positions"))
                      if schedule else ModelKL(reader, options))
-            if (schedule and job.state.get("scale_kl_recipe")
+            if (schedule and job.state.get("scale_kl_recipe") and not job.state.get("post_recipe")
                     and (not schedule.get("rolling") or job.state.get("full_joint_teacher"))):
                 from .quant_teacher import TeacherCache
                 model.teacher_cache = TeacherCache(job, schedule, model.cfg.vocab_size)

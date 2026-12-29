@@ -635,7 +635,7 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
     if len(history) > count:
         raise ValueError("Invalid scale checkpoint length")
     print(f"GGUF · scale KL · {start_step+len(history)}/{steps} · {len(shapes)} matrices · "
-          f"{len(cache.digests)} RCO batches available", flush=True)
+          f"{len(cache.digests)} cached teacher batches", flush=True)
     for index, indices in enumerate(schedule["batches"][start_step:start_step+count]):
         if index < len(history):
             continue

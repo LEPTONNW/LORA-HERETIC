@@ -528,6 +528,8 @@ def enable_for_new_job(job, mode, percent):
     if mode in ("balanced", "high"):
         from .quant_search import MODES
         from .quant_high import RECIPE as mixed_recipe
+        from .quant_post import policy
+        job.state["post_recipe"] = policy(mode, percent is not None)
         job.state["block_recipe"] = mixed_recipe
         job.state["search_seconds"] = MODES[mode]["seconds"]
     if mode in ("balanced", "high") and percent is None:

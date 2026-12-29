@@ -71,12 +71,12 @@ def _check_result(job, quality):
         _check_split(job, split, item["token_ids_sha256"], item["metrics"], item["by_group"])
 
 
-def _check_rank(rank, metrics, nmse):
+def _check_rank(rank, metrics, nmse, *, policy=None):
     """Replay must rank by the selection benchmark, never a train loss or report score."""
     from .quant_guard import score_vector
 
     expected = score_vector((metrics["kl_divergence"], metrics["kl_p95"],
-                             1 - metrics["top1_matches"]/metrics["positions"], nmse))
+                             1 - metrics["top1_matches"]/metrics["positions"], nmse),policy=policy)
     if len(rank) != len(expected) or any(not math.isclose(x, y, rel_tol=1e-10, abs_tol=1e-12)
                                          for x, y in zip(rank, expected)):
         raise ValueError("Saved rank differs from selection benchmark")
@@ -85,15 +85,21 @@ def _check_rank(rank, metrics, nmse):
 def _validate_resume(job):
     # Check candidates restored without a new forward pass, before ranking.
     state = job.state
-    for quality in (state.get("baseline"), state.get("refine_initial"), state.get("refine_best"),
+    phase = state.get("stage_best") or {}
+    for quality in (phase.get("result", {}).get("quality"), state.get("baseline"), state.get("refine_initial"), state.get("refine_best"),
                     state.get("winner", {}).get("quality"), state.get("refine_last", {}).get("quality")):
         if quality is not None:
             _check_result(job, quality)
+    if phase:
+        from .quant_guard import rank
+        if list(rank(phase["result"]["quality"], policy=state["acceptance_policy"])) != phase["rank"]:
+            raise ValueError("GGUF phase leader rank differs from checkpoint")
     for row in state.get("records", []):
         _check_split(job, "SELECTION", row["token_ids_sha256"], row["metrics"], row["by_group"])
         _check_split(job, "REPORT", row["report_token_ids_sha256"], row["report_metrics"], row["report_by_group"])
         if len(row.get("rank", ())) == 5:
-            _check_rank(row["rank"], row["metrics"], row["mean_hidden_nmse"])
+            _check_rank(row["rank"], row["metrics"], row["mean_hidden_nmse"],
+                        policy=state.get("acceptance_policy"))
     for row in state.get("refine_history", []):
         _check_split(job, "SELECTION", row["selection_hash"], row["selection_metrics"])
         _check_split(job, "REPORT", row["report_hash"], row["report_metrics"])

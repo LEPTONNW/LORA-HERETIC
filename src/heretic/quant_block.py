@@ -152,9 +152,11 @@ def forward(block, x, matrices, gains, angles, mask, parts):
         value = linear(v, weight("v", ks)).view(shape) if "v" in matrices else key
         q = apply_rotary_pos_emb(attn.q_norm(query), *angles, unsqueeze_dim=2)
         k = apply_rotary_pos_emb(attn.k_norm(key), *angles, unsqueeze_dim=2)
-        out, _ = eager_attention_forward(attn, q.transpose(1, 2), k.transpose(1, 2),
-                                         attn.v_norm(value).transpose(1, 2), mask,
-                                         scaling=attn.scaling)
+        args = q.transpose(1, 2), k.transpose(1, 2), attn.v_norm(value).transpose(1, 2)
+        if isinstance(mask, LongAttention):
+            out = mask.apply(*args, scale=attn.scaling)
+        else:
+            out, _ = eager_attention_forward(attn, *args, mask, scaling=attn.scaling)
         return linear(out.flatten(2), weight("o", qs))
 
     def mlp(v, span):
@@ -173,7 +175,40 @@ def nmse(x, target):
             / target.float().square().mean(-1).clamp_min(1e-12)).mean()
 
 
-def _context(config, index, state, positions, segments, device):
+@dataclass(frozen=True)
+class LongAttention:
+    """Single continuous sequence. Limit both attention tiles and saved activations."""
+    window: int | None
+    tile: int = 256
+
+    def apply(self, q, k, v, *, scale):
+        from torch.nn.functional import scaled_dot_product_attention as sdpa
+
+        # 512-wide global heads need a bounded path even without flash kernels.
+        def attend(query, key, value):
+            width = key.size(2)
+            row = torch.arange(width-query.size(2), width, device=query.device)
+            distance = row[:, None] - torch.arange(width, device=query.device)
+            allowed = distance >= 0
+            if self.window is not None:
+                allowed &= distance < self.window
+            return sdpa(query, key, value, attn_mask=allowed, scale=scale,
+                        enable_gqa=query.size(1) != key.size(1))
+
+        pieces = []
+        for start in range(0, q.size(2), self.tile):
+            end = min(q.size(2), start+self.tile)
+            left = max(0, start+1-self.window) if self.window else 0
+            args = q[:, :, start:end], k[:, :, left:end], v[:, :, left:end]
+            if torch.is_grad_enabled():
+                y = checkpoint(attend, *args, use_reentrant=False, preserve_rng_state=False)
+            else:
+                y = attend(*args)
+            pieces.append(y)
+        return torch.cat(pieces, dim=2).transpose(1, 2).contiguous()
+
+
+def _context(config, index, state, positions, segments, device, *, spans=None):
     from transformers.models.gemma4.modeling_gemma4 import (
         Gemma4TextDecoderLayer, Gemma4TextRotaryEmbedding,
     )
@@ -186,22 +221,35 @@ def _context(config, index, state, positions, segments, device):
     if (set(missing) != set(NAMES.values()).intersection(state) or extra
             or block.enable_moe_block or block.hidden_size_per_layer_input
             or config.attention_bias or config.num_kv_shared_layers
-            or segments.shape[1] > config.sliding_window or block.mlp.intermediate_size % 256):
+            or (spans is None and segments.shape[1] > config.sliding_window)
+            or block.mlp.intermediate_size % 256):
         raise ValueError("Expected Gemma 4 dense unshared decoder layers")
     block.eval().requires_grad_(False)
     rope = Gemma4TextRotaryEmbedding(config, device=device)
     rows = []
-    length = segments.shape[1]
-    causal = torch.ones((length, length), device=device, dtype=torch.bool).triu(1)
+    if spans is None:
+        spans = [slice(i,i+1) for i in range(len(positions))]
     # Single-document windows share both the mask and rotary embeddings.
     # Reuse only exact position/segment matches. Packed chats keep their resets.
     contexts = {}
-    for pos, seg in zip(positions, segments, strict=True):
+    for span in spans:
+        pos, seg = positions[span].reshape(-1), segments[span].reshape(-1)
+        length = len(pos)
         key = (pos.cpu().numpy().tobytes(), seg.cpu().numpy().tobytes())
         if key in contexts:
             rows.append(contexts[key])
             continue
+        if length > config.sliding_window or length > 1024:
+            if not bool((seg == seg[0]).all()):
+                raise ValueError("Long GSQ sequences cannot merge independent chats")
+            window = config.sliding_window if block.self_attn.is_sliding else None
+            marker = torch.empty(0, device=device, dtype=torch.bfloat16)
+            angles = rope(marker, pos[None].to(device), config.layer_types[index])
+            contexts[key] = angles, LongAttention(window)
+            rows.append(contexts[key])
+            continue
         seg = seg.to(device)
+        causal = torch.ones((length, length), device=device, dtype=torch.bool).triu(1)
         blocked = causal | (seg[:, None] != seg[None, :])
         mask = torch.zeros_like(blocked, dtype=torch.bfloat16)
         mask.masked_fill_(blocked, torch.finfo(mask.dtype).min)
@@ -251,6 +299,13 @@ def sizing(config, index, packed, rows):
     # One decoded FP32 matrix and its adjoint, plus per-shard workspace.
     # The logits, Lion state and BF16 tables are accounted separately by storage().
     variable = count*9 + heads*length*length*8 + length*config.intermediate_size*10
+    if getattr(rows.public, "plan", None) is not None:
+        # One 16K backward, tiled attention, one frozen suffix layer and head
+        # slice. The other residuals and full vocabulary references stay on CPU.
+        longest = length * 16
+        fixed = 2048*MIB + longest*width*22 + scales*16 + count*2
+        variable = (count*9 + heads*longest*256*8 + longest*config.intermediate_size*10
+                    + longest*heads*spec.head_dim*16)
     if rows.public:
         # Replaying a cohort uses at most a plain and a packed-chat context.
         fixed += count*2 + 4*length**2 + 8*length*spec.head_dim + 128*MIB
@@ -319,25 +374,35 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     public = rows.public
     budget = public.calibration.budget if public else None
     checkpoint_job = public.calibration.job if public else None
-    block, contexts = _context(config, index, state, rows.positions, rows.segments, device)
+    high = getattr(public, "plan", None)
+    layout = public.layout if high else None
+    late = False
+    if high:
+        from . import quant_high as hq
+        late = index >= config.num_hidden_layers - hq.TAIL
+    factor = hq.TAIL_LR if late else 1.
+    block, contexts = _context(config, index, state, rows.positions, rows.segments, device,
+                               spans=layout)
     host = torch.device("cpu") if parts > 1 else device
     # Keep long calibration streams off the GPU. Only the current window and
     # its teacher outputs have to participate in the live autograd graph.
-    stream_device = torch.device("cpu") if rows.train > TRAIN else device
+    stream_device = torch.device("cpu") if rows.train > TRAIN or high else device
     inputs = rows.student.to(stream_device)
     teacher = rows.teacher.to(stream_device)
     original = {k: state[v].to(host) for k, v in NAMES.items() if v in state}
-    valid_split = (rows.train == 0 and len(inputs) == VALID and steps == budget.steps
+    valid_pages = layout[-1].stop if high else VALID
+    valid_split = (rows.train == 0 and len(inputs) == valid_pages and steps == budget.steps
                    if public else 0 < rows.train < len(inputs))
     if set(original) != set(packed) or not valid_split or steps < 1:
         raise ValueError("Incomplete layer or calibration split")
 
     def run(x, i, weights, gains=None):
-        return forward(block, x[i:i+1].to(device), weights, gains, *contexts[i], parts)
+        sample = hq.view(x, layout[i]) if high else x[i:i+1]
+        return forward(block, sample.to(device), weights, gains, *contexts[i], parts)
 
     with torch.no_grad():
         targets = [tuple(y.to(stream_device) for y in run(teacher, i, original))
-                   for i in range(len(teacher))]
+                   for i in range(len(contexts))]
     del original, teacher
     base = {name: value.decode().to(host) for name, value in packed.items()}
     gains = {name: torch.ones(v.data.shape[:2], device=host, requires_grad=True)
@@ -345,15 +410,21 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     moments = {k: torch.zeros_like(p) for k, p in gains.items()}
 
     @torch.no_grad()
-    def evaluate(weights, scales=None):
+    def evaluate(weights, scales=None, *, by_length=None):
         loss = [nmse(run(inputs, i, weights, scales)[1], targets[i][1].to(device))
-                for i in range(rows.train, len(inputs))]
-        value = float(torch.stack(loss).mean())
+                for i in range(rows.train, len(contexts))]
+        scores = torch.stack(loss)
+        value = float(scores.mean())
+        if by_length is not None:
+            sizes = [str((s.stop-s.start)*inputs.shape[1]) for s in layout]
+            for length in sorted(set(sizes), key=int):
+                by_length[length] = float(scores[[i for i,n in enumerate(sizes) if n == length]].mean())
         if not math.isfinite(value):
             raise ValueError("Invalid block NMSE")
         return value
 
-    before = best = evaluate(base)
+    before_lengths = {} if high else None
+    before = best = evaluate(base, by_length=before_lengths)
     proposed, best_step = None, 0
     changes = dict.fromkeys(packed, 0)
     trials = []
@@ -363,7 +434,8 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     if rows.single_pass and (public or steps != math.ceil(rows.train/accum)):
         raise ValueError("Invalid single-pass joint schedule.")
     path = "RAM → GPU" if gpu_bytes is not None else str(device)
-    sampling = (f"{steps} steps · {rows.train} draws" if rows.single_pass
+    sampling = (f"≤{steps} steps · 1K/4K/8K/16K · {len(layout)} dev" if high else
+                f"{steps} steps · {rows.train} draws" if rows.single_pass
                 else f"{steps} × {accum} draws")
     print(f"GSQ · block {index+1}/{config.num_hidden_layers} · {path} × {parts} · "
           f"Gumbel · {sampling} · {window_count} windows · building code tables", flush=True)
@@ -379,20 +451,28 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         cohort = targets_public = ctx = None
         groups = (gains, moments, search.logits, search.moments)
         saved, proposed = pause.restore(checkpoint_job, index, groups, packed)
+        distillation = []
         if saved:
+            if high:
+                if saved.get("high_signature") != high.signature:
+                    raise ValueError("High GSQ optimizer data changed on resume")
+                distillation = list(saved["distillation"])
             completed = saved["step"]
             if not 0 <= completed <= steps:
                 raise ValueError("Invalid GSQ+ step")
             best, best_step, changes = saved["best"], saved["best_step"], saved["changes"]
             trials = list(saved["trials"])
-        # Retain deterministic hard validation at every second update. Bound the
-        # size of the per-layer history for long jobs while retaining its minimum.
-        stride = max(2, 2*math.ceil(steps/256)) if public else 2
+        # Preserve the old two-step checks on previous recipes. New mixed
+        # jobs record all 32-sequence checks, including the last partial span.
+        stride = budget.interval if high else max(2, 2*math.ceil(steps/256)) if public else 2
+        validation_every = stride if high else 2
         minimum = saved.get("minimum") if saved else None
         with (torch.enable_grad(), pause.reserve(checkpoint_job, groups, packed),
               pause.pausable(checkpoint_job is not None)):
             try:
                 for k in range(completed+1, steps + 1):
+                    if high and hq.plateau(trials, before):
+                        break
                     phase = (k - 1) / max(steps - 1, 1)
                     temperature = 1.1 * (.22 / 1.1)**phase
                     if public:
@@ -411,7 +491,10 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         pause.check_pause()
                         draw_seed = seed + (k - 1) * accum + j
                         search.draw(base, temperature, draw_seed)
-                        if public:
+                        if high:
+                            mid, output = forward(block, cohort[i].to(device), base, gains, *ctx[i], parts)
+                            ref_mid, ref_output = (y.to(device) for y in targets_public[i])
+                        elif public:
                             mid, output = forward(block, cohort[i:i+1].to(device), base, gains, *ctx[i], parts)
                             ref_mid, ref_output = (y.to(device) for y in targets_public[i])
                         else:
@@ -420,36 +503,63 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         n = lengths[j]
                         loss = (nmse(output[:, :n], ref_output[:, :n]) +
                                 .25 * nmse(mid[:, :n], ref_mid[:, :n]))
-                        (loss * (n/sum(lengths))).backward()
+                        loss = loss * (n/sum(lengths))
+                        kl_value = None
+                        if high and j == 0 and (k-1) % stride == 0:
+                            kl = public.output.loss(output, index, k, parts)
+                            kl_value = float(kl.detach())
+                            loss = loss + hq.DISTILL * kl
+                            del kl
+                        loss.backward()
                         del mid, output, loss, ref_mid, ref_output
                         search.backward(base, temperature, draw_seed)
+                        if kl_value is not None:
+                            distillation.append(dict(step=k, kl=kl_value))
+                            print(f"GSQ · block {index+1} · output KL (train) "
+                                  f"{k}/{steps} · {kl_value:.6f} nats", flush=True)
                     # Both updates use the same accumulated block loss.
-                    lion_step(gains, moments, .003 * (1 - .75 * phase))
-                    search.update(.1 * (1 - .5 * phase))
-                    if k % 2 == 0 or k == steps:
+                    lion_step(gains, moments, factor * .003 * (1 - .75 * phase))
+                    if late:
+                        with torch.no_grad():
+                            for gain in gains.values():
+                                gain.clamp_(1-hq.TAIL_BOUND, 1+hq.TAIL_BOUND)
+                    search.update(factor * .1 * (1 - .5 * phase))
+                    if k % validation_every == 0 or k == steps:
                         # Validate deterministic indices and FP16 scales in actual GGML bytes.
                         candidate, changed = search.candidate(packed, gains)
                         with torch.no_grad():
                             for name, p in candidate.items():
                                 base[name].copy_(p.decode())
-                            score = evaluate(base)
+                            breakdown = {} if high else None
+                            score = evaluate(base, by_length=breakdown)
                         if minimum is None or score < minimum:
                             minimum = score
                         if k % stride == 0 or k == steps:
                             trials.append(dict(step=k, nmse=score, changed_codes=sum(changed.values())))
-                        if k % min(stride, 16) == 0 or k in (2, steps):
+                            if high:
+                                trials[-1]["by_length"] = breakdown
+                        if high or k % min(stride, 16) == 0 or k in (2, steps):
                             print(f"GSQ · block {index+1}/{config.num_hidden_layers} · Lion {k}/{steps} "
                                   f"· changed codes {sum(changed.values()):,} · validation NMSE {score:.6g}", flush=True)
                         # Filtering may rescue a proposal whose full score lost.
-                        if score < best or (rows.compare_full and rows.guarded and proposed is None):
+                        eligible = not late or hq.protect_tail(before_lengths, breakdown)
+                        if eligible and (score < best or (rows.compare_full and rows.guarded and proposed is None)):
                             proposed, best, best_step, changes = candidate, score, k, changed
                         del candidate
                     completed = k
                     pause.check_pause()
+                    if high and k < steps and k % stride == 0 and hq.plateau(trials, before):
+                        print(f"GSQ · block {index+1} · early stop {k}/{steps} · "
+                              f"{hq.PATIENCE} validation checks without material improvement", flush=True)
+                        break
             except KeyboardInterrupt:
                 if checkpoint_job and pause.requested() and completed > (saved["step"] if saved else 0):
+                    extra = {}
+                    if high:
+                        extra.update(high_signature=high.signature,
+                                     distillation=[r for r in distillation if r["step"] <= completed])
                     pause.save(checkpoint_job, index, completed, groups, proposed, best=best, best_step=best_step,
-                               changes=changes, trials=trials, minimum=minimum)
+                               changes=changes, trials=trials, minimum=minimum, **extra)
                 raise
             del search, groups, cohort, targets_public, ctx
     finally:
@@ -483,11 +593,25 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         # Carry only the hard accepted block into the next layer.
         nxt = torch.empty_like(inputs, device="cpu")
         ref = torch.empty_like(nxt)
-        for i in range(len(inputs)):
-            nxt[i:i+1].copy_(run(inputs, i, base)[1])
-            ref[i:i+1].copy_(targets[i][1])
+        after_lengths = {}
+        tail_veto = False
+        if high:
+            best = evaluate(base, by_length=after_lengths)
+            if late and proposed and not hq.protect_tail(before_lengths, after_lengths):
+                tail_veto = True
+                proposed, best, best_step, after_lengths = None, before, 0, before_lengths
+                retained = changes = dict.fromkeys(packed, 0)
+                for name, p in packed.items():
+                    base[name].copy_(p.decode())
+                if comparison:
+                    comparison.update(selected="original", tail_veto=True)
+        for i in range(len(contexts)):
+            dst = hq.view(nxt, layout[i]) if high else nxt[i:i+1]
+            target = hq.view(ref, layout[i]) if high else ref[i:i+1]
+            dst.copy_(run(inputs, i, base)[1])
+            target.copy_(targets[i][1])
             targets[i] = None
-            if not (torch.isfinite(nxt[i]).all() and torch.isfinite(ref[i]).all()):
+            if not (torch.isfinite(dst).all() and torch.isfinite(target).all()):
                 raise ValueError("Invalid calibration stream")
     total = budget.tokens if public else steps*accum*inputs.shape[1]
     if rows.single_pass:
@@ -508,7 +632,15 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         print(f"GSQ · block {index+1} · block validation NMSE original {before:.6g} · rows {comparison['rows']:.6g}"
               f" · full {comparison['full']:.6g} · selected {comparison['selected']}", flush=True)
     if public:
-        meta.update(validation_every=2, history_stride=stride)
+        meta.update(validation_every=validation_every, history_stride=stride)
+        if high:
+            tokens, draws, lengths = budget.usage(completed)
+            meta["code_search"]["draws"] = draws
+            meta.update(steps=completed, max_steps=steps, early_stopped=completed < steps,
+                        validation_sequences=len(layout), before_by_length=before_lengths,
+                        after_by_length=after_lengths, tail_protected=late, tail_veto=tail_veto,
+                        lr_factor=factor, output_kl=distillation, train_sequences=lengths,
+                        backward_passes=draws, unique_train_tokens=tokens, processed_train_tokens=tokens)
         if budget.percent is not None:
             meta.update(gsq_percent=budget.percent)
     return proposed, ref, nxt, meta
@@ -534,14 +666,21 @@ def run_layer(config, index, state, packed, rows, device, *, force_split=False, 
 @torch.no_grad()
 def propagate(config, index, state, packed, rows, device, parts):
     """Carry both residual streams through an untouched layer, without a code bank."""
-    block, contexts = _context(config, index, state, rows.positions, rows.segments, device)
+    layout = getattr(rows.public, "layout", None)
+    block, contexts = _context(config, index, state, rows.positions, rows.segments, device,
+                               spans=layout)
     host = torch.device("cpu") if parts > 1 else device
 
     def advance(inputs, weights):
         out = torch.empty_like(inputs, device="cpu")
         for i, ctx in enumerate(contexts):
-            out[i:i+1].copy_(forward(block, inputs[i:i+1].to(device), weights, None, *ctx, parts)[1])
-            if not torch.isfinite(out[i]).all():
+            if layout:
+                from .quant_high import view
+                x, dest = view(inputs,layout[i]), view(out,layout[i])
+            else:
+                x, dest = inputs[i:i+1], out[i:i+1]
+            dest.copy_(forward(block, x.to(device), weights, None, *ctx, parts)[1])
+            if not torch.isfinite(dest).all():
                 raise ValueError("Invalid forward-only residual stream")
         return out
 
@@ -584,7 +723,7 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     import dense31 as d
     from capture_dense31 import Gemma4TextConfig
     from .quant_report import _Weights
-    from .quant_guard import ACCEPTANCE
+    from .quant_guard import POLICIES
 
     start = time.monotonic()
     config = Gemma4TextConfig(**d.json.loads((d.cfg/"config.json").read_bytes())["text_config"])
@@ -611,16 +750,33 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     public = None
     total = steps*TRAIN*ids.shape[1]
     mixed = bool(job and job.state.get("joint_recipe"))
+    high = None
+    if job and job.state.get("block_recipe"):
+        from .quant_high import RECIPE, PAGES, HighCohorts
+        from .quant_high_output import OutputKL, needs_check
+        if (not (mixed or plus) or job.state["block_recipe"] != RECIPE
+                or legacy or (restored and not schedule)):
+            raise ValueError("Incompatible mixed-context block recipe")
+        high = job.high_plan
+        mode = "high_plus" if plus else "balanced" if balanced else "high"
+        if job.state.get("block_data") != high.signature or high.signature["mode"] != mode:
+            raise ValueError("Missing or changed GSQ training plan")
     cohort_data = plus
     if mixed:
         from .quant_calibration import LARGE
         if legacy or plus or (restored and not schedule):
             raise ValueError("Incompatible joint calibration checkpoint.")
-        ids, pos, seg, count = mixed_windows(job, balanced, ids, pos, seg)
-        indices = indices[-VALID:]
-        steps, total = math.ceil(count / TRAIN), count * ids.shape[1]
+        if high:
+            ids, pos, seg = high.validation
+            indices = []
+            count, steps, total = high.budget.windows, high.budget.steps, high.budget.tokens
+            policy.update(cohort_windows=PAGES, mixed_context=high.signature)
+        else:
+            ids, pos, seg, count = mixed_windows(job, balanced, ids, pos, seg)
+            indices = indices[-VALID:]
+            steps, total = math.ceil(count / TRAIN), count * ids.shape[1]
         policy.update(steps=steps, indices=indices, calibration=job.state["joint_calibration"])
-        if job.state["joint_recipe"] == LARGE:
+        if not high and job.state["joint_recipe"] == LARGE:
             from .quant_plus import Calibration, SinglePass, COHORT
             tokens, positions, segments = job.joint_data
             cohort_data = Calibration(SinglePass(count), tokens, policy["calibration"],
@@ -631,10 +787,13 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         from .quant_plus import LENGTH, WIDTH
         if legacy or ids.shape[1] != LENGTH or TRAIN != WIDTH or plus.job is not job:
             raise ValueError("Incompatible GSQ+ configuration")
-        # Keep the same held-out examples for comparisons against High Quality.
-        # All gradient updates use the separate public corpus.
-        ids, pos, seg = ids[-VALID:], pos[-VALID:], seg[-VALID:]
-        indices = indices[-VALID:]
+        if high:
+            ids, pos, seg = high.validation
+            indices = []
+            policy.update(cohort_windows=PAGES, mixed_context=high.signature)
+        else:
+            ids, pos, seg = ids[-VALID:], pos[-VALID:], seg[-VALID:]
+            indices = indices[-VALID:]
         steps, count, total = plus.budget.steps, plus.budget.windows, plus.budget.tokens
         policy.update(steps=steps, indices=indices, gsq_plus=plus.metadata)
     if schedule is not None and schedule != policy:
@@ -642,10 +801,13 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     batching = f"{steps} steps × {TRAIN} windows"
     if mixed:
         batching = f"{steps} steps · {count} windows · {job.state['joint_recipe']}"
+    limit = "maximum" if high else "processed"
     print(f"GSQ · {batching} · {min(total, count*ids.shape[1]):,} unique · "
-          f"{total:,} processed tokens/block", flush=True)
+          f"{total:,} {limit} tokens/block", flush=True)
     reader = _Weights(handle, torch.device("cpu"), writable=True)
-    if cohort_data:
+    if high:
+        public = HighCohorts(high, job, reader)
+    elif cohort_data:
         from .quant_plus import Cohorts
         public = Cohorts(cohort_data, reader)
     if restored:
@@ -677,8 +839,23 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         del dest, matrix, pair
     stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed and not public,
                      guarded=bool(job and job.state.get("quality_policy")),
-                     compare_full=bool(job and job.state.get("acceptance_policy") == ACCEPTANCE))
+                     compare_full=bool(job and job.state.get("acceptance_policy") in POLICIES))
     del embeds
+    checks = []
+    if high:
+        checks = list(job.state.get("block_output_checks", []))
+        if restored < stop:
+            public.output = OutputKL.build(public, config)
+        if not checks and not restored:
+            checks.append(public.output.validate(stream, 0))
+            job.save(block_output_checks=checks, block_schedule=policy)
+        check_depths = {n for n in range(stop+1) if needs_check(n, config.num_hidden_layers)}
+        check_depths.add(stop)
+        if balanced:
+            check_depths.update(layer+1 for layer in selected[1::2])
+        expected = sorted(n for n in check_depths if n <= restored)
+        if [c["depth"] for c in checks] != expected:
+            raise ValueError("Incomplete High full output validation history")
     safe = any(a["oom"] for info in records for a in info["attempts"])
     for i in range(restored, stop):
         state = d.layerweights(i, "cpu")
@@ -709,6 +886,8 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         if candidate:
             for name, value in candidate.items():
                 packed[name].data[:] = value.data
+        if high and i+1 in check_depths:
+            checks.append(public.output.validate(stream, i+1))
         records.append(info)
         if job:
             import os
@@ -720,7 +899,8 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
             checksum = save_tensors(job, path, {"teacher":stream.teacher.contiguous(),
                                                  "student":stream.student.contiguous()})
             pending = job.state.get("plus_progress")
-            job.save(f"joint {len(records)}/{stop}", blocks=records,
+            extra = dict(block_output_checks=checks) if high else {}
+            job.save(f"joint {len(records)}/{stop}", blocks=records, **extra,
                      stream_hash=checksum, block_schedule=policy,
                      plus_progress=None)
             if pending:
@@ -751,7 +931,21 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         report.update(joint_calibration=job.state["joint_calibration"], window_schedule="single pass",
                       validation_indices=indices, windows=None, last_accumulation=count % TRAIN or TRAIN,
                       processed_train_tokens_total=total * (len(selected) if balanced else stop))
-    if plus:
+    if high:
+        tokens = [r["processed_train_tokens"] for r in records]
+        report.update(mixed_context=high.signature, window_schedule="mixed single pass with early stop",
+                      validation_windows=len(public.layout), full_output_checks=checks,
+                      target="output NMSE + 0.25 * post-attention NMSE + periodic full output KL",
+                      kl_direction="BF16 || GGUF", max_steps=steps, steps_by_layer=[r["steps"] for r in records],
+                      max_train_tokens=total, train_tokens_by_layer=tokens,
+                      processed_train_tokens_total=sum(tokens),
+                      train_tokens_per_layer_mean=sum(tokens)/(len(selected) if balanced else stop),
+                      gradient_accumulation="1–4 sequences weighted by token count")
+        for field in ("steps","processed_train_tokens","unique_train_tokens","validation_indices","last_accumulation"):
+            report.pop(field, None)
+    if plus and high:
+        report["gsq_plus"] = plus.metadata
+    elif plus:
         schedule = ("single pass" if not plus.budget.legacy and not plus.budget.repeat else
                     "full passes before reuse" if not plus.budget.legacy else
                     "proportional cohort replay" if plus.metadata.get("recipe") else "FineWeb-Edu cohort replay")

@@ -491,8 +491,8 @@ test('manual replacement waits for Y and binds approval to the reviewed bpw and 
     ui.t=translator(language)
     const text=Screen({ui,columns:145,rows:40}).props.children
       .map(row=>row.props.data.spans.map(s=>s.text).join('')).join('\n')
-    assert.ok(text.includes('0.001') && text.includes('0.005') && text.includes('0.10'),text)
-    assert.ok(text.includes('NMSE') && text.includes('1%') && text.includes('2%'),text)
+    assert.ok(text.includes('KLD') && text.includes('Top-1'),text)
+    assert.ok(text.includes('KL P95') && text.includes('NMSE'),text)
   }
   tool.input('y',{})
   assert.deepEqual(calls,[[false,{...tool.approval,mode:'replace'}]])

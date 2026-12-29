@@ -38,10 +38,21 @@ def _weights(rows, chosen, drift, *, tail):
     return out
 
 
-def plans(plan, winner, rows=None, solve=None):
+def head_plans(plan, winning_head, *, q4_first=False):
+    """Leave the cached allocation in its original order. Only change evaluation order."""
+    candidates = gemma.fast_plans(plan, winning_head)
+    if q4_first:
+        pair = [next(candidates), next(candidates)]
+        if {layout["embedding_type"] for _,layout in pair} != set(gemma.HEADS):
+            raise ValueError("Incomplete tied embedding comparison")
+        yield from sorted(pair, key=lambda pair: pair[1]["embedding_type"] != "Q4_K")
+    yield from candidates
+
+
+def plans(plan, winner, rows=None, solve=None, *, q4_first=False):
     """Yield candidates lazily. The caller keeps one incumbent and one scratch file."""
     # winner() returns (head format, selection-only layer NMSE, use_imatrix).
-    yield from gemma.fast_plans(plan, lambda: winner()[0])
+    yield from head_plans(plan, lambda: winner()[0], q4_first=q4_first)
     if not compare_fast():
         return
     head, drift, weighted = winner()

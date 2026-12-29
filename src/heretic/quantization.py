@@ -588,10 +588,10 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         previous = job.state.get("identity", {}).get("allocator")
         legacy = _legacy_allocator(previous, allocator)
         if previous is None:
-            from .quant_guard import VERSION, ACCEPTANCE
+            from .quant_guard import VERSION, ACCEPTANCE, OUTPUT_FIRST
             from .quant_sampling import VERSION as sampling_version
             if profile in RCO or prior:
-                job.state["acceptance_policy"] = ACCEPTANCE
+                job.state["acceptance_policy"] = ACCEPTANCE if refining else OUTPUT_FIRST
             if quality_mode == "fast":
                 job.state["fast_save"] = True
             else:
@@ -655,6 +655,9 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                    for stage in ("joint", "kl", "scale_kl")):
         from .quant_calibration import prepare as prepare_calibration
         prepare_calibration(job, folder, "high" if refining else quality_mode)
+        if job.state.get("block_recipe") and not job.state.get("joint_finished"):
+            from .quant_high import configure
+            configure(job, folder, ROOT/"cache"/"gsq-plus", plus)
     print(f"{source} · {profile} · {store.signature[:12]}")
     pair_info = None
     if not refining and (profile == "GSQ" or profile in RCO) and (folder/"ara-weights.json").is_file():
@@ -797,7 +800,8 @@ def _publish_manifest(target, manifest, result, *, recovering=False):
     if quality.get("layers") and "kl_p95" in quality.get("metrics", {}):
         from .quant_report import report_line
         print(f"GGUF · saved · {quality['input_set']} · {report_line(quality)}", flush=True)
-    print(f"GGUF OK · {target} · {result['size']/2**30:.2f} GiB")
+    status = "GGUF · 단계별 최고 후보 보존" if result.get("stage_archive") else "GGUF OK"
+    print(f"{status} · {target} · {result['size']/2**30:.2f} GiB", flush=True)
     return result
 
 

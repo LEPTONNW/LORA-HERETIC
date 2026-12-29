@@ -669,11 +669,20 @@ def _train(model, cache, job, schedule, shapes, *, segment=None):
             del teacher
         # Scale-only Lion, no updates before every chunk has backpropagated.
         lr = rate * (1 - .9*index/max(1, count-1))
+        high = job.state.get("block_recipe")
+        if high:
+            from .quant_high import TAIL_LR, TAIL_BOUND, TAIL
+        protected = high or getattr(model, "refine_domains", None)
+        factor = TAIL_LR if high else .5
         for i in params:
-            late = getattr(model, "refine_domains", None) and i >= model.cfg.num_hidden_layers-6
-            lion_step(params[i], moments[i], lr*.5 if late else lr)
-        if getattr(model, "refine_domains", None):
-            stats.update(last_six_lr=lr*.5)
+            late = protected and i >= model.cfg.num_hidden_layers-(TAIL if high else 6)
+            lion_step(params[i], moments[i], lr*factor if late else lr)
+            if high and late:
+                with torch.no_grad():
+                    for gain in params[i].values():
+                        gain.clamp_(1-TAIL_BOUND, 1+TAIL_BOUND)
+        if protected:
+            stats.update(last_six_lr=lr*factor)
         if segment and schedule.get("updates_per_step") == 1:
             stats["update_count"] = 1
         if segment and "guard_sha256" in schedule:

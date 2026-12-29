@@ -120,6 +120,8 @@ class Search:
         self.no_gain = 0
         self.best = None
         self.bounded = False
+        self.acceptance_policy = None
+        self.archive_fast = None
         self.replay = 0
         self.first_stage = None
         self.policies = None
@@ -202,17 +204,21 @@ class Search:
         return out
 
     def propose(self):
+        from .quant_guard import OUTPUT_FIRST
         if self.dual:
             from .quant_fast import plans
             self.floors = self.plan["projection_floors"]
             self.raw = True
             def winner():
                 return self.winning_layout[gemma.HEAD], self.winning_drift, self.embedding_imatrix
-            for tag, plan in plans(self.plan, winner, self.fast_rows, self.solve):
+            for tag, plan in plans(self.plan, winner, self.fast_rows, self.solve,
+                                   q4_first=self.acceptance_policy == OUTPUT_FIRST):
                 self.fast_extras += int("fast_variant" in plan)
                 yield tag, gemma.with_groups(plan, self.rows, self.groups)
             self.raw = False
             self.fast_seed = self.winning_layout
+            if self.archive_fast:
+                self.archive_fast()
             if self.winning_floors is not None:
                 self.floors = self.winning_floors
             print(f"RCO · Fast winner · {self.fast_seed[gemma.HEAD]} · "
@@ -225,6 +231,8 @@ class Search:
             self.raw = True
             yield "fast_reference" if self.policies is not None else "initial_dp", initial
             self.raw = False
+            if self.archive_fast and self.policies is not None:
+                self.archive_fast()
         self.seen.add(fingerprint(initial))
         yield ("joint_gsq" if has_iq else "initial_dp"), initial
         # A distinct checkpoint is worth measuring even if the surrogate DP
@@ -297,7 +305,7 @@ class Search:
                                 (not self.raw and self.policies is not None))
         if self.bounded:
             initial = self.history[0]["rank"] if self.history else None
-            promoted = bounded_promotion(rank, self.best, initial)["passed"]
+            promoted = bounded_promotion(rank, self.best, initial, policy=self.acceptance_policy)["passed"]
         else:
             promoted, _ = promotion(rank, self.best, strict=strict)
         weighted = layout.get("embedding_imatrix", True) if self.raw else self.embedding_imatrix

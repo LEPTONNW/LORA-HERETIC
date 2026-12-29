@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Durable local checkpoints. Only two unpublished payload slots per resumable job."""
+"""Durable local checkpoints, including a separate phase leader during RCO."""
 from __future__ import annotations
 
 import hashlib
@@ -21,6 +21,7 @@ FILES = ("lion0.bin", "lion1.bin", "a.part", "b.part", "stream0.bin", "stream1.b
 FILES += ("scale-teacher.bin", "scale0.bin", "scale1.bin", "codes.part", "residuals.bin")
 FILES += ("refine-grad0.bin", "refine-grad1.bin")
 FILES += ("iq-power0.bin", "iq-power1.bin")
+FILES += ("c.part", "archive.part", "archive.partial.json")
 
 
 def _path(folder, name):
@@ -216,16 +217,19 @@ class Job:
                        or None)))
 
     def open(self, stack, slot, *, keep=False):
-        if slot not in ("a", "b"):
+        if slot not in ("a", "b", "c"):
             raise ValueError("Unknown scratch slot")
         path = self.path(slot+".part")
         return stack.enter_context(path.open("r+b" if keep else "w+b"))
 
     def other(self):
-        return "b" if self.state["slot"] == "a" else "a"
+        # The best RCO candidate can differ from the overall winner. Neither
+        # may be overwritten until the phase snapshot is durably published.
+        protected = (self.state.get("stage_best") or {}).get("slot")
+        return next(s for s in ("a","b","c") if s not in (self.state["slot"], protected))
 
     def free_slots(self):
-        return sum(p.stat().st_size for name in ("a.part", "b.part", "publish.part")
+        return sum(p.stat().st_size for name in ("a.part", "b.part", "c.part", "publish.part", "archive.part")
                    if (p := self.path(name)).exists())
 
     def seal(self, handle):
@@ -235,6 +239,8 @@ class Job:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
     def finish(self):
+        if self.state.get("archive_pending") or self.state.get("stage_best"):
+            raise RuntimeError("단계별 GGUF 보존이 완료되지 않았습니다.")
         if self.state.get("save_offer") and not self.state.get("save_published"):
             raise RuntimeError("GGUF 저장 결정이 남아 있습니다.")
         self.save("done")

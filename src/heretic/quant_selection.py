@@ -52,16 +52,16 @@ def improved(old, new):
     return gain >= 0 and hits >= 0 and (gain >= 1e-6 or hits > 0)
 
 
-def replacement_check(original, previous, candidate):
+def replacement_check(original, previous, candidate, *, policy="bounded-v1"):
     from .quant_guard import report_gate
 
-    current = report_gate(previous, candidate, bounded=True)
-    first = report_gate(original, candidate, bounded=True)
+    current = report_gate(previous, candidate, bounded=True, policy=policy)
+    first = report_gate(original, candidate, bounded=True, policy=policy)
     return dict(previous=current, original=first, passed=current["passed"] and first["passed"])
 
 
 def replacement_allowed(result, key):
-    from .quant_guard import ACCEPTANCE, needs_initial_report, report_gate
+    from .quant_guard import POLICIES, needs_initial_report, report_gate
 
     repair = result["repair"]
     gate = repair["comparison"]
@@ -70,19 +70,20 @@ def replacement_allowed(result, key):
             or result.get("same_bpw_comparison", {}).get("passed", True) is not True):
         return False
     plan = result.get("plan_selection", {})
-    if plan.get("acceptance_policy") == ACCEPTANCE:
+    policy = plan.get("acceptance_policy")
+    if policy in POLICIES:
         try:
             previous, candidate = gate["previous"], gate["candidate"]
             publication = result["same_bpw_comparison"]
-            if (gate.get("policy") != ACCEPTANCE or publication.get("separate") is not False
+            if (gate.get("policy") != policy or publication.get("separate") is not False
                     or not all(c["passed"] is True for c in publication["checked"])
                     or candidate != report_snapshot(result["quality"])
                     or not comparable(previous, candidate)):
                 return False
             if needs_initial_report(plan):
-                if not report_gate(plan["initial_report"], candidate, bounded=True)["passed"]:
+                if not report_gate(plan["initial_report"], candidate, bounded=True, policy=policy)["passed"]:
                     return False
-            check = replacement_check(gate["original"], previous, candidate)
+            check = replacement_check(gate["original"], previous, candidate, policy=policy)
             return check["passed"] and gate["decision"] == check
         except (KeyError, TypeError, ValueError, ZeroDivisionError):
             return False
@@ -90,10 +91,10 @@ def replacement_allowed(result, key):
             and improved(gate["previous"],gate["candidate"]))
 
 
-def selection_key(quality, *, balanced=False, guarded=False):
+def selection_key(quality, *, balanced=False, guarded=False, policy=None):
     if guarded:
         from .quant_guard import rank as composite_rank
-        return composite_rank(quality)
+        return composite_rank(quality, policy=policy)
     # The held-out report and replacement gate never drive proposal selection.
     metrics = quality["selection"]["metrics"]
     if not _valid(metrics):
@@ -117,13 +118,14 @@ def _inspection_options(profile, layout):
     return {"decoder_floors": floors} if depth_grid(profile, floors) else {}
 
 
-def _publish_bytes(candidate, path, profile, result):
+def _publish_bytes(candidate, path, profile, result, *, intermediate=False):
     import export31
     # Close-on-delete scratch handles are never renamed into the catalog.
     candidate.seek(0)
     size = os.fstat(candidate.fileno()).st_size
     digest = hashlib.sha256()
-    print(f"GGUF · 선택한 파일 저장 중 · {size/2**30:.2f} GiB",flush=True)
+    action = "단계별 후보 보존 중" if intermediate else "선택한 파일 저장 중"
+    print(f"GGUF · {action} · {size/2**30:.2f} GiB",flush=True)
     from .quant_resume import active as job, progress
     # Copy and verify the file. The worker exit status confirms publication.
     total = 2 * size
@@ -133,9 +135,9 @@ def _publish_bytes(candidate, path, profile, result):
         nonlocal completed
         previous = completed
         completed += count
-        if completed // interval != previous // interval or completed == total:
+        if not intermediate and (completed // interval != previous // interval or completed == total):
             progress(phase="Save", done=completed, total=total)
-    verify = ({"existing_plan": result["plan"]} if "refinement" in result
+    verify = ({"existing_plan": result["plan"]} if intermediate or "refinement" in result
               else _inspection_options(profile, result))
 
     def verify_layout():
@@ -158,7 +160,7 @@ def _publish_bytes(candidate, path, profile, result):
             print("GGUF · 저장본과 선택 후보의 SHA-256 일치 · 기존 저장본 사용", flush=True)
             return
         candidate.seek(0)
-    mode = "wb" if staged else "xb"
+    mode = "wb" if staged or intermediate else "xb"
     with path.open(mode) as output:
         from .disk_guard import check
         while chunk := candidate.read(16*2**20):
@@ -169,7 +171,8 @@ def _publish_bytes(candidate, path, profile, result):
         output.flush()
         os.fsync(output.fileno())
     verify_layout()
-    print("GGUF · 저장한 파일 SHA-256 대조 중",flush=True)
+    if not intermediate:
+        print("GGUF · 저장한 파일 SHA-256 대조 중",flush=True)
     check = hashlib.sha256()
     with path.open("rb") as saved:
         while chunk := saved.read(16*2**20):
@@ -194,7 +197,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
 
     mixed = profile in RCO
     balanced = quality_mode == "balanced"
-    from .quant_guard import (VERSION, WEIGHTS, ACCEPTANCE, LIMITS, MIN_GAIN, JOINT_GAIN,
+    from .quant_guard import (VERSION, WEIGHTS, POLICIES, OUTPUT_FIRST, LIMITS, MIN_GAIN, JOINT_GAIN,
                               publish_allowed, promotion, bounded_promotion)
     from .quant_decision import stage_offer, commit_stage
     from .quant_policy import aligned, VERSION as evaluation_policy
@@ -203,7 +206,12 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     from . import quant_depth as depth
     guarded = bool(job and job.state.get("quality_policy") == VERSION)
     modern = aligned()
-    bounded = bool(job and job.state.get("acceptance_policy") == ACCEPTANCE)
+    policy = job.state.get("acceptance_policy") if job else None
+    bounded = policy in POLICIES
+    output_first = policy == OUTPUT_FIRST
+    archiving = bool(output_first and quality_mode != "fast" and getattr(job, "export_context", None))
+    if archiving:
+        from . import quant_archive as archive
     if bounded and not modern:
         raise ValueError("Bounded acceptance requires the aligned evaluation protocol")
 
@@ -213,14 +221,15 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             if incumbent is None:
                 job.state["initial_report"] = report_snapshot(quality)
             initial = records[0]["rank"] if incumbent is not None else None
-            decision = bounded_promotion(rank, incumbent, initial)
+            decision = bounded_promotion(rank, incumbent, initial, policy=policy)
             record["acceptance"] = decision
             passed = decision["passed"]
             checks = decision["checks"]
             regressions = sorted({k for check in checks.values() for k in check["regressions"]})
             strict = False
             if decision["relaxed"]:
-                print(f"GGUF · {record['tag']} · 허용 범위 내 채택 · {', '.join(regressions)}", flush=True)
+                reason = "KLD·Top-1 우선 채택 · 보조 지표 악화" if output_first else "허용 범위 내 채택"
+                print(f"GGUF · {record['tag']} · {reason} · {', '.join(regressions)}", flush=True)
             elif not passed:
                 reasons = [f"{label}={','.join(c['reasons'])}" for label,c in checks.items() if not c["passed"]]
                 print(f"GGUF · {record['tag']} · 기존 후보 유지 · {' '.join(reasons)}", flush=True)
@@ -242,7 +251,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         return passed
 
     def key_for(quality):
-        return selection_key(quality, balanced=balanced, guarded=guarded or dual or bounded)
+        return selection_key(quality, balanced=balanced, guarded=guarded or dual or bounded, policy=policy)
 
     plan_file = work/f"plan-{profile}.json"
     if mixed and not current_plan(plan_file, profile, target_bpw=target_bpw):
@@ -281,9 +290,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         if fast.compare_fast() and quality_mode == "fast":
             import allocate31
             table = json.loads(((work if repair else d.work)/"sensitivity.json").read_bytes())
-            plans = fast.plans(plan, fast_winner, table, allocate31.solve)
+            plans = fast.plans(plan, fast_winner, table, allocate31.solve, q4_first=output_first)
         else:
-            plans = gemma.fast_plans(plan, lambda: fast_winner()[0])
+            plans = fast.head_plans(plan, lambda: fast_winner()[0], q4_first=output_first)
         if reference is None:
             # Reuse the source answer positions only. Both students still run end-to-end.
             reference = {}
@@ -297,15 +306,26 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             calibration["rco_steps"] *= len(gemma.HEADS)
     size = plan["bytes"] if mixed else prior["size"]
     extra = (job.free_slots() if job else 0)
+    slots = 2
+    if archiving:
+        remaining = set(archive.STAGES) - job.state.get("archives", {}).keys()
+        if job.state.get("archive_pending"):
+            pending = job.state["archive_pending"]
+            from .quantization import destination
+            if destination(pending["name"], profile).is_file():
+                remaining.discard(pending["stage"])
+        slots += len(remaining)
+        print(f"GGUF · 단계별 별도 보존 · Fast / RCO / BlockJoint · "
+              f"추가 저장 예상 {len(remaining)*size/2**30:.2f} GiB", flush=True)
     streams = 0
-    if job and job.state.get("joint_calibration") and not job.state.get("joint_finished"):
+    if job and (job.state.get("joint_calibration") or job.state.get("block_data")) and not job.state.get("joint_finished"):
         from .quant_block import VALID
-        data = job.state["joint_calibration"]
+        data = job.state.get("joint_calibration", {})
         from .quant_calibration import LARGE
         # Bounded cohorts replay training activations from the accepted prefix.
         # Only validation must survive across blocks in those jobs.
-        positions = VALID * data["tokens_per_window"]
-        if data.get("recipe") != LARGE:
+        positions = job.state.get("block_data", {}).get("validation_tokens") or VALID * data["tokens_per_window"]
+        if data and data.get("recipe") != LARGE:
             positions += data["tokens"]
         hidden = int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][1])
         streams = 2 * 2 * 2 * positions * hidden
@@ -330,13 +350,13 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             # Pin the storage decision before RCO. Resuming must never reinterpret
             # a single rolling extent as a complete set of teacher distributions.
             full = info["tokens"] // 16 * int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][0]) * 2
-            enough = shutil.disk_usage(work).free + extra >= 2*size + streams + full + 2*2**30
+            enough = shutil.disk_usage(work).free + extra >= slots*size + streams + full + 2*2**30
             job.save(full_joint_teacher=enough)
             if enough:
                 teacher_bytes = full
             print(f"GGUF · BF16 teacher · {'full cache' if enough else 'rebuild per chunk'}", flush=True)
         print(f"GGUF · scale KL · {teacher_bytes/2**30:.2f} GiB temporary teacher cache", flush=True)
-    needed = 2*size + streams + teacher_bytes + (2*2**30 if job else 256*2**20)
+    needed = slots*size + streams + teacher_bytes + (2*2**30 if job else 256*2**20)
     if shutil.disk_usage(work).free + extra < needed:
         raise OSError(f"GGUF 후보와 체크포인트 저장에 {(needed-extra)/2**30:.2f} GiB의 여유 공간이 필요합니다.")
 
@@ -360,6 +380,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                         rows, plan, allocate31.solve, seconds=seconds)
         search.policies = policies
         search.bounded = bounded
+        search.acceptance_policy = policy
+        if archiving:
+            search.archive_fast = lambda: archive.publish(job, "Fast")
         search.fast_rows = fast_rows
         if job and job.state.get("rco_sampling"):
             from .quant_sampling import checkpoint_limit
@@ -545,7 +568,10 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 accepted = search.observe(layout, rank, quality, elapsed, time.monotonic()-eval_started)
                 if modern and accepted != promoted:
                     raise ValueError("Search and export selected different candidates.")
-            # At most two scratch GGUFs, even for a long feedback sequence.
+            # A local phase winner can lose to the overall Fast winner.
+            sealed = job.seal(handle) if job and promoted else None
+            if archiving and search and not search.raw:
+                archive.track(job, "RCO", tag, handle, result, rank, digest=sealed)
             if not promoted:
                 handle.close()
             else:
@@ -561,7 +587,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                    rank=list(rank), eval_seconds=time.monotonic()-eval_started)
                 replayed = len(records)
                 if options and options[0][1] is handle:
-                    state.update(slot=slot, tag=tag, winner=copy.deepcopy(result), digest=job.seal(handle))
+                    state.update(slot=slot, tag=tag, winner=copy.deepcopy(result), digest=sealed)
                 state.pop("encoding", None)
                 job.save("selection", records=copy.deepcopy(records), solutions=search.solutions if search else [])
             if balanced or guarded or dual or bounded:
@@ -610,7 +636,11 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                         report_metrics=quality["metrics"], parent=tag))
                     if guarded:
                         records[-1]["selection_score"] = rank[0]
-                    if consider(records[-1], quality, rank, incumbent):
+                    passed = consider(records[-1], quality, rank, incumbent)
+                    sealed = job.seal(handle) if job and passed else None
+                    retained = archiving and archive.track(job, "RCO", "actual_kl", handle,
+                        {**result, **candidate, "quality":quality}, rank, digest=sealed)
+                    if passed:
                         winner.close()
                         incumbent, winner, tag = rank, handle, "actual_kl"
                         result.update(candidate, quality=quality)
@@ -623,9 +653,9 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                             check_iq2_plan(result["plan"], gguf=True, wide=wide)
                         step_report["selected"] = True
                         if job:
-                            state.update(slot=slot, tag=tag, digest=job.seal(winner))
+                            state.update(slot=slot, tag=tag, digest=sealed)
                     else:
-                        offer = stage_offer(job, "actual_kl", handle,
+                        offer = None if retained else stage_offer(job, "actual_kl", handle,
                                             dict(result, kl_optimization=step_report), quality,
                                             records, candidate=candidate)
                         handle.close()
@@ -636,6 +666,8 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     commit_stage(job, "joint", offer, kl_finished=True,
                                  records=copy.deepcopy(records), winner=copy.deepcopy(result))
 
+            if archiving:
+                archive.publish(job, "RCO")
             # The KL winner is sealed and self-contained. The next phase
             # needs room for two residual checkpoints, not the option bank.
             if job and state.get("kl_finished") and state.get("adjacent_cache"):
@@ -687,22 +719,32 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                         for layer in report["layers"])
                 if balanced or guarded:
                     records[-1]["selection_score"] = rank[0]
-                if consider(records[-1], quality, rank, incumbent):
+                passed = consider(records[-1], quality, rank, incumbent)
+                if archiving:
+                    archive.track(job, "BlockJoint", "block_joint", scratch, dict(result, quality=quality), rank)
+                if passed:
                     winner.close()
                     winner, tag = scratch, "block_joint"
                     result["quality"] = quality
                     report["selected"] = True
-                else:
+                elif not archiving:
                     offer = stage_offer(job, "block_joint", scratch, result, quality, records)
             if not report["selected"]:
                 scratch.close()
             print(f"GSQ · joint selection · {tag}", flush=True)
             if job:
                 if report["selected"]:
-                    state.update(slot=job.other(), tag=tag, digest=job.seal(winner))
+                    if archiving:
+                        best = state["stage_best"]
+                        state.update(slot=best["slot"], tag=tag, digest=best["digest"])
+                    else:
+                        state.update(slot=job.other(), tag=tag, digest=job.seal(winner))
                 commit_stage(job, "scale KL" if scale_stage else "publish", offer,
                              joint_finished=True, records=copy.deepcopy(records),
                              winner=copy.deepcopy(result))
+        if archiving:
+            archive.publish(job, "BlockJoint")
+            result["stage_archives"] = copy.deepcopy(state["archives"])
         if scale_stage:
             from .quant_scale import refine_scales
             # Never change the sealed post-joint winner. Only the other
@@ -764,7 +806,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             result["plan_selection"]["evaluation_policy"] = result["quality"].get(
                 "benchmark", {}).get("version", evaluation_policy)
         if bounded:
-            result["plan_selection"].update(acceptance_policy=ACCEPTANCE, limits=LIMITS,
+            result["plan_selection"].update(acceptance_policy=policy, limits=LIMITS,
                                             min_nmse_gain=MIN_GAIN, joint_nmse_gain=JOINT_GAIN,
                                             initial_report=state.get("initial_report"))
         if balanced:
@@ -806,6 +848,15 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                            score_weights=WEIGHTS, transform="x/(1+x) except disagreement")
             if search:
                 result["plan_selection"]["search"]["feedback"] = "composite selection score and layer drift"
+        if output_first:
+            selection = result["plan_selection"]
+            for k in ("limits", "min_nmse_gain", "joint_nmse_gain", "score_weights", "transform"):
+                selection.pop(k, None)
+            selection.update(order=["kl_and_top1_nonregression","p95_asc","mean_hidden_nmse_asc"],
+                             embedding_order=["Q4_K","Q3_K"] if dual else None,
+                             feedback_score="0.5 * KL/(1+KL) + 0.5 * (1 - Top1)")
+            if search:
+                selection["search"]["feedback"] = "selection KL and top-1, with layer drift for proposal allocation"
         if mixed or repair:
             result["calibration"] = calibration
         if mixed:
@@ -838,20 +889,20 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 # Carry the first approved GGUF through successive replacements.
                 # A separately saved file starts its own chain when it is picked.
                 last = prior.get("repair", {}).get("comparison", {})
-                original = (last["original"] if last.get("policy") == ACCEPTANCE
+                original = (last["original"] if last.get("policy") in POLICIES
                             and last.get("accepted") is True else before)
                 if original.get("input_set") != before["input_set"]:
                     # The original GGUF may already have been retired. Never compare
                     # its old answer-only aggregate against a full-prompt score.
                     original = before
                     result["repair"]["comparison_baseline"] = "remeasured_previous"
-                comparison = replacement_check(original, before, after)
+                comparison = replacement_check(original, before, after, policy=policy)
             meets_gate = ((comparison["passed"] if bounded else improved(before, after))
                           and result.get("same_bpw_comparison", {}).get("passed", True))
             gate = dict(previous=before, candidate=after, meets_quality_gate=meets_gate,
                         accepted=mode == "replace" and meets_gate)
             if bounded:
-                gate.update(policy=ACCEPTANCE, original=original, decision=comparison)
+                gate.update(policy=policy, original=original, decision=comparison)
             result["repair"]["comparison"] = gate
             d.savejson(work/"comparison.json",dict(previous_id=prior["id"],save_mode=mode,
                                                    previous_bpw=prior.get("actual_bpw"),

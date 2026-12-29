@@ -261,7 +261,7 @@ def _other(client, store, source):
                              "Collected data retained for resume.")
 
 
-def prepare_unique(folder, cache, tokenizer_id, budget, job):
+def prepare_unique(folder, cache, tokenizer_id, budget, job, *, validation_only=False):
     total = budget.windows
     seed, raw = {}, set()
     prefix, info = mix.joint_mix(folder,cache,tokenizer_id,min(SEED_WINDOWS,total),
@@ -305,6 +305,10 @@ def prepare_unique(folder, cache, tokenizer_id, budget, job):
                 code_windows={k:info["languages"][k] for k in sources.CODE},
                 reference_tokens=FULL,calibration_tokens=total*LENGTH,passes=1,
                 unique_train_tokens=budget.tokens,last_window_tokens=(budget.tokens-1)%LENGTH+1)
+    if validation_only:
+        # A longer prefix verifies both the original training slots and the
+        # disjoint development tail. Do not change the job's training budget.
+        return PagedCalibration(budget,info,job,prefix,path)
     if job.state.get("gsq_plus",info) != info:
         raise ValueError("GSQ+ calibration changed. Resume requires the original training windows.")
     if "gsq_plus" not in job.state:

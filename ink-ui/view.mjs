@@ -749,7 +749,7 @@ function toolRows(ui,w,space,leftPane=false){
     banner(t('qMode_high_plus'),tool.format+' · GSQ')
     rows.push(inset(w,raised,title('‹  '+(tool.plus.draft||'_')+'%  ›   ',gold),title(t('qPlusTitle')+'   1–100%',mint)))
     if(plan){
-      rows.push(inset(w,panel,title(num(plan.tokens)+' tokens  ·  '+num(plan.steps)+' Lion steps',blue)))
+      rows.push(inset(w,panel,title('≤'+num(plan.tokens)+' tokens  ·  ≤'+num(plan.steps)+' Lion steps',blue)))
       if(space>=8)rows.push(inset(w,panel,sub('1% = 4,096,000 · 100% = 335,544,320 tokens')))
       if(space>=9)rows.push(inset(w,panel,sub(t('qPlusWindows').replace('{n}',num(plan.windows)))))
     }else rows.push(inset(w,raised,title(t('qPlusRange'),red)))

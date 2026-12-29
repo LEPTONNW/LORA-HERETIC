@@ -822,8 +822,9 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
         if job:
             job.save("KL selection", kl_adjacent=data)
 
-    # Compare noise-free DP winners on training KL only. The winner must
-    # still beat the original GGUF on the independent selection set.
+    # Keep the single-score fallback for older jobs without a fixed benchmark.
+    from . import quant_kl_trials as trials
+    paired = trials.enabled(job)
     finalists = []
     choices = {}
     for i, state in enumerate(states):
@@ -840,27 +841,51 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
                 or sum(row["tokens"] for row in log) != info["tokens"]
                 or sum(row["positions"] for row in log) != info["tokens"] // schedule["position_stride"]):
             raise ValueError("Incomplete KL training coverage.")
-        if len(choices) > 1:
+        if not paired and len(choices) > 1:
             # On a resumed selection there is no last batch in memory.
             # Always rebuild the same reference. v4 includes each topic in both formats.
             comparison = activate(next(iter(choices))).prepare_batch(schedule["comparison"])
-    for i in choices:
-        score = activate(i).score(choices[i]) if len(choices)>1 else None
-        if score is not None and not math.isfinite(score):
-            raise ValueError("Invalid KL after noise-free DP")
-        finalists.append(dict(neighborhood=i+1, kl=score, changed=int(choices[i].sum())))
-    best = min(finalists, key=lambda r: (r["kl"], r["changed"]))["neighborhood"]-1
-    model = activate(best)
-    selected = {k: model.alternatives[k] for k, use in zip(plans[best], choices[best], strict=True) if use}
-    summary = dict(model.info, mode="all_adjacent", variable_matrices=len(plans[best]),
-                   protected_matrices=len(current)-len(plans[best]), choices_per_matrix=2,
+    if paired:
+        # A resumed comparison needs only the Adam state and the packed bytes.
+        # Drop the training model and all option views before opening the probes.
+        model = objective = None
+        layer_cache.clear()
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
+        try:
+            chosen_plan, selected, comparison, finalists = trials.select(
+                reader, job, plans, dps, states, current, groups, cache)
+        finally:
+            layer_cache.clear()
+        best = next((i for i, plan in enumerate(plans)
+                     if selected and all(plan.get(k) == fmt for k, fmt in chosen_plan.items())), None)
+        from .quant_gemma import HEAD
+        model_info = dict(vocabulary=int(reader.store.entries[HEAD].shape[0]),
+                          kl_direction="source || gguf", unit="nats")
+    else:
+        for i in choices:
+            score = activate(i).score(choices[i]) if len(choices)>1 else None
+            if score is not None and not math.isfinite(score):
+                raise ValueError("Invalid KL after noise-free DP")
+            finalists.append(dict(neighborhood=i+1, kl=score, changed=int(choices[i].sum())))
+        best = min(finalists, key=lambda r: (r["kl"], r["changed"]))["neighborhood"]-1
+        model = activate(best)
+        model_info = model.info
+        chosen_plan = plans[best]
+        selected = {k: model.alternatives[k] for k, use in zip(chosen_plan, choices[best], strict=True) if use}
+    summary = dict(model_info, mode="all_adjacent", variable_matrices=len(plans[0]),
+                   protected_matrices=len(current)-len(plans[0]), choices_per_matrix=2,
                    neighborhood_count=len(plans), rotate_every=ROTATE, finalists=finalists,
-                   winning_neighborhood=best+1, optimizer="RCO Adam", steps=len(log),
-                   samples_per_step=DRAWS, alternatives=plans[best], neighborhoods=plans,
+                   winning_neighborhood=best+1 if best is not None else None, optimizer="RCO Adam", steps=len(log),
+                   samples_per_step=DRAWS, alternatives=chosen_plan, neighborhoods=plans,
                    history=log, changed=list(selected), selected=False,
                    packed_cache_bytes=sum(v[1] for v in cache.entries.values()),
                    stop="step_limit" if len(log)==STEPS else "time_budget",
-                   final="noise-free log-probability DP")
+                   final=trials.VERSION if paired else "noise-free log-probability DP",
+                   comparison=comparison)
+    if paired:
+        summary["probe_winner"] = comparison["winner"]
     if schedule:
         if dynamic:
             summary.update(draw_limit=draw_limit,samples_per_step=[row["draws"] for row in log],
@@ -875,9 +900,9 @@ def _adjacent(reader, rows, current, exclude, profile, job, deadline, *, groups=
                        positions=sum(row["positions"] for row in log), position_stride=schedule["position_stride"],
                        windows_per_pass=WINDOWS_PER_PASS, comparison=comparison)
     if groups:
-        summary.update(joint_kl=True, variable_group_bytes=dps[best].targets,
+        summary.update(joint_kl=True, variable_group_bytes=dps[0].targets,
                        moving_groups=sorted(active_groups))
-    return plans[best], selected, summary
+    return chosen_plan, selected, summary
 
 
 def refine(handle, search, result, job):

@@ -52,6 +52,77 @@ def improved(old, new):
     return gain >= 0 and hits >= 0 and (gain >= 1e-6 or hits > 0)
 
 
+def kl_selection_check(job, parent, candidate):
+    """Stage 06 compares the encoded GGUF with the sealed 05 winner only."""
+    from .quant_bench import _check_split
+    from .quant_bench_data import BUDGET, LIMIT, VERSION
+
+    before, after = parent["selection"], candidate["selection"]
+    for selection in (before, after):
+        if (selection["input_set"] != VERSION + ".SELECTION"
+                or selection["input_tokens"] != BUDGET
+                or selection["sequence_length"] != LIMIT
+                or selection["sequences"] != len(job.benchmark[0]["SELECTION"])):
+            raise ValueError("RCO 06 requires the full SELECTION benchmark")
+        _check_split(job, "SELECTION", selection["token_ids_sha256"], selection["metrics"])
+    # The two suites have different numbers of sequences. Compare exact
+    # integer matches on the same SELECTION positions, never rounded percent.
+    a, b = before["metrics"], after["metrics"]
+    kl = b["kl_divergence"] - a["kl_divergence"]
+    hits = b["top1_matches"] - a["top1_matches"]
+    regressions = (["kl"] if kl > 0 else []) + (["top1"] if hits < 0 else [])
+    reasons = ["tie"] if kl == 0 and hits == 0 else regressions
+    check = dict(passed=not reasons, criterion="strict_kl_and_top1",
+                 delta=dict(kl=kl, top1_matches=hits), reasons=reasons,
+                 regressions=regressions)
+    return dict(passed=not reasons, relaxed=False, checks=dict(incumbent=check),
+                split="SELECTION", parent_sha256=job.state["digest"])
+
+
+def _recheck_kl(state):
+    """An old rejected 06 may still have its intact 05 winner and DP history."""
+    previous = state["winner"].get("kl_optimization", {})
+    if (not state.get("kl_finished") or state.get("joint_finished")
+            or state.get("kl_rechecked") or previous.get("final") == "paired-selection-v1"
+            or not state.get("kl_adjacent", {}).get("complete")
+            or state["tag"] == "actual_kl" or previous.get("selected")
+            or previous.get("parent") != state["tag"]):
+        return False
+    # Never repurpose a slot belonging to a pending save or a later phase.
+    return (not any(state.get(k) for k in ("blocks", "plus_progress", "stream_hash",
+            "block_schedule", "block_output_checks", "joint_input", "save_offer",
+            "archive_pending", "post_state", "publication"))
+            and "RCO" not in state.get("archives", {})
+            and (state.get("stage_best") or {}).get("stage", "RCO") == "RCO")
+
+
+def _prepare_joint(job):
+    """Bind the output baseline and suspended Lion updates to the exact input."""
+    if job is None:
+        return False
+    state = job.state
+    # The slot's SHA-256 has just been verified or sealed in choose(). Include
+    # the source and training data: the same GGUF can have different teachers.
+    key = copy.deepcopy(dict(
+        gguf=state["digest"], source=state["identity"]["signature"],
+        tokenizer=state["identity"]["tokenizer"], block=state.get("block_data"),
+        calibration=state.get("joint_calibration"), plus=state.get("gsq_plus")))
+    previous = state.get("joint_input")
+    if previous is not None and previous != key:
+        if state.get("blocks"):
+            # The old parent would be needed to reconstruct the committed
+            # prefix. Never truncate an interrupted, unrelated checkpoint.
+            raise ValueError("GSQ joint input changed after committed blocks. Checkpoint preserved.")
+        print("GSQ · 07 입력 변경 · 전체 출력 기준 재측정 · Lion 초기화", flush=True)
+        job.save(joint_input=key, block_output_checks=[], block_schedule=None,
+                 plus_progress=None, stream_hash=None)
+    elif previous is None:
+        # Compatible pre-binding jobs were sealed against state.digest. They
+        # keep their original optimizer and all completed layer checkpoints.
+        job.save(joint_input=key)
+    return bool(state.get("blocks"))
+
+
 def replacement_check(original, previous, candidate, *, policy="bounded-v1"):
     from .quant_guard import report_gate
 
@@ -215,9 +286,19 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
     if bounded and not modern:
         raise ValueError("Bounded acceptance requires the aligned evaluation protocol")
 
-    def consider(record, quality, rank, incumbent, *, seed=False):
+    def consider(record, quality, rank, incumbent, *, seed=False, kl_parent=None):
         strict = modern and (guarded or dual) and not seed
-        if bounded:
+        if kl_parent is not None:
+            decision = kl_selection_check(job, kl_parent, quality)
+            passed = decision["passed"]
+            check = decision["checks"]["incumbent"]
+            regressions = check["regressions"]
+            strict = True
+            record.update(acceptance=decision, promoted=passed)
+            reason = "채택" if passed else "05 유지 · " + ", ".join(check["reasons"])
+            print(f"RCO · 06 전체 SELECTION · ΔKL {check['delta']['kl']:+.9g} · "
+                  f"ΔTop-1 {check['delta']['top1_matches']:+d} · {reason}", flush=True)
+        elif bounded:
             if incumbent is None:
                 job.state["initial_report"] = report_snapshot(quality)
             initial = records[0]["rank"] if incumbent is not None else None
@@ -622,11 +703,20 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         if search and not (job and state.get("joint_finished")):
             from .quant_block import refine_blocks
 
-            if quality_mode == "high" and not (job and state.get("kl_finished")):
+            strict_kl = recheck = False
+            if quality_mode == "high" and job and state.get("benchmark_recipe"):
+                from .quant_kl_trials import enabled
+                strict_kl = enabled(job)
+                recheck = strict_kl and _recheck_kl(state)
+            if quality_mode == "high" and (recheck or not (job and state.get("kl_finished"))):
                 from .quant_kl import refine as refine_kl
                 begin = time.monotonic()
+                if recheck:
+                    print("RCO · 06 · 기존 05 후보 및 저장된 KL 최적화 기록으로 재검증", flush=True)
                 layout, overrides, step_report = refine_kl(winner, search, result, job)
-                step_report.update(parent=tag)
+                step_report.update(parent=tag, selected=False)
+                if recheck:
+                    step_report["previous"] = result["kl_optimization"]
                 offer = None
                 if layout:
                     slot = job.other() if job else None
@@ -638,7 +728,18 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                     search.overrides = overrides
                     candidate = export31.write_candidate(handle, profile, name, plan=layout,
                                                           target_bpw=target_bpw, reuse=winner, tuning=search)
+                    if step_report.get("final") == "paired-selection-v1":
+                        from .quant_kl_trials import verify_export
+                        step_report["verified_payload"] = verify_export(winner, handle, overrides)
                     quality = quality_report(handle, label="actual_kl", reference=reference)
+                    kl_parent = None
+                    if strict_kl:
+                        from .quant_bench import matched_parent
+                        kl_parent = matched_parent(winner, job, result["quality"], quality)
+                        step_report["full_parent"] = dict(
+                            remeasured=kl_parent is not result["quality"],
+                            small_tiles=kl_parent["benchmark"]["small_tiles"],
+                            selection=kl_parent["selection"]["metrics"])
                     if search.groups:
                         verify_payload(quality, result["rco_groups"]["budgets"], search.groups)
                     rank = key_for(quality)
@@ -651,9 +752,18 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                                         report_metrics=quality["metrics"], parent=tag))
                     if guarded:
                         records[-1]["selection_score"] = rank[0]
-                    passed = consider(records[-1], quality, rank, incumbent)
-                    sealed = job.seal(handle) if job and passed else None
-                    retained = archiving and archive.track(job, "RCO", "actual_kl", handle,
+                    passed = consider(records[-1], quality, rank, incumbent, kl_parent=kl_parent)
+                    if strict_kl:
+                        step_report["full_selection"] = records[-1]["acceptance"]
+                    sealed = job.seal(handle) if job and (passed or strict_kl) else None
+                    if "verified_payload" in step_report:
+                        step_report["verified_payload"].update(
+                            gguf_sha256=sealed, parent_gguf_sha256=state["digest"])
+                    # The RCO archive can have its own leader. Never use a
+                    # secondary tie-breaker to retire the same 05 incumbent.
+                    same_leader = archiving and (state.get("stage_best") or {}).get("slot") == state["slot"]
+                    retained = archiving and not (strict_kl and not passed and same_leader) and archive.track(
+                        job, "RCO", "actual_kl", handle,
                         {**result, **candidate, "quality":quality}, rank, digest=sealed)
                     if passed:
                         winner.close()
@@ -679,6 +789,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 result["kl_optimization"] = step_report
                 if job:
                     commit_stage(job, "joint", offer, kl_finished=True,
+                                 kl_rechecked=recheck,
                                  records=copy.deepcopy(records), winner=copy.deepcopy(result))
 
             if archiving:
@@ -695,7 +806,7 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             # candidate slot as during the allocation search.
             print(f"GSQ · {tag} · joint Attention + MLP · Gumbel codes + scales · Lion", flush=True)
             begin = time.monotonic()
-            continuing = bool(job and state.get("blocks"))
+            continuing = _prepare_joint(job)
             scratch = (job.open(stack, job.other(), keep=continuing) if job else
                        stack.enter_context(tempfile.NamedTemporaryFile(
                            mode="w+b", dir=work, prefix="block-", suffix=".gguf", delete=True)))

@@ -175,13 +175,13 @@ def _mask(pos, offset, end, window, dtype):
     return mask.masked_fill_(invalid, torch.finfo(dtype).min)[None, None]
 
 
-def _forward(blocks, states, spans, angles, pos, window, chunk):
+def _forward(blocks, states, spans, angles, pos, window, chunk, *, measure=True):
     """Right-pad only within a batch. Read each slice before overwriting it in place."""
     device = pos.device
     width = states.shape[-1]
     length = spans[-1][1]
     offset0 = spans[0][0]
-    kv = [_LayerKV(window), _LayerKV(window)]
+    kv = [_LayerKV(window) for _ in blocks]
     for offset in range(0, length, chunk):
         end = min(length, offset+chunk)
         sliced = tuple(x[:, offset:end] for x in angles)
@@ -196,7 +196,7 @@ def _forward(blocks, states, spans, angles, pos, window, chunk):
             sizes = [n for _, n in spans]
             flat = states[:, offset0:offset0+sum(sizes)]
             indices = torch.arange(end, device=device)[None, :] < torch.tensor(sizes, device=device)[:, None]
-            inputs = torch.zeros((2, len(spans), length, width), device=device, dtype=states.dtype)
+            inputs = torch.zeros((len(blocks), len(spans), length, width), device=device, dtype=states.dtype)
             inputs[:, indices] = flat.to(device)
         outputs = []
         for j, block in enumerate(blocks):
@@ -205,16 +205,18 @@ def _forward(blocks, states, spans, angles, pos, window, chunk):
                         cache=kv[j] if length > chunk else None)
             outputs.append(out[0] if len(spans) == 1 else out[indices])
         y = torch.stack(outputs)
-        ref, enc = y.float()
-        nmse = (enc-ref).square().sum(1) / ref.square().sum(1).clamp_min(1e-20)
+        if measure:
+            ref, enc = y.float()
+            nmse = (enc-ref).square().sum(1) / ref.square().sum(1).clamp_min(1e-20)
         flat.copy_(y)
-        yield (offset0+offset), nmse
+        if measure:
+            yield (offset0+offset), nmse
 
 
 @contextmanager
-def _storage(job, n, width, device, dtype, safe):
-    need = 2*n*width*torch.empty((), dtype=dtype).element_size()
-    shape = (2, n, width)
+def _storage(job, n, width, device, dtype, safe, *, lanes=2):
+    need = lanes*n*width*torch.empty((), dtype=dtype).element_size()
+    shape = (lanes, n, width)
     percent = 85 if safe else 90
     reserve = (12 if safe else 6)*GIB
     if device.type == "cuda" and device_room(device, percent) >= need + reserve:
@@ -314,6 +316,64 @@ def _head(w, states, head, cap, device, *, vt=8192, pt=2048, progress=None):
     return kl.clamp_min(0).cpu(), (wins[0] == wins[1]).cpu(), (best[:, 0]-best[:, 1]).cpu(), vocab
 
 
+def _heads(w, states, head, cap, device, *, vt=8192, pt=2048, progress=None):
+    """Stage 06 only. Match _head while sharing each BF16 teacher logit tile."""
+    vocab = w.store.entries[head].shape[0]
+    n, lanes = len(states[0]), len(states)
+    sums = torch.full((lanes, n), -torch.inf, dtype=torch.float64, device=device)
+    peaks = torch.full((lanes, n), -torch.inf, dtype=torch.float32, device=device)
+    wins = torch.zeros((lanes, n), dtype=torch.long, device=device)
+    best = torch.full((n, 2), -torch.inf, dtype=torch.float32, device=device)
+    mean = torch.zeros((lanes-1, n), dtype=torch.float64, device=device)
+    for start in range(0, vocab, vt):
+        size = min(vt, vocab-start)
+        matrices = w.pair(head, 60, rows=(start, size))
+        for offset in range(0, n, pt):
+            sl = slice(offset, min(offset+pt, n))
+            for j, state in enumerate(states):
+                z = torch.nn.functional.linear(state[sl].to(device), matrices[min(j, 1)])
+                if cap:
+                    z = torch.tanh(z / cap) * cap
+                z = z.float()
+                if j == 0:
+                    top = z.topk(min(2, size), dim=1).values
+                    best[sl] = torch.cat((best[sl], top), dim=1).topk(2, dim=1).values
+                peak, idx = z.max(dim=1)
+                wins[j, sl] = torch.where(peak > peaks[j, sl], idx+start, wins[j, sl])
+                peaks[j, sl] = torch.maximum(peak, peaks[j, sl])
+                normalizer = z.logsumexp(-1).double()
+                if j == 0:
+                    # One teacher logit/probability tile for every candidate.
+                    a, prob = z, z.softmax(-1)
+                    prev = sums[0, sl]
+                    merged = torch.logaddexp(prev, normalizer)
+                    previous, current = (prev-merged).exp(), (normalizer-merged).exp()
+                else:
+                    delta = (prob*(a-z)).sum(-1, dtype=torch.float64)
+                    mean[j-1, sl] = mean[j-1, sl]*previous + delta*current
+                    sums[j, sl] = torch.logaddexp(sums[j, sl], normalizer)
+            sums[0, sl] = merged
+            del a, prob, z
+        del matrices
+        if progress:
+            progress(start+size, vocab)
+    kl = mean + sums[1:] - sums[0]
+    if not torch.isfinite(kl).all() or kl.min().item() < -1e-4:
+        raise ValueError("Invalid full-prompt KL")
+    gap = (best[:, 0]-best[:, 1]).cpu()
+    return [(row.clamp_min(0).cpu(), (wins[0] == winner).cpu(), gap, vocab)
+            for row, winner in zip(kl, wins[1:], strict=True)]
+
+
+def _windows(layout, window, safe):
+    # Keep screening and final benchmark attention masks and chunk sizes aligned.
+    capacity = 512 if safe else 2048
+    for spans in layout.batches(capacity):
+        chunk = capacity if len(spans)>1 or spans[0][1] <= 1024 else (
+            (256 if safe else 1024) if window else (64 if safe else 256))
+        yield spans, chunk
+
+
 def _layer_scores(w, d, config, states, layout, device, label, safe, *, guard=False):
     from capture_dense31 import Gemma4TextDecoderLayer, Gemma4TextRotaryEmbedding, Gemma4RMSNorm
 
@@ -329,10 +389,7 @@ def _layer_scores(w, d, config, states, layout, device, label, safe, *, guard=Fa
         blocks = _blocks(w, d, config, i, device, Gemma4TextDecoderLayer)
         window = config.sliding_window if kind == "sliding_attention" else None
         # A 15k x 15k mask (and its 32 attention heads) is never materialized.
-        capacity = 512 if safe else 2048
-        for spans in layout.batches(capacity):
-            chunk = capacity if len(spans)>1 or spans[0][1] <= 1024 else (
-                (256 if safe else 1024) if window else (64 if safe else 256))
+        for spans, chunk in _windows(layout, window, safe):
             for offset, errors in _forward(blocks, states, spans, angles[kind], pos, window, chunk):
                 scores[offset:offset+len(errors)] = errors
         del blocks
@@ -414,6 +471,7 @@ def _score(path, label, job, device, safe):
         w.end(60)
         del states
     result = _summary(sets, hashes, layout, values, drift, w, device)
+    result["benchmark"]["small_tiles"] = bool(safe)
     _check_result(job, result)
     for split, item in (("selection", result["selection"]), ("report", result)):
         m = item["metrics"]
@@ -422,6 +480,19 @@ def _score(path, label, job, device, safe):
               f"long KL {item['by_group']['long']['kl_divergence']:.5f} · "
               f"tool call KL {item['tool_call_body']['kl_divergence']:.5f}", flush=True)
     return result
+
+
+@torch.inference_mode()
+def matched_parent(path, job, parent, candidate):
+    """Repeat 05 when its attention and vocabulary tiling is different or unknown."""
+    safe = candidate["benchmark"]["small_tiles"]
+    if type(safe) is not bool:
+        raise ValueError("Invalid stage 06 benchmark geometry")
+    if (parent["benchmark"].get("small_tiles") is safe
+            and parent["device"] == candidate["device"]):
+        return parent
+    print("RCO · 05 전체 입력 재평가 · 06과 동일한 배치 및 어휘 분할 사용", flush=True)
+    return _score(path, "parent_05", job, torch.device(candidate["device"]), safe)
 
 
 @torch.inference_mode()

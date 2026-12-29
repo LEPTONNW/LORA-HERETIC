@@ -2,6 +2,8 @@
 """Final block refinement on a private GGUF, supervised by the source BF16 block."""
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import time
 from dataclasses import dataclass, replace
@@ -392,6 +394,35 @@ def compare_block(index, state, packed, proposed, device, before, best, changes,
     return None, before, dict.fromkeys(packed, 0), dict(info, selected="original")
 
 
+def _lion_input(job, index, packed, steps):
+    """Hash only on pause or resume, before any proposed row is committed."""
+    state = job.state
+    identity = [state.get("joint_input"), state.get("stream_hash"), state.get("block_data"),
+                index, steps, SEED]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode())
+    for name, matrix in sorted(packed.items()):
+        layout = [name, matrix.kind.name, list(matrix.shape), matrix.width, matrix.data.nbytes]
+        digest.update(json.dumps(layout).encode())
+        digest.update(memoryview(matrix.data).cast("B"))
+    return digest.hexdigest()
+
+
+def _resume_lion(job, index, packed, steps):
+    if not job:
+        return False
+    pending = job.state.get("plus_progress")
+    if not pending:
+        return False
+    # On legacy checkpoints the sealed parent, schedule and layer are still
+    # checked by the caller and restore(). Newly saved states also bind the
+    # exact packed bytes and residual-stream identity, not merely tensor shapes.
+    if ("input_sha256" in pending and
+            pending["input_sha256"] != _lion_input(job, index, packed, steps)):
+        print(f"GSQ · block {index+1} · 입력 가중치 변경 · Lion 초기화", flush=True)
+        return False
+    return True
+
+
 def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_bytes=None):
     """Return a proposed CPU payload. An OOM here never edits the mmap or input streams."""
     from . import quant_plus_state as pause
@@ -479,7 +510,9 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         group_start = -1
         cohort = targets_public = ctx = None
         groups = (gains, moments, search.logits, search.moments)
-        saved, proposed = pause.restore(checkpoint_job, index, groups, packed)
+        saved = proposed = None
+        if _resume_lion(checkpoint_job, index, packed, steps):
+            saved, proposed = pause.restore(checkpoint_job, index, groups, packed)
         distillation = []
         if saved:
             if high:
@@ -583,7 +616,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         break
             except KeyboardInterrupt:
                 if checkpoint_job and pause.requested() and completed > (saved["step"] if saved else 0):
-                    extra = {}
+                    extra = dict(input_sha256=_lion_input(checkpoint_job, index, packed, steps))
                     if high:
                         extra.update(high_signature=high.signature,
                                      distillation=[r for r in distillation if r["step"] <= completed])
@@ -840,7 +873,6 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         from .quant_plus import Cohorts
         public = Cohorts(cohort_data, reader)
     if restored:
-        import hashlib
         from safetensors.torch import load_file
         from .disk_guard import payload
         path = payload(job, job.path(f"stream{restored%2}.bin"))

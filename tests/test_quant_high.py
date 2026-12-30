@@ -71,7 +71,19 @@ class ScheduleTests(TestCase):
         self.assertTrue(hq.plateau([{"nmse":1.}]*4, 1.))
         self.assertFalse(hq.protect_tail({"1":.4,"16":.2},{"1":.1,"16":.201}))
         self.assertTrue(hq.protect_tail({"1":.4,"16":.2},{"1":.3,"16":.2}))
-        self.assertEqual([i for i in range(61) if out.needs_check(i,60)], [0,10,20,30,40,50,54,60])
+        self.assertEqual([i for i in range(61) if out.needs_check(i,60)], list(range(61)))
+
+    def test_long_context_sampling_resets_at_document_boundaries(self):
+        layout = hq.spans(hq.VALID_UNITS)
+        data = torch.arange(layout[-1].stop*1024).reshape(-1,1024,1)
+        values, sequences = out.long_rows(data,layout)
+        self.assertEqual((sequences,len(values)),(4,66))
+        chunks = values.flatten().split([1,1,32,32])
+        for s, chunk in zip(layout[-4:],chunks,strict=True):
+            self.assertGreaterEqual(int(chunk.min())-s.start*1024,8191)
+            self.assertLess(int(chunk.max()),s.stop*1024)
+        with self.assertRaises(ValueError):
+            out.long_rows(data,layout[:-4])
 
     def test_distillation_positions_skip_boundaries(self):
         for n in (1024,4096,8192,16384):
@@ -196,7 +208,10 @@ class MixedJobTests(TestCase):
             with self.subTest(mode=mode):
                 self._job(mode)
 
-    def _job(self,mode):
+    def test_interrupted_layer_restores_exact_parent_and_student(self):
+        self._job("high", force_retry=True)
+
+    def _job(self,mode,force_retry=False):
         from heretic import quant_report, quant_refine
         torch.manual_seed(145)
         cfg = miniature()
@@ -245,6 +260,20 @@ class MixedJobTests(TestCase):
                    read=lambda k,_:torch.ones(cfg.hidden_size,dtype=torch.bfloat16) if k=="mocknorm.weight"
                                    else states[int(k[0])][k[1:]],
                    gguf=NS(GGML_QUANT_SIZES={kind:(32,34)}),layerweights=lambda i,device:states[i])
+            from safetensors.torch import save_file
+            d.capture_name = lambda i: str(root/f"mock-{i}.safetensors")
+            d.group = lambda key: key
+            for i,state in enumerate(states):
+                samples = {}
+                for key in qb.NAMES.values():
+                    if key in state:
+                        width = state[key].shape[1]
+                        samples[key] = torch.randn(12,width)
+                        samples[key+"_ms"] = torch.ones(width)
+                save_file(samples, d.capture_name(i))
+            iq = NS(SAMPLES=6,imp_x=lambda t,g:(t[g],t[g+"_ms"],t[g][:6]))
+            def unpack(data,kind,shape,*a,**kw):
+                return decode(qb.Packed(data,kind,shape,32))
             def arrays(n):
                 ids = rng.integers(0,32,(n,8),dtype=np.int32)
                 pos = np.tile(np.arange(8,dtype=np.int32),(n,1))
@@ -267,14 +296,79 @@ class MixedJobTests(TestCase):
                 job.bind("models","IQ2_S","demo","sig","tok",root,"alloc",None)
                 return job
             with (patch.object(qr,"HOME",root/"jobs"),patch.object(qp,"LENGTH",8),
-                  patch.dict(sys.modules,dense31=d,capture_dense31=NS(Gemma4TextConfig=lambda **kw:cfg)),
+                  patch.object(out,"LONG_CONTEXT",64),
+                  patch.dict(sys.modules,dense31=d,iq31=iq,capture_dense31=NS(Gemma4TextConfig=lambda **kw:cfg)),
+                  patch("heretic.quant_repair._unpack",unpack),
                   patch.object(quant_report,"_Weights",return_value=reader),
                   patch.object(quant_refine,"_PagedEmbedding",return_value=head),
                   patch.object(qb.Packed,"decode",decode)):
                 original = {key:t.data.copy() for key,t in tensors.items()}
+                if force_retry:
+                    from heretic.quant_block_guard import save_scales
+                    seen = []
+                    def edit(config,i,state,packed,stream,device,**kw):
+                        seen.append(i)
+                        if i == 0:
+                            stream.teacher,stream.student = qb.propagate(config,i,state,packed,stream,device,1)
+                            return None,dict(layer=i,steps=1,accepted=False,processed_train_tokens=1,
+                                             attempts=[dict(oom=False)])
+                        scale = {k:p.scaled(torch.full(p.data.shape[:2],1.01)) for k,p in packed.items()}
+                        entry = save_scales(qr.active,i,scale)
+                        for p in scale.values():
+                            p.data[:,0,2] ^= 1
+                        stream.teacher,stream.student = qb.propagate(config,i,state,scale,stream,device,1)
+                        return scale,dict(layer=i,projections=list(packed),steps=1,accepted=True,
+                                          best_step=1,before_nmse=.3,after_nmse=.1,
+                                          attempts=[dict(oom=False)],processed_train_tokens=1,
+                                          scale_patch=entry,code_search=dict(changed_codes=1),
+                                          block_comparison=dict(selected="rows",scale_step=1,
+                                                                scale_rows={},scale_only=.2))
+                    validate = out.OutputKL.validate
+                    history = []
+                    def evaluate(output,stream,depth):
+                        result = validate(output,stream,depth)
+                        history.append((result,stream.student.clone()))
+                        if len(history)==4:
+                            raise KeyboardInterrupt
+                        if len(history) in (3,5):
+                            return dict(result,kl=result["kl"]+100)
+                        return result
+                    with patch.object(qb,"run_layer",edit),patch.object(out.OutputKL,"validate",evaluate):
+                        with self.assertRaises(KeyboardInterrupt),qr.session(job_args):
+                            job = fresh()
+                            run(job)
+                        self.assertEqual(len(job.state["blocks"]),1)
+                        self.assertEqual(job.state["joint_retry"]["end"],2)
+                        self.assertEqual(len(job.state["block_output_checks"]),2)
+                        for name,t in tensors.items():
+                            if name.startswith("1"):
+                                t.data[:] = 0
+                        with qr.session(["--resume",job.key]):
+                            report = run(qr.active)
+                    self.assertEqual(seen,[0,1])
+                    self.assertEqual(report["full_output_checks"][-1]["decision"],"rollback")
+                    self.assertFalse(any(r["accepted"] for r in report["layers"]))
+                    for k,t in tensors.items():
+                        np.testing.assert_array_equal(t.data,original[k])
+                    self.assertEqual(history[0][0]["kl"],history[-1][0]["kl"])
+                    torch.testing.assert_close(history[3][1],history[4][1],rtol=0,atol=0)
+                    plain = qb.Streams(history[0][1],history[0][1],*plan.validation[1:],0,
+                                       public=NS(layout=hq.spans(hq.VALID_UNITS)))
+                    for i,st in enumerate(states):
+                        p = {k:qb.Packed(tensors[str(i)+v].data,kind,st[v].shape,32)
+                             for k,v in qb.NAMES.items() if v in st}
+                        plain.teacher,plain.student = qb.propagate(cfg,i,st,p,plain,torch.device("cpu"),1)
+                    torch.testing.assert_close(plain.student,history[-1][1],rtol=0,atol=0)
+                    return
                 with qr.session(job_args):
                     result = run(fresh())
-                self.assertEqual([c["depth"] for c in result["full_output_checks"]],[0,2])
+                self.assertEqual([c["depth"] for c in result["full_output_checks"]],[0,1,2])
+                for row in result["layers"]:
+                    if not row.get("forward_only"):
+                        self.assertEqual(row["block_comparison"]["scale_step"],2)
+                        self.assertEqual(row["block_comparison"]["code_cap_pct"],2)
+                        for name,total in row["block_comparison"]["total_codes"].items():
+                            self.assertLessEqual(100*row["code_search"]["changed_by_projection"][name],2*total)
                 self.assertEqual(result["validation_windows"],32)
                 self.assertEqual(result["processed_train_tokens_total"],640*(1 if mode=="balanced" else 2))
                 self.assertEqual(len(result["layers"][-1]["output_kl"]),1)

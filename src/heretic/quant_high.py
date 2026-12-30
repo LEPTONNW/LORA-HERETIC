@@ -26,7 +26,7 @@ INTERVAL = 50
 PATIENCE = 4
 MIN_DELTA = .001
 DISTILL = .1
-OUTPUT_EVERY = 10
+OUTPUT_EVERY = 1
 TAIL = 6
 TAIL_LR = .5
 TAIL_BOUND = .025
@@ -106,10 +106,20 @@ class Schedule:
             tokens = self.tokens
         return tokens, counts.total(), dict(+counts)
 
-    def anchors(self):
+    def kl_steps(self, *, middle=False):
+        """Zero-based steps starting on a raw 1K page, including partial cycles."""
+        steps = range(0, self.steps, self.interval)
+        if not middle:
+            return tuple(steps)
+        # A 25-step offset can land on packed chat or part of a long sequence.
+        # Use the nearest earlier multiple of ten for the extra KL update.
+        half = (self.interval // 20) * 10
+        return tuple(i for start in steps for i in (start, start+half) if i < self.steps)
+
+    def anchors(self, *, middle=False):
         # One actual training example at each KL update. Never use a dev row.
         pages = []
-        for i in range(0, self.steps, self.interval):
+        for i in self.kl_steps(middle=middle):
             cycle, batch = divmod(i, len(CYCLE))
             if batch not in RAW_SHORT:
                 raise ValueError("KL update must start on a single raw page")
@@ -170,9 +180,9 @@ class Plan:
             return data
         return arrange_cycle(data, self.order[start:start+count], self.eos, start//PAGES)
 
-    def anchors(self):
+    def anchors(self, *, middle=False):
         pages = []
-        for page in self.budget.anchors():
+        for page in self.budget.anchors(middle=middle):
             start = page // PAGES * PAGES
             data = self.read(start, min(PAGES, self.budget.windows-start))
             pages.append([a[page-start] for a in data])
@@ -207,6 +217,11 @@ def configure(job, folder, cache, plus):
         data, info = job.joint_data, job.state["joint_calibration"]
     job.high_plan = prepare(job.state["block_recipe"],folder,cache,data,info,plus=plus)
     signature = job.high_plan.signature
+    # The old check cadence was part of the data fingerprint. Keep that
+    # fingerprint for the sealed 06 parent, but bind the new 07 policy separately.
+    previous = job.state.get("block_data")
+    if previous and previous.get("output_every") in (6, 10):
+        signature["output_every"] = previous["output_every"]
     if job.state.get("block_data", signature) != signature:
         raise ValueError("GSQ mixed-context data changed on resume")
     if "block_data" not in job.state:

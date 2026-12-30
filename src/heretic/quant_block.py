@@ -98,6 +98,42 @@ def lion_step(params, moments, lr):
         p.grad = None
 
 
+def fit_scales(block, index, base, scale_gains, cohort, targets, contexts, public, device, parts, late):
+    """Two independent Lion updates on the original codes, before any Gumbel draw."""
+    from . import quant_high as hq
+    from .quant_block_guard import SCALE_STEPS
+    from .quant_plus_state import check_pause
+
+    frozen = {k:v.detach() for k,v in base.items()}
+    params = {k:torch.ones_like(v, device=base[k].device, requires_grad=True)
+              for k,v in scale_gains.items()}
+    moments = {k:torch.zeros_like(v) for k,v in params.items()}
+    budget = public.plan.budget
+    for step in range(SCALE_STEPS):
+        start, _, offset, lengths = budget.cohort(step)
+        if start:
+            raise ValueError("Scale-only training requires the first calibration cohort")
+        for j,n in enumerate(lengths):
+            check_pause()
+            i = offset+j
+            mid, y = forward(block, cohort[i].to(device), frozen, params, *contexts[i], parts)
+            ref_mid, ref = (t.to(device) for t in targets[i])
+            loss = (nmse(y[:,:n], ref[:,:n]) + .25*nmse(mid[:,:n], ref_mid[:,:n])) * (n/sum(lengths))
+            if j == 0 and public.output.due(index, step+1):
+                loss = loss + hq.DISTILL * public.output.loss(y, index, step+1, parts)
+            loss.backward()
+            del mid, y, ref_mid, ref, loss
+        rate = .003 * (1 - .75*step/(SCALE_STEPS-1))
+        lion_step(params, moments, rate*(hq.TAIL_LR if late else 1.))
+        if late:
+            with torch.no_grad():
+                for gain in params.values():
+                    gain.clamp_(1-hq.TAIL_BOUND, 1+hq.TAIL_BOUND)
+    with torch.no_grad():
+        for name, gain in params.items():
+            scale_gains[name].copy_(gain)
+
+
 def _slices(n, parts):
     step = math.ceil(n / parts)
     return (slice(start, min(n, start+step)) for start in range(0, n, step))
@@ -328,12 +364,13 @@ def sizing(config, index, packed, rows):
     return fixed, variable, units
 
 
-def guard_block_rows(index, state, packed, proposed, device):
+def guard_block_rows(index, state, packed, proposed, device, *, cap=None):
     """Filter the chosen Lion proposal on the same local split before propagation."""
     import dense31 as d
     import iq31 as iq
     from safetensors import safe_open
     from .quant_codes import read_ids
+    from .quant_block_guard import trim_rows
     from .quant_joint import choose_rows
     from .quant_measure import tile_size
     from .quant_repair import _unpack
@@ -357,6 +394,9 @@ def guard_block_rows(index, state, packed, proposed, device):
             x, h, z = iq.imp_x({k:capture.get_tensor(k).to(device)
                                 for k in (branch, branch+"_ms")}, branch)
             kept[name] = changes[name] = 0
+            costs = np.zeros(p.shape[0], dtype=np.int64)
+            benefits = np.zeros(p.shape[0], dtype=np.float64)
+            total = 0
             tile = tile_size(p.shape[1])
             for start in range(0,p.shape[0],tile):
                 old = base.data[start:start+tile]
@@ -364,40 +404,61 @@ def guard_block_rows(index, state, packed, proposed, device):
                 shape = (len(old),p.shape[1])
                 before = unpack_rows(old,p.kind,shape)
                 after = unpack_rows(new,p.kind,shape)
-                use, _, _ = choose_rows(state[key][start:start+tile].to(device).float(),
-                                         before, after, h, z, x[iq.SAMPLES:])
+                use, initial, final = choose_rows(state[key][start:start+tile].to(device).float(),
+                                                   before, after, h, z, x[iq.SAMPLES:])
                 mask = use.cpu().numpy()
                 new[~mask] = old[~mask]
                 kept[name] += int(mask.sum())
                 def ids(data):
                     return read_ids(data.reshape(-1,data.shape[-1]), p.kind.name)
-                changes[name] += int(np.count_nonzero(ids(old) != ids(new)))
+                different = ids(old) != ids(new)
+                total += different.size
+                costs[start:start+len(old)] = different.reshape(len(old), -1).sum(1)
+                if cap is not None:
+                    benefits[start:start+len(old)] = (initial-final).detach().float().cpu().numpy()
                 del before, after
+            if cap is not None:
+                kept[name] -= trim_rows(base.data, p.data, costs, benefits, total * cap // 100)
+            changes[name] = int(costs.sum())
             del x, h, z
     return kept, changes
 
 
-def compare_block(index, state, packed, proposed, device, before, best, changes, evaluate):
-    """Compare exact packed bytes on the same incoming residual stream.
+def compare_block(index, state, packed, proposed, device, before, best, changes, evaluate,
+                  *, cap=None, scales=None, scale_gains=None, raw_scales=None):
+    """Only independent row-validated payloads may advance the residual stream."""
+    from .quant_block_guard import scale_bytes, scale_candidate
 
-    The hard Lion score already covers the unfiltered proposal. Filter only a
-    block-local CPU copy so a rejected row cannot corrupt the whole proposal.
-    """
     filtered = {k: replace(p, data=p.data.copy()) for k, p in proposed.items()}
-    kept, filtered_changes = guard_block_rows(index, state, packed, filtered, device)
+    kwargs = {} if cap is None else dict(cap=cap)
+    kept, filtered_changes = guard_block_rows(index, state, packed, filtered, device, **kwargs)
     row_score = evaluate(filtered) if any(kept.values()) else before
-    info = dict(original=before, full=best, rows=row_score, filtered_rows=kept)
-    if row_score < before and row_score <= best:
+    info = dict(original=before, full=best, rows=row_score, filtered_rows=kept,
+                raw_changed_codes=sum(changes.values()), code_cap_pct=cap)
+    zero = dict.fromkeys(packed, 0)
+    if scales is not None:
+        plain = ({k:p.scaled(scale_gains[k]) for k,p in packed.items()}
+                 if scale_gains else scale_candidate(packed, proposed))
+        if raw_scales is not None:
+            raw_scales.update({k:scale_bytes(p) for k,p in plain.items()})
+        accepted, delta = guard_block_rows(index, state, packed, plain, device)
+        if any(delta.values()):
+            raise ValueError("Scale-only proposal changed GGML indices")
+        score = evaluate(plain) if any(accepted.values()) else before
+        info.update(scale_only=score, scale_rows=accepted)
+        scales.update(plain)
+        if any(accepted.values()) and score < before and score <= row_score:
+            return plain, score, zero, dict(info, selected="scale_only")
+    if row_score < before:
         return filtered, row_score, filtered_changes, dict(info, selected="rows")
-    if best < before:
-        return proposed, best, changes, dict(info, selected="full")
-    return None, before, dict.fromkeys(packed, 0), dict(info, selected="original")
+    return None, before, zero, dict(info, selected="original")
 
 
 def _lion_input(job, index, packed, steps):
     """Hash only on pause or resume, before any proposed row is committed."""
     state = job.state
     identity = [state.get("joint_input"), state.get("stream_hash"), state.get("block_data"),
+                state.get("joint_guard"),
                 index, steps, SEED]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode())
     for name, matrix in sorted(packed.items()):
@@ -510,6 +571,12 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
         group_start = -1
         cohort = targets_public = ctx = None
         groups = (gains, moments, search.logits, search.moments)
+        scale_gains = {}
+        scale_minimum, scale_step = None, 0
+        if high:
+            # Keep only one gain per GGML block, in the same durable Lion slot.
+            scale_gains = {k:torch.ones_like(v, device="cpu") for k,v in gains.items()}
+            groups += (scale_gains,)
         saved = proposed = None
         if _resume_lion(checkpoint_job, index, packed, steps):
             saved, proposed = pause.restore(checkpoint_job, index, groups, packed)
@@ -519,6 +586,10 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                 if saved.get("high_signature") != high.signature:
                     raise ValueError("High GSQ optimizer data changed on resume")
                 distillation = list(saved["distillation"])
+                from .quant_block_guard import SCALE_STEPS
+                scale_minimum, scale_step = saved["scale_minimum"], saved["scale_step"]
+                if scale_step != SCALE_STEPS or not math.isfinite(scale_minimum):
+                    raise ValueError("Incompatible scale-only optimizer checkpoint")
             completed = saved["step"]
             if not 0 <= completed <= steps:
                 raise ValueError("Invalid GSQ+ step")
@@ -549,6 +620,16 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                     else:
                         batch = rows.batch(k-1)
                         lengths = (inputs.shape[1],)*len(batch)
+                    if high and k == 1:
+                        from .quant_block_guard import SCALE_STEPS
+                        fit_scales(block, index, base, scale_gains, cohort, targets_public, ctx,
+                                   public, device, parts, late)
+                        with torch.no_grad():
+                            for name, p in packed.items():
+                                base[name].copy_(p.scaled(scale_gains[name]).materialize(host))
+                            scale_minimum, scale_step = evaluate(base), SCALE_STEPS
+                        print(f"GSQ · block {index+1} · fixed codes · scale-only {scale_step}/{SCALE_STEPS}"
+                              f" · validation NMSE {scale_minimum:.6g}", flush=True)
                     for j, i in enumerate(batch):
                         pause.check_pause()
                         draw_seed = seed + (k - 1) * accum + j
@@ -567,7 +648,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                                 .25 * nmse(mid[:, :n], ref_mid[:, :n]))
                         loss = loss * (n/sum(lengths))
                         kl_value = None
-                        if high and j == 0 and (k-1) % stride == 0:
+                        if high and j == 0 and public.output.due(index, k):
                             kl = public.output.loss(output, index, k, parts)
                             kl_value = float(kl.detach())
                             loss = loss + hq.DISTILL * kl
@@ -599,13 +680,16 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                         if k % stride == 0 or k == steps:
                             trials.append(dict(step=k, nmse=score, changed_codes=sum(changed.values())))
                             if high:
-                                trials[-1]["by_length"] = breakdown
+                                trials[-1].update(by_length=breakdown, scale_only_nmse=scale_minimum)
                         if high or k % min(stride, 16) == 0 or k in (2, steps):
+                            detail = f" · scale-only NMSE {scale_minimum:.6g}" if high else ""
                             print(f"GSQ · block {index+1}/{config.num_hidden_layers} · Lion {k}/{steps} "
-                                  f"· changed codes {sum(changed.values()):,} · validation NMSE {score:.6g}", flush=True)
+                                  f"· raw proposal · changed codes {sum(changed.values()):,} "
+                                  f"· validation NMSE {score:.6g}{detail}", flush=True)
                         # Filtering may rescue a proposal whose full score lost.
-                        eligible = not late or hq.protect_tail(before_lengths, breakdown)
-                        if eligible and (score < best or (rows.compare_full and rows.guarded and proposed is None)):
+                        # Test tail bounds on actual filtered bytes. The raw
+                        # candidate can lose while its scale-only edit wins.
+                        if score < best or (rows.compare_full and rows.guarded and proposed is None):
                             proposed, best, best_step, changes = candidate, score, k, changed
                         del candidate
                     completed = k
@@ -619,6 +703,7 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                     extra = dict(input_sha256=_lion_input(checkpoint_job, index, packed, steps))
                     if high:
                         extra.update(high_signature=high.signature,
+                                     scale_minimum=scale_minimum, scale_step=scale_step,
                                      distillation=[r for r in distillation if r["step"] <= completed])
                     pause.save(checkpoint_job, index, completed, groups, proposed, best=best, best_step=best_step,
                                changes=changes, trials=trials, minimum=minimum, **extra)
@@ -627,20 +712,50 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
     finally:
         transfers.close()
     del transfers, gains, moments
-    retained = comparison = None
+    retained = comparison = scale_record = None
     with torch.no_grad():
         if proposed and rows.guarded and rows.compare_full:
+            from .quant_block_guard import CODE_LIMIT, save_scales
+            from .quant_codes import SPECS
+            limit = CODE_LIMIT
+            scales, raw_scales = {}, {}
+            blocked = []
+            last_lengths = {}
+
             def evaluate_filtered(filtered):
                 for name, p in filtered.items():
                     base[name].copy_(p.materialize(host))
-                return evaluate(base)
+                lengths = last_lengths if high else None
+                value = evaluate(base, by_length=lengths)
+                if late and not hq.protect_tail(before_lengths, lengths):
+                    blocked.append(value)
+                    return before
+                return value
 
             proposed, best, changes, comparison = compare_block(
-                index, state, packed, proposed, device, before, best, changes, evaluate_filtered)
+                index, state, packed, proposed, device, before, best, changes, evaluate_filtered,
+                cap=limit, scales=scales, scale_gains=scale_gains, raw_scales=raw_scales)
+            if high:
+                comparison.update(scale_step=scale_step, scale_minimum=scale_minimum)
+            if blocked:
+                comparison["tail_rejected_nmse"] = blocked
+            if high and scales:
+                scale_record = save_scales(checkpoint_job, index, scales, raw=raw_scales, original=packed)
+                comparison["scale_by_length"] = last_lengths if any(comparison["scale_rows"].values()) else before_lengths
+            del scales, raw_scales
+            totals = {k: math.prod(p.shape)//SPECS[p.kind.name][1] for k,p in packed.items()}
+            if any(changes[k]*100 > limit*n for k,n in totals.items()):
+                raise ValueError("GSQ changed-code budget exceeded")
+            comparison["total_codes"] = totals
             if comparison["selected"] == "rows":
                 retained = comparison["filtered_rows"]
+            elif comparison["selected"] == "scale_only":
+                retained = comparison["scale_rows"]
+                if high:
+                    best_step = scale_step
             elif proposed is None:
                 best_step = 0
+                retained = dict.fromkeys(packed, 0)
         elif proposed and rows.guarded:
             retained, changes = guard_block_rows(index, state, packed, proposed, device)
             for name, p in proposed.items():
@@ -689,10 +804,14 @@ def fit(config, index, state, packed, rows, device, parts, *, steps=STEPS, gpu_b
                 processed_train_tokens=total)
     if retained is not None:
         meta["accepted_rows"] = retained
+    if scale_record:
+        meta["scale_patch"] = scale_record
     if comparison is not None:
         meta["block_comparison"] = comparison
+        rate = 100 * sum(changes.values()) / sum(comparison["total_codes"].values())
         print(f"GSQ · block {index+1} · block validation NMSE original {before:.6g} · rows {comparison['rows']:.6g}"
-              f" · full {comparison['full']:.6g} · selected {comparison['selected']}", flush=True)
+              f" · scale {comparison['scale_only']:.6g} · raw {comparison['full']:.6g}"
+              f" · selected {comparison['selected']} · code change {rate:.3f}% · cap {limit}%", flush=True)
     if public:
         meta.update(validation_every=validation_every, history_stride=stride)
         if high:
@@ -814,8 +933,12 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
     mixed = bool(job and job.state.get("joint_recipe"))
     high = None
     if job and job.state.get("block_recipe"):
+        from .quant_block_guard import accepts, index_scales, rules, validate_layer
         from .quant_high import RECIPE, PAGES, HighCohorts
         from .quant_high_output import OutputKL, needs_check
+        if parent is None or parent is handle:
+            raise ValueError("Guarded joint optimization requires a separate sealed parent")
+        policy.update(guard=rules())
         if (not (mixed or plus) or job.state["block_recipe"] != RECIPE
                 or legacy or (restored and not schedule)):
             raise ValueError("Incompatible mixed-context block recipe")
@@ -899,17 +1022,21 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
             dest.mul_(torch.tensor(config.hidden_size**.5, dtype=d.bf))
         del dest, matrix, pair
     stream = Streams(*embeds, pos, seg, 0 if public else count, public, single_pass=mixed and not public,
-                     guarded=bool(job and job.state.get("quality_policy")),
-                     compare_full=bool(job and job.state.get("acceptance_policy") in POLICIES))
+                     guarded=bool(high or (job and job.state.get("quality_policy"))),
+                     compare_full=bool(high or (job and job.state.get("acceptance_policy") in POLICIES)))
     del embeds
     checks = []
+    retry = None
     if high:
         checks = list(job.state.get("block_output_checks", []))
         if restored < stop:
             public.output = OutputKL.build(public, config)
         if not checks and not restored:
+            print(f"GSQ · 07 · {policy['guard']['output_every']}-layer KL + Top-1 checks · "
+                  f"code cap {policy['guard']['code_limit_pct']}% · "
+                  f"tail cap {policy['guard']['tail_limit_pct']}%", flush=True)
             checks.append(public.output.validate(stream, 0))
-            job.save(block_output_checks=checks, block_schedule=policy)
+            job.save(block_output_checks=list(checks), block_schedule=policy)
         check_depths = {n for n in range(stop+1) if needs_check(n, config.num_hidden_layers)}
         check_depths.add(stop)
         if balanced:
@@ -917,6 +1044,13 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         expected = sorted(n for n in check_depths if n <= restored)
         if [c["depth"] for c in checks] != expected:
             raise ValueError("Incomplete High full output validation history")
+        if any(not accepts(a, b, changed=r["accepted"])
+               for a,b,r in zip(checks[:-1],checks[1:],records,strict=True)):
+            raise ValueError("Stage 07 checkpoint contains a rejected layer")
+        retry = job.state.get("joint_retry")
+        if retry and (restored >= stop or retry["end"] != restored+1 or
+                      retry["start"] != checks[-1]["depth"] or retry["end"] not in check_depths):
+            raise ValueError("Incompatible stage 07 rollback checkpoint")
     safe = any(a["oom"] for info in records for a in info["attempts"])
     for i in range(restored, stop):
         state = d.layerweights(i, "cpu")
@@ -924,22 +1058,30 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         packed = {name: Packed.from_tensor(reader.tensors[reader.names[keys[local]]],
                                            state[local].shape, d.gguf.GGML_QUANT_SIZES)
                   for name, local in NAMES.items() if local in state}
-        if restored and i == restored:
-            # The interrupted layer may have been only partially written.
+        incoming = stream.student if high else None
+        if high or (restored and i == restored):
+            # The code budget always refers to the sealed pre-07 GGUF, even
+            # after an interrupted write to the private working copy.
             for name, value in packed.items():
                 t = reader.tensors[reader.names[keys[NAMES[name]]]]
                 parent.seek(t.data_offset)
                 if parent.readinto(memoryview(value.data).cast("B")) != value.data.nbytes:
                     raise EOFError("Incomplete joint parent")
-        if balanced and i not in selected:
+        if retry or (balanced and i not in selected):
             attempts = []
             stream.teacher, stream.student = run_bounded(
                 partial(propagate, config, i, state, packed, stream),
                 sizing(config, i, packed, stream), torch.device(d.dev), attempts, safe=safe)
             candidate = None
-            info = dict(layer=i, forward_only=True, steps=0, accepted=False, attempts=attempts,
-                        processed_train_tokens=0, backward_passes=0)
-            print(f"GSQ · Balance · forward {i+1}/{stop}", flush=True)
+            if retry:
+                # The previous residual slot still ends immediately before
+                # this layer. Only its BF16 branch survives the retry.
+                info = retry["last"]
+                print(f"GSQ · resume layer validation {i+1}/{stop}", flush=True)
+            else:
+                info = dict(layer=i, forward_only=True, steps=0, accepted=False, attempts=attempts,
+                            processed_train_tokens=0, backward_passes=0)
+                print(f"GSQ · Balance · forward {i+1}/{stop}", flush=True)
         else:
             candidate, info = run_layer(config, i, state, packed, stream, torch.device(d.dev),
                                         safe=safe, steps=steps)
@@ -947,9 +1089,12 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
         if candidate:
             for name, value in candidate.items():
                 packed[name].data[:] = value.data
-        if high and i+1 in check_depths:
-            checks.append(public.output.validate(stream, i+1))
         records.append(info)
+        del candidate, state, packed
+        if high and i+1 in check_depths:
+            checks.append(validate_layer(job, parent, reader, stream, records, checks[-1], incoming, retry))
+            retry = None
+        del incoming
         if job:
             import os
             reader.reader.data.flush()
@@ -960,14 +1105,13 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
             checksum = save_tensors(job, path, {"teacher":stream.teacher.contiguous(),
                                                  "student":stream.student.contiguous()})
             pending = job.state.get("plus_progress")
-            extra = dict(block_output_checks=checks) if high else {}
-            job.save(f"joint {len(records)}/{stop}", blocks=records, **extra,
+            extra = dict(block_output_checks=list(checks), joint_retry=None) if high else {}
+            job.save(f"joint {len(records)}/{stop}", blocks=list(records), **extra,
                      stream_hash=checksum, block_schedule=policy,
                      plus_progress=None)
             if pending:
                 from .quant_plus_state import release
                 release(job, pending)
-        del candidate, state, packed
     reader.reader.data.flush()
     peaks = {name: max(a.get(name, 0) for row in records for a in row["attempts"])
              for name in ("allocated_peak_bytes", "reserved_peak_bytes", "device_peak_bytes")}
@@ -994,7 +1138,9 @@ def refine_blocks(handle, *, parent=None, job=None, plus=None, selected=None):
                       processed_train_tokens_total=total * (len(selected) if balanced else stop))
     if high:
         tokens = [r["processed_train_tokens"] for r in records]
-        report.update(mixed_context=high.signature, window_schedule="mixed single pass with early stop",
+        report.update(mixed_context=dict(high.signature, output_every=policy["guard"]["output_every"]),
+                      scale_manifest=index_scales(job, reader, records),
+                      guard=policy["guard"], window_schedule="mixed single pass with early stop",
                       validation_windows=len(public.layout), full_output_checks=checks,
                       target="output NMSE + 0.25 * post-attention NMSE + periodic full output KL",
                       kl_direction="BF16 || GGUF", max_steps=steps, steps_by_layer=[r["steps"] for r in records],

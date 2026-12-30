@@ -135,17 +135,16 @@ class BlockTests(TestCase):
                     # bytes may supply the student stream for the next block.
                     compared = qb.Streams(x, x*.99, self.pos, self.seg, 2,
                                           guarded=True, compare_full=True)
-                    def reject(i, state, old, filtered, device):
+                    def reject(i, state, old, filtered, device, **kwargs):
                         for name, p in filtered.items():
                             p.data[:] = old[name].data
                         return dict.fromkeys(old,0), dict.fromkeys(old,0)
                     with patch.object(qb, "guard_block_rows", side_effect=reject):
                         chosen, info = qb.run_layer(self.cfg, index, state, packed, compared,
                                                     self.cpu, steps=4)
-                    self.assertEqual(info["block_comparison"]["selected"],
-                                     "full" if candidate else "original")
-                    self.assertEqual(bool(chosen), bool(candidate))
-                    torch.testing.assert_close(compared.student,rows.student,rtol=0,atol=0)
+                    self.assertEqual(info["block_comparison"]["selected"], "original")
+                    self.assertIsNone(chosen)
+                    torch.testing.assert_close(compared.student,propagated,rtol=0,atol=0)
                     # Same partial accumulation as the final balanced update.
                     partial = qb.Streams(x.repeat(3,1,1)[:8], (x*.99).repeat(3,1,1)[:8],
                                          self.pos.repeat(3,1)[:8], self.seg.repeat(3,1)[:8],

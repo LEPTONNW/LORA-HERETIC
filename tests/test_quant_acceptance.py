@@ -85,20 +85,21 @@ class BlockChoice(unittest.TestCase):
         def filter_rows(index, state, orig, filtered, device):
             filtered["o"].data[0] = orig["o"].data[0]
             return {"o":1}, {"o":1}
-        for full, filtered, expected in ((.8,.9,"full"), (.9,.8,"rows"), (.8,.8,"rows"),
+        for full, filtered, expected in ((.8,.9,"rows"), (.9,.8,"rows"), (.8,.8,"rows"),
+                                         (.6,1.2,"original"),
                                          (1.1,.8,"rows"), (1.1,1.,"original")):
             orig, proposal = packed(0), packed(1)
             with patch.object(block,"guard_block_rows",side_effect=filter_rows):
                 winner, score, changed, info = block.compare_block(
                     0,{},orig,proposal,"cpu",1.,full,{"o":2},lambda x:filtered)
             self.assertEqual(info["selected"],expected)
-            self.assertEqual(score,min(1.,full,filtered))
+            self.assertEqual(score,min(1.,filtered))
             self.assertTrue((orig["o"].data==0).all() and (proposal["o"].data==1).all())
-            self.assertEqual(changed["o"],{"full":2,"rows":1,"original":0}[expected])
+            self.assertEqual(changed["o"],{"rows":1,"original":0}[expected])
             if expected=="original":
                 self.assertIsNone(winner)
             else:
-                self.assertEqual(winner["o"].data[0,0,0], int(expected=="full"))
+                self.assertEqual(winner["o"].data[0,0,0], 0)
 
 
 class Publication(unittest.TestCase):

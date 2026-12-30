@@ -108,6 +108,38 @@ def _prepare_joint(job):
         tokenizer=state["identity"]["tokenizer"], block=state.get("block_data"),
         calibration=state.get("joint_calibration"), plus=state.get("gsq_plus")))
     previous = state.get("joint_input")
+    if state.get("block_recipe"):
+        from .quant_block_guard import rules
+        if previous is not None and previous != key and state.get("blocks"):
+            raise ValueError("GSQ joint input changed after committed blocks. Checkpoint preserved.")
+        if state.get("joint_guard") != rules():
+            previous_guard = (state.get("joint_guard") or {}).get("version")
+            if (previous_guard not in (None, "guarded-output-segments-v1")
+                    or state.get("joint_finished")):
+                raise ValueError("Unknown or completed GSQ checkpoint. Checkpoint preserved.")
+            # The incumbent was just hash-verified in choose(). Never promote
+            # the old unchecked prefix or its Lion state into a guarded run.
+            if any(state.get(k) for k in ("blocks", "block_output_checks", "plus_progress","joint_retry")):
+                from .quant_resume import _json
+                stem = "previous-07-v1" if previous_guard else "previous-07"
+                old = job.path(stem+".json")
+                scratch = job.path(job.other()+".part")
+                backup = job.path(stem+".part")
+                if backup.exists() and scratch.exists():
+                    raise ValueError("Previous GSQ stage backup already exists. Checkpoint preserved.")
+                if not old.exists():
+                    _json(old, {k:state.get(k) for k in (
+                        "digest", "tag", "joint_input", "block_schedule", "blocks",
+                        "block_output_checks", "plus_progress", "stream_hash", "joint_guard", "joint_retry")})
+                elif json.loads(old.read_bytes()).get("digest") != state["digest"]:
+                    raise ValueError("Mismatched GSQ stage backup. Checkpoint preserved.")
+                if scratch.is_file():
+                    scratch.rename(backup)
+                print(f"GSQ · 07 이전 작업 보관 · {old.parent} · {state['tag']} 기준으로 07 재시작",
+                      flush=True)
+            job.save(joint_guard=rules(), joint_input=key, blocks=[], block_output_checks=[], joint_retry=None,
+                     block_schedule=None, plus_progress=None, stream_hash=None)
+            return False
     if previous is not None and previous != key:
         if state.get("blocks"):
             # The old parent would be needed to reconstruct the committed
@@ -412,6 +444,19 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
         streams = 2 * 2 * 2 * positions * hidden
         extra += sum(path.stat().st_size for slot in ("stream0.bin", "stream1.bin")
                      if (path := job.path(slot)).exists())
+        if job.state.get("block_recipe"):
+            # Keep validated scale patches separately. Even all Q8_0 needs
+            # at most two scale bytes per 32 elements. Exclude the tied head.
+            from .quant_block import NAMES
+            elements = sum(math.prod(v["shape"]) for k,v in d.hdr.items()
+                           if ".layers." in k and k.endswith(tuple(NAMES.values())))
+            streams += 2*((elements+31)//32)
+            from .quant_block_guard import rules
+            if (job.state.get("joint_guard") != rules() and
+                    any(job.state.get(k) for k in ("blocks","block_output_checks","plus_progress","joint_retry"))):
+                old = job.path(job.other()+".part")
+                if old.is_file():
+                    extra -= old.stat().st_size
     post = job.state.get("post_recipe") if job else None
     scale_stage = bool(job and (post or (quality_mode == "high" and job.state.get("scale_kl_recipe")))
                        and not job.state.get("scale_kl_finished"))
@@ -846,6 +891,17 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
                 if balanced or guarded:
                     records[-1]["selection_score"] = rank[0]
                 passed = consider(records[-1], quality, rank, incumbent)
+                if report.get("guard") and job and job.state.get("benchmark_recipe"):
+                    from .quant_block_guard import selection_passes
+                    strict = selection_passes(result["quality"]["selection"], selection)
+                    report["full_selection_passed"] = strict
+                    if not strict:
+                        passed = False
+                        records[-1].update(promoted=False, joint_gate="overall_or_long_context")
+                        decision = records[-1].get("acceptance")
+                        if decision is not None:
+                            decision.update(passed=False, relaxed=False, joint_gate="overall_or_long_context")
+                        print("GSQ · 07 전체 선정용 KL·Top-1 또는 8K+ 기준 미충족 · 기존 후보 유지", flush=True)
                 if archiving:
                     archive.track(job, "BlockJoint", "block_joint", scratch, dict(result, quality=quality), rank)
                 if passed:

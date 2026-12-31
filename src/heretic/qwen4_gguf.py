@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Repack the exported ModelOpt layout with the bundled b12977 Qwen4 converter."""
+import gc
+import json
+import sys
+
+import numpy as np
+from safetensors import safe_open
+
+from . import disk_guard, quant_resume
+from .project_paths import QUANT_TOOLS
+from .qwen4_pack import PROJS, experts
+
+
+def converter():
+    base = QUANT_TOOLS / "llama.cpp-b12977"
+    for path in (base, base/"gguf-py"):
+        if str(path) not in sys.path:
+            sys.path.insert(0, str(path))
+    import gguf
+    from conversion.qwen4exp import Qwen4ExpTextModel, Qwen4ExpVisionModel
+
+    if not hasattr(gguf, "LazyChunkedTensor") or not hasattr(Qwen4ExpTextModel, "_nvfp4_pack"):
+        raise RuntimeError("Qwen4 NVFP4 requires the bundled llama.cpp b12977 converter")
+    return gguf, Qwen4ExpTextModel, Qwen4ExpVisionModel
+
+
+def _expert_tensors(model, gguf, folder, text):
+    # Keep only scalar metadata and loaders until GGUFWriter requests the bytes.
+    # The standard converter otherwise retains all 120 packed expert stacks.
+    index = json.loads((folder/"model.safetensors.index.json").read_bytes())["weight_map"]
+    n = text["num_experts"]
+    total = text["num_hidden_layers"]*len(PROJS)
+
+    def loader(file, keys, step):
+        def load():
+            disk_guard.check(folder)
+            with safe_open(file, framework="pt", device="cpu") as src:
+                parts = [model._nvfp4_pack(src.get_tensor(k+".weight"),
+                                          src.get_tensor(k+".weight_scale"))[0] for k in keys]
+            quant_resume.progress(phase="Verify", done=step, total=total+2)
+            if step % 3 == 0:
+                print(f"GGUF · NVFP4 repack {step//3}/{total//3}", flush=True)
+            return np.stack(parts)
+        return load
+
+    for i in range(text["num_hidden_layers"]):
+        for p, proj in enumerate(PROJS):
+            keys = [f"{experts(i)}.{j}.{proj}" for j in range(n)]
+            files = {index[k+".weight"] for k in keys}
+            if len(files) != 1:
+                raise ValueError("Split NVFP4 expert group")
+            file = folder / files.pop()
+            ggname = model.map_tensor_name(f"model.layers.{i}.mlp.experts.{proj}.weight")
+            with safe_open(file, framework="pt", device="cpu") as src:
+                rows, half = src.get_slice(keys[0]+".weight").get_shape()
+                scales = {suffix: np.array([src.get_tensor(k+suffix).item() for k in keys], dtype=np.float32)
+                          for suffix in (".weight_scale_2", ".input_scale")}
+            for key in keys:
+                for suffix in (".weight", ".weight_scale", *scales):
+                    model.model_tensors.pop(model._source_tensor_names[key+suffix])
+            stack = gguf.LazyChunkedTensor([loader(file, keys, i*3+p+1)],
+                                           shape=(n, rows, half//32*36), dtype=np.uint8)
+            model.gguf_writer.add_tensor(ggname, stack, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+            model._tag_prec_a4(model._source_tensor_names[keys[0]+".weight"], ggname)
+            for suffix, values in scales.items():
+                if not np.all(np.isfinite(values) & (values > 0)):
+                    raise ValueError(f"Invalid scales {ggname} {suffix}")
+                name = ggname.removesuffix(".weight")+(".scale" if suffix == ".weight_scale_2" else suffix)
+                model.gguf_writer.add_tensor(name, values)
+
+
+def convert(folder, path, name, vision):
+    gguf, Text, Vision = converter()
+    cfg = json.loads((folder/"config.json").read_bytes())
+    text = cfg["text_config"]
+    if vision:
+        model = Vision(folder, gguf.LlamaFileType.MOSTLY_BF16, path, hparams=cfg, model_name=name)
+    else:
+        class StreamText(Text):
+            model_arch = Text.model_arch
+
+            def _generate_nvfp4_tensors(self):
+                _expert_tensors(self, gguf, folder, text)
+
+        model = StreamText(folder, gguf.LlamaFileType.GUESSED, path, hparams=cfg, model_name=name)
+        model.ftype = gguf.LlamaFileType.MOSTLY_BF16
+        # b12977 interprets any explicit rope_type as a scaling algorithm.
+        # Default Qwen4 uses unscaled RoPE. Preserve theta and all mRoPE sections.
+        rope = model.rope_parameters
+        if rope.get("rope_type") == "default" and "factor" not in rope:
+            model.rope_parameters = {k: v for k, v in rope.items() if k != "rope_type"}
+    writer = model.gguf_writer
+    try:
+        model.prepare_tensors()
+        model.prepare_metadata(vocab_only=False)
+        writer.write_header_to_file(path=path)
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file(progress=False)
+    finally:
+        writer.close()
+    del model, writer
+    gc.collect()
+    return verify(path, text, vision)
+
+
+def verify(path, text, vision):
+    gguf, _, _ = converter()
+    reader = gguf.GGUFReader(str(path))
+    info = {t.name: (t.tensor_type.name, t.n_elements) for t in reader.tensors}
+    if not info:
+        raise ValueError("Empty GGUF")
+    if vision:
+        if not any(k.startswith("v.") for k in info):
+            raise ValueError("Missing vision tower in mmproj")
+    else:
+        layers = text["num_hidden_layers"]
+        expected = {f"blk.{i}.ffn_{proj}_exps.weight" for i in range(layers)
+                    for proj in ("gate", "up", "down")}
+        packed = {k for k, (dtype, _) in info.items() if dtype == "NVFP4"}
+        ple = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD]
+        if (packed != expected or info[ple+".weight"][0] != "F8_E4M3"
+                or info[ple+".scale"] != ("F32", 1)
+                or f"blk.{layers}.nextn.eh_proj.weight" not in info
+                or any(info[f"blk.{layers}.ffn_{p}_exps.weight"][0] != "BF16"
+                       for p in ("gate", "up", "down"))):
+            raise ValueError("Incomplete Qwen4 NVFP4 GGUF (experts, MTP or PLE)")
+        base = text.get("rope_parameters", {}).get("rope_theta")
+        if base is not None and reader.fields["qwen4exp.rope.freq_base"].contents() != base:
+            raise ValueError("Invalid GGUF RoPE frequency")
+        for k in packed:
+            for suffix in (".scale", ".input_scale"):
+                if info[k.removesuffix(".weight")+suffix] != ("F32", text["num_experts"]):
+                    raise ValueError(f"Missing expert scale for {k}")
+    del reader
+    return len(info)

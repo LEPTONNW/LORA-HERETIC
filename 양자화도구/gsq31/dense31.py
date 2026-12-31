@@ -31,8 +31,15 @@ def read(name,device=dev):
 def paths(layer):
     p=f'{pre}layers.{layer}.'
     return {k[len(p):]:k for k in hdr if k.startswith(p)}
-def layerweights(layer,device=dev):
-    return {n:read(k,device) for n,k in paths(layer).items()}
+def layerweights(layer,device=dev,*,safe=False):
+    if safe or torch.device(device).type != "cuda":
+        return {n:read(k,device) for n,k in paths(layer).items()}
+    from heretic.quant_bf16 import cached_matrix
+    weights = {}
+    for local, key in paths(layer).items():
+        value = cached_matrix(store,key,device)
+        weights[local] = value if value is not None else read(key,device)
+    return weights
 def group(name):
     if name.endswith('o_proj.weight'):return 'attn_out'
     if name.endswith('down_proj.weight'):return 'mlp_out'

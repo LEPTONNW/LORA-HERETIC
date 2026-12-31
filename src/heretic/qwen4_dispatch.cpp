@@ -72,9 +72,29 @@ void stage_pages(at::Tensor buffer, at::TensorList rows, at::IntArrayRef slots) 
         const auto& row = rows[i];
         TORCH_CHECK(slots[i] >= 0 && slots[i] < buffer.size(0) &&
                     row.device().is_cpu() && row.is_contiguous() &&
-                    row.scalar_type() == at::kBFloat16 && row.numel() == buffer.size(1),
+                    ((row.scalar_type() == at::kBFloat16 && row.numel() == buffer.size(1)) ||
+                     (row.scalar_type() == at::kByte && row.dim() == 1 &&
+                      row.numel() < 2 * buffer.size(1))),
                     "Invalid Qwen4 RAM page");
         std::memcpy(dst + slots[i] * buffer.size(1), row.const_data_ptr(), row.nbytes());
+    }
+}
+
+// The encoded bytes occupy a prefix of each pinned row. ATen tracks pinned
+// allocation lifetimes on the DMA stream even if the window is interrupted.
+void send_encoded(const at::Tensor& buffer, at::Tensor scratch,
+                  at::IntArrayRef slots, at::IntArrayRef lengths) {
+    TORCH_CHECK(buffer.device().is_cpu() && buffer.dim() == 2 && buffer.is_contiguous() &&
+                scratch.is_cuda() && scratch.dim() == 2 && scratch.is_contiguous() &&
+                buffer.scalar_type() == at::kByte && scratch.scalar_type() == at::kByte &&
+                slots.size() == lengths.size() && slots.size() <= scratch.size(0),
+                "Invalid compressed expert window");
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const auto n = lengths[i];
+        TORCH_CHECK(slots[i] >= 0 && slots[i] < buffer.size(0) && n > 0 &&
+                    n <= buffer.size(1) && n <= scratch.size(1), "Invalid compressed expert page");
+        scratch.select(0, i).narrow(0, 0, n).copy_(
+            buffer.select(0, slots[i]).narrow(0, 0, n), true);
     }
 }
 
@@ -153,6 +173,7 @@ void reduce_ordered(at::Tensor output, const at::Tensor& coords,
 TORCH_LIBRARY(heretic_qwen4, m) {
     m.def("page_plan(Tensor[] metadata, int[] sizes) -> int[][]", &page_plan);
     m.def("stage_pages(Tensor(a!) buffer, Tensor[] rows, int[] slots) -> ()", &stage_pages);
+    m.def("send_encoded(Tensor buffer, Tensor(a!) scratch, int[] slots, int[] lengths) -> ()", &send_encoded);
     m.def("send_pages(Tensor buffer, Tensor(a!)[] targets, int[] slots) -> ()", &send_pages);
     m.def("run_window(Tensor(a!) output, Tensor hidden, Tensor coords, Tensor weights, "
           "Tensor[] pages, int[] offsets, int mid) -> ()", &run_window);

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local chat on a completed Gemma 4 staged trial. The journal is read-only."""
+"""Local chat on a completed Gemma 4 staged trial or a native standalone GGUF."""
 from __future__ import annotations
 
 import codecs
@@ -63,6 +63,7 @@ def answer_loop(tokens, pieces):
 
 def catalog():
     from .quantization import models
+    from .quant_portable_serving import servable
     from .trial_runtime import iq_prefill_available
 
     path = staged_journal()
@@ -70,7 +71,7 @@ def catalog():
     gpu = json.loads(os.environ.get("HERETIC_CHAT_GPU", "{}"))
     return dict(project=PROJECT_ID, run=s.run_id, precision=s.precision, finished=s.finished, total=s.total,
                 gpu=gpu.get("name"), blackwell=gpu.get("cc") == "12.0" and s.precision == "NVFP4",
-                ggufs=[item for item, _, _ in models()], nativeFp4=gpu.get("cc") == "12.0",
+                ggufs=[item for item, _, meta in models() if servable(meta)], nativeFp4=gpu.get("cc") == "12.0",
                 iqFp4=iq_prefill_available(gpu),
                 preferred=s.preferred, limit=s.kl_limit, baseline=s.baseline,
                 levels=BUDGET, context=CONTEXT, contexts=CONTEXTS, caches=list(CACHES), answer=ANSWER,
@@ -265,8 +266,8 @@ def base_file(s, store, expected):
 
 def fit_layers(needed, lookup, vram, ram, targets, ceiling=None):
     """b12977 places the head and then the last decoder layers on the GPU."""
-    if not needed or len(needed) != 61 or not all(x > 0 for x in needed):
-        raise ValueError("Gemma 4 레이어 메모리 정보를 확인하세요.")
+    if not needed or any(x < 0 for x in needed) or lookup < 0 or not (sum(needed)+lookup):
+        raise ValueError("GGUF 레이어 메모리 정보를 확인하세요.")
     gpu_used, gpu_total = vram
     ram_used, ram_total = ram
     # Reserve non-layer memory for the CUDA context, scratch, LoRA and CPU staging.
@@ -284,7 +285,7 @@ def fit_layers(needed, lookup, vram, ram, targets, ceiling=None):
 
 
 def gpu_split(sizes, lookup, ceiling=None, *, width=CONTEXT, kv_format="Q8", config=MODEL,
-              iq_prefill=False):
+              iq_prefill=False, portable=False):
     hw = Hardware()
     try:
         hw.sample()
@@ -293,12 +294,18 @@ def gpu_split(sizes, lookup, ceiling=None, *, width=CONTEXT, kv_format="Q8", con
         vram, ram = hw.vram, hw.ram
     finally:
         hw.close()
-    layers = json.loads((config / "config.json").read_bytes())["text_config"]["layer_types"]
-    kv = kv_sizes(layers, width, CACHES[kv_format])
+    cfg = json.loads((config / "config.json").read_bytes())
+    if portable:
+        from .quant_portable_serving import cache_bytes
+        kv = cache_bytes(cfg, len(sizes)-1, width, CACHES[kv_format])
+    else:
+        kv = kv_sizes(cfg["text_config"]["layer_types"], width, CACHES[kv_format])
     # CUDA may expand both K and V into temporary FP16 attention buffers.
     # Account for the largest global layer separately from persistent KV.
     if kv_format != "FP16":
-        vram = (vram[0] + 2 * 4 * 512 * width * 2, vram[1])
+        scratch = (max(cache_bytes(cfg, len(sizes)-1, width, CACHES["FP16"]))
+                   if portable else 2 * 4 * 512 * width * 2)
+        vram = (vram[0] + scratch, vram[1])
     if iq_prefill:
         vram = (vram[0] + 160 * 2**20, vram[1])
     needed = [a + b for a, b in zip(sizes, kv, strict=True)]
@@ -364,6 +371,8 @@ class Engine:
     """Own the Torch/Transformers side. Only paths, token IDs and events cross the pipe."""
     def __init__(self):
         self.decoder = self.identity = self.selected = None
+        self.layer_count = 61
+        self.portable = False
         self.width, self.kv = CONTEXT, "Q8"
         self.activation = "q8"
 
@@ -444,9 +453,12 @@ class Engine:
         )
         self.request("load", path=str(path), gpu_layers=self.gpu_layers, label=label,
                      context=self.width, kv=self.kv, activation=self.activation,
-                     standalone=standalone, config=str(config))
+                     standalone=standalone, config=str(config), layer_count=self.layer_count,
+                     portable=self.portable)
 
     def load(self, s, digest, req, plan, ceiling=None):
+        self.portable = False
+        self.layer_count = 61
         self.width, self.kv = options(req)
         self.activation = req.get("activation", "fp4") if s.precision == "NVFP4" else "q8"
         if self.activation not in ("fp4", "q8"):
@@ -486,9 +498,12 @@ class Engine:
 
     def connect_gguf(self, req, ceiling):
         from .quantization import resolve_model, tokenizer_folder, tokenizer_hash
+        from .quant_portable_serving import ChatTokenizer, servable
         from .trial_runtime import configure, ensure_torch
 
         path, meta = resolve_model(req["gguf"])
+        if not servable(meta):
+            raise ValueError("Heretic 전용 GGUF입니다. 복원 로더로 safetensors를 먼저 복원하세요.")
         profile = meta["profile"]
         activation = (req.get("activation", "q8") if profile in IQ_PROFILES else
                       req.get("activation", "fp4") if profile == "NVFP4" else "q8")
@@ -507,17 +522,23 @@ class Engine:
         ensure_torch(emit, training=False)
         iq_prefill = profile in IQ_PROFILES and activation == "fp4"
         configure(kv, emit, iq_prefill=iq_prefill)
-        from transformers import AutoTokenizer
-        self.tokenizer = AutoTokenizer.from_pretrained(config, local_files_only=True)
+        self.portable = meta.get("pipeline") == "portable-gsq-v1"
+        if self.portable:
+            self.tokenizer = ChatTokenizer(meta, config)
+        else:
+            from transformers import AutoTokenizer
+            self.tokenizer = AutoTokenizer.from_pretrained(config, local_files_only=True)
         sizes = meta["layer_bytes"]
-        if len(sizes) != 61 or min(sizes) <= 0 or meta["lookup"] <= 0:
+        if (not sizes or min(sizes) < 0 or meta["lookup"] < 0
+                or (not self.portable and (len(sizes) != 61 or min(sizes) == 0 or not meta["lookup"]))):
             raise ValueError("Invalid GGUF layer sizes")
+        self.layer_count = len(sizes)
         while True:
             self.gpu_layers = gpu_split(sizes, meta["lookup"], ceiling, width=width, kv_format=kv,
-                                        config=config, iq_prefill=iq_prefill)
+                                        config=config, iq_prefill=iq_prefill, portable=self.portable)
             if iq_prefill and self.gpu_layers <= 1:
                 raise RuntimeError("FP4 프리필을 위한 GPU 레이어가 없습니다. Q8을 선택하세요.")
-            label = (f"{profile} GGUF · GPU {self.gpu_layers} · CPU {61-self.gpu_layers} · "
+            label = (f"{profile} GGUF · GPU {self.gpu_layers} · CPU {self.layer_count-self.gpu_layers} · "
                      f"{width//1024}K KV {kv}")
             emit("status", text=label)
             try:
@@ -584,13 +605,18 @@ class Engine:
             self.generate_ids(tokens, budget)
 
     def generate_ids(self, tokens, budget, *, summary_limit=None):
+        begin, end = self.tokenizer.markers if self.portable else (
+            self.tokenizer.convert_tokens_to_ids("<|channel>"), self.tokenizer.convert_tokens_to_ids("<channel|>"))
         return self.request("generate", tokens=tokens, budget=budget, trial=self.selected,
                             summarize=summary_limit is not None, max_output=summary_limit or ANSWER,
-                            begin=self.tokenizer.convert_tokens_to_ids("<|channel>"),
-                            end=self.tokenizer.convert_tokens_to_ids("<channel|>"))
+                            begin=begin, end=end)
 
     def prompt(self, req):
-        return prepare_chat(self.tokenizer, req["messages"], req["thinking"], self.width,
+        level = req["thinking"]
+        if self.portable and self.tokenizer.markers[1] is None and level != "off":
+            emit("status", text="이 모델의 사고 구분 토큰을 확인할 수 없어 일반 응답으로 진행합니다.")
+            level = "off"
+        return prepare_chat(self.tokenizer, req["messages"], level, self.width,
                             lambda ids, limit: self.generate_ids(ids, 0, summary_limit=limit), emit)
 
 
@@ -598,6 +624,7 @@ class Decoder:
     """llama.cpp inference only. No Transformers, Torch or PEFT imports here."""
     def __init__(self):
         self.resources = ExitStack()
+        self.layer_count = 61
         self.adapter = ExitStack()
         self.selected = None
         self.width, self.kv = CONTEXT, "Q8"
@@ -615,11 +642,14 @@ class Decoder:
         if "torch" in sys.modules or loaded("libiomp5md.dll"):
             raise RuntimeError("추론 전용 프로세스에 PyTorch OpenMP가 적재됐습니다.")
         from pathlib import Path
-        self.config = json.loads((Path(req.get("config", MODEL)) / "generation_config.json").read_bytes())
+        from .quant_portable_serving import generation
+        self.config = generation(Path(req.get("config", MODEL)))
+        self.layer_count = req.get("layer_count", 61)
         self.width, self.kv = options(req)
         self.activation = req["activation"]
         self.lib, _ = ll.libraries(require_cuda=True, nvfp4_kv=self.kv == "NVFP4",
-                                   chat_fp4=self.activation == "fp4", tied_nvfp4=req.get("standalone") == "NVFP4")
+                                   chat_fp4=self.activation == "fp4",
+                                   tied_nvfp4=req.get("standalone") == "NVFP4" and not req.get("portable"))
         self.gpu_layers = req["gpu_layers"]
         bind_chat(self.lib)
         self.resources.enter_context(ll.allocation_log(self.lib))
@@ -812,7 +842,7 @@ class Decoder:
         if not answers and reason != "repetition":
             raise RuntimeError("모델이 답변 없이 종료되었습니다. Thinking 단계를 낮춰 다시 시도해 주세요.")
         emit("done", trial=self.selected, reason=reason, context=self.width, kv=self.kv, used=pos,
-             activation=self.activation, gpuLayers=self.gpu_layers, cpuLayers=61 - self.gpu_layers)
+             activation=self.activation, gpuLayers=self.gpu_layers, cpuLayers=self.layer_count - self.gpu_layers)
 
 
 def emit(kind, **data):
@@ -868,7 +898,7 @@ def worker():
                 else:
                     emit("done", trial=engine.selected, context=engine.width, kv=engine.kv,
                          activation=engine.activation, gpuLayers=engine.gpu_layers,
-                         cpuLayers=61 - engine.gpu_layers)
+                         cpuLayers=engine.layer_count - engine.gpu_layers)
             except Exception as exc:
                 traceback.print_exc(file=sys.stderr)
                 engine.close()

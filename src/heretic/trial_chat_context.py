@@ -41,6 +41,9 @@ def kv_sizes(layers, width, cache):
 
 
 def encode_chat(tokenizer, messages, thinking):
+    from .quant_portable_serving import ChatTokenizer
+    if isinstance(tokenizer, ChatTokenizer):
+        return tokenizer.encode_chat(messages, thinking)
     text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                          enable_thinking=thinking)
     if thinking:

@@ -115,7 +115,8 @@ def streams(folder, n, width, batch, device=None, *, safe=False):
         take(device, device_room(device) - 8*GIB)
     gpu = count
     if count < n:
-        take("cpu", host_room(85) - 4*GIB)
+        from .bf16_cache import prioritize
+        take("cpu", prioritize((n-count)*row + 4*GIB, lambda: host_room(85)) - 4*GIB)
     need = (n-count)*row
     if need and shutil.disk_usage(folder).free < need + 26*GIB:
         raise OSError(f"GSQ · 임시 출력 및 활성값 캐시에 {26+need/GIB:.1f} GiB 필요")
@@ -160,7 +161,7 @@ def capture_large(job):
     def run(safe):
         with streams(d.work, len(ids), tc.hidden_size, batch, device, safe=safe) as stream:
             _embed(d, stream, ids, tc.hidden_size, device)
-            _capture(d,c,tc,stream,seg,pos,keep,batch,start)
+            _capture(d,c,tc,stream,seg,pos,keep,batch,start,safe=safe)
 
     retry = False
     try:
@@ -202,7 +203,7 @@ def _embed(d, stream, ids, width, device):
             block.copy_(embedding[indices].mul_(scale))
 
 
-def _capture(d,c,tc,stream,seg,pos,keep,batch,start):
+def _capture(d,c,tc,stream,seg,pos,keep,batch,start,*,safe=False):
     rope = c.Gemma4TextRotaryEmbedding(tc,device=d.dev)
     causal = torch.ones((LENGTH,LENGTH),device=d.dev,dtype=torch.bool).triu(1)
     contexts, batches = {}, []
@@ -247,7 +248,9 @@ def _capture(d,c,tc,stream,seg,pos,keep,batch,start):
         else:
             with torch.device("meta"):
                 block = c.Gemma4TextDecoderLayer(tc,layer)
-            block.load_state_dict(d.layerweights(layer,d.dev),strict=True,assign=True)
+            weights = d.layerweights(layer,d.dev,safe=True) if safe else d.layerweights(layer,d.dev)
+            block.load_state_dict(weights,strict=True,assign=True)
+            del weights
             for mod, tag in ((block.self_attn.q_proj,"attn_in"),(block.self_attn.o_proj,"attn_out"),
                              (block.mlp.gate_proj,"mlp_in"),(block.mlp.down_proj,"mlp_out")):
                 mod.register_forward_pre_hook(lambda _,args,tag=tag:collect(tag,args[0]))

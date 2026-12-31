@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local Gemma 4 31B quantization jobs and the catalog shared with Spring Boot."""
+"""Local quantization jobs and the GGUF catalog."""
 from __future__ import annotations
 
 import hashlib
@@ -53,11 +53,27 @@ def sources():
     for folder in candidates:
         if not folder.is_dir() or not plain(folder) or folder.resolve() != folder:
             continue
-        if not all((folder / f).is_file() for f in ("config.json", "tokenizer.json")):
+        if not (folder / "config.json").is_file():
             continue
         if not any((folder / f).is_file() for f in ("model.safetensors", "model.safetensors.index.json")):
             continue
-        name = "Gemma-4-31B-it"
+        try:
+            cfg = json.loads((folder / "config.json").read_bytes())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        text = cfg.get("text_config") or cfg
+        if not isinstance(text, dict) or cfg.get("quantization_config") or text.get("quantization_config"):
+            continue
+        from .qwen4_nvfp4 import supported
+        from .tui_status import model_label
+        qwen = supported(cfg)
+        qwen = qwen and (folder/"tiktoken.model").is_file()
+        gemma = (cfg.get("model_type") == "gemma4" and text.get("num_hidden_layers")==60
+                 and not text.get("enable_moe_block") and text.get("hidden_size")==5376)
+        name = "Gemma-4-31B-it" if gemma else re.sub(r"[^\w.-]+", "-", model_label(folder)).strip("-.")
+        name = name or str((cfg.get("architectures") or ["Model"])[0])
         if folder != MODEL:
             name += "-Heretic"
             log = folder / "layerwise-ara.json"
@@ -67,7 +83,12 @@ def sources():
                     name += f"-Trial-{int(meta['trial']):03d}"
                 except (KeyError, ValueError, TypeError):
                     pass
-        result.append(dict(folder=folder.relative_to(ROOT).as_posix(), name=name))
+        item = dict(folder=folder.relative_to(ROOT).as_posix(), name=name[:104],
+                    layers=text.get("num_hidden_layers", text.get("n_layer")),
+                    architecture=cfg.get("model_type"), portable=not gemma)
+        if qwen:
+            item["qwenNvfp4"] = True
+        result.append(item)
     return result
 
 
@@ -164,16 +185,19 @@ def models():
             try:
                 if not path.is_file() or not plain(path) or not sidecar.is_file() or not plain(sidecar):
                     continue
-                if sidecar.stat().st_size > 4*1024**2:
+                if sidecar.stat().st_size > 64*1024**2:
                     continue
                 raw = sidecar.read_bytes()
                 meta = json.loads(raw)
                 meta["profile"] = canonical(meta["profile"])
                 if (meta["profile"] != profile or meta["size"] != path.stat().st_size
-                        or meta["id"] != file_key(path) or meta["model"] != "gemma4-31b"):
+                        or meta["id"] != file_key(path) or (meta["model"] != "gemma4-31b"
+                        and meta.get("pipeline") != "portable-gsq-v1")):
                     continue
                 yield dict(id=meta["id"], name=path.stem, profile=profile, size=meta["size"],
                            bpw=meta.get("actual_bpw"), source=meta.get("source"),
+                           portable=meta.get("pipeline") == "portable-gsq-v1",
+                           hereticArchive=meta.get("container") == "heretic",
                            quality_mode=meta.get("quality_mode") or "legacy",
                            loops=loop_count(meta["id"]), receipt=hashlib.sha256(raw).hexdigest(),
                            folder=path.relative_to(ROOT).as_posix()), path, meta
@@ -505,6 +529,31 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         raise ValueError("Choose Fast for fixed formats.")
     if fresh and not prior and profile != "GSQ":
         raise ValueError("새로 하기는 민감도 측정 또는 재측정에서만 선택할 수 있습니다.")
+    selected = next((s for s in sources() if s["folder"] == source), None)
+    if selected and selected.get("qwenNvfp4") and profile == "NVFP4":
+        if (quality_mode != "fast" or prior is not None or save_mode is not None
+                or target_bpw is not None or fresh or protect_ara or gsq_percent is not None):
+            raise ValueError("NVFP4 이중 저장 옵션을 확인하세요.")
+        from .tui_status import in_use
+        if in_use():
+            raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
+        _validate_name(name)
+        from .qwen4_nvfp4 import export
+        return export(source, name)
+    if selected and selected.get("portable"):
+        from .tui_status import in_use
+        if in_use():
+            raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
+        if profile not in PROFILES and profile != "GSQ":
+            raise ValueError(profile)
+        if target_bpw is not None:
+            target_bpw = parse_bpw(profile, target_bpw)
+        from .qwen4_runtime import activate
+        activate(ROOT/source)
+        from .quant_portable import run as portable_run
+        return portable_run(source, profile, name, fresh=fresh, prior=prior, save_mode=save_mode,
+                            mode="high_plus" if gsq_percent else quality_mode, percent=gsq_percent,
+                            target_bpw=target_bpw, protect_ara=protect_ara)
     if profile == "GSQ":
         mode = "새로 하기" if fresh else "기존 기록 그대로 쓰기"
         print(f"GSQ · 민감도 측정 · {mode}", flush=True)
@@ -520,7 +569,7 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
               f"텐서 약 {MODELSIZE * target_bpw / 8 / 2**30:.2f} GiB", flush=True)
     if in_use():
         raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
-    if not any(s["folder"] == source for s in sources()):
+    if not selected:
         raise ValueError("선택한 입력 모델을 찾을 수 없습니다.")
     folder = ROOT / source
     from .quant_resume import active as job
@@ -880,7 +929,9 @@ def main():
             from .quant_decision import resolve
             if resolve(active) is not None:
                 return
-        _dispatch(args)
+        from .bf16_cache import cache_session
+        with cache_session():
+            _dispatch(args)
 
 
 def _dispatch(args):

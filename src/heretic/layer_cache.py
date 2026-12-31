@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from .config import LayerWeightCacheSettings
+from .bf16_codec import Packed, pack_host
 from .memory_tiers import try_buffer
 from .system import empty_cache
 from .tui_bridge import send
@@ -75,6 +76,7 @@ class LayerWeightCache:
 
     block_reserve = 0
     placement_epoch = 0
+    release_trial_buffers = None
 
     def __init__(self, device: torch.device, buffer: bytearray, config: LayerWeightCacheSettings,
                  *, qwen4: bool = False):
@@ -84,7 +86,7 @@ class LayerWeightCache:
         self.qwen4 = qwen4
         self.safe_mode = False
         self.gpu: dict[tuple[Entry | ExpertRow, torch.dtype], torch.Tensor] = {}
-        self.ram: dict[tuple[Entry | ExpertRow, torch.dtype], torch.Tensor] = {}
+        self.ram: dict[tuple[Entry | ExpertRow, torch.dtype], torch.Tensor | Packed] = {}
         self.uses: dict[tuple[Entry, torch.dtype], int] = {}
         self.file_bytes = 0
         self._last_check = 0.0
@@ -122,6 +124,9 @@ class LayerWeightCache:
 
     def recover(self, stage):
         """Call outside the exception handler, once failed tensor references unwind."""
+        release = getattr(self, "release_trial_buffers", None)
+        if release is not None:
+            release()
         lowering = not self.safe_mode
         if lowering:
             cfg = self.config
@@ -185,12 +190,21 @@ class LayerWeightCache:
             if filled + size > budget:
                 continue
             try:
-                tier[key] = entry.load(target, dtype, self.buffer)
+                weight = entry.load(target, dtype, self.buffer)
+                # Keep hot device pages and tied embeddings immediately usable.
+                # The raw page and its encoding coexist briefly during admission.
+                if (not gpu and not self.safe_mode and self.device.type == "cuda"
+                        and self.uses[key] == 1 and dtype == torch.bfloat16
+                        and entry.dtype == "BF16" and len(entry.shape) == 2
+                        and 65536 <= size <= 512*MIB and size <= available()):
+                    weight = pack_host(weight)
+                tier[key] = weight
+                del weight
             except (MemoryError, RuntimeError, OSError) as exc:
                 if not is_oom(exc):
                     raise
                 break
-            filled += size
+            filled += tier[key].nbytes
             now = time.monotonic()
             if now - last_report >= 15:
                 print(f"* Loading {label} weight cache {filled / GIB:.2f} / {budget / GIB:.2f} GiB")
@@ -229,7 +243,8 @@ class LayerWeightCache:
             if moved >= deficit or not room:
                 break
             size = self.ram[key].nbytes
-            if size > room:
+            device_size = getattr(self.ram[key], "raw_nbytes", size)
+            if device_size > room:
                 continue
             value = try_buffer(lambda: self.ram[key].to(self.device))
             if value is None:
@@ -237,7 +252,7 @@ class LayerWeightCache:
             self.gpu[key] = value
             del self.ram[key]
             moved += size
-            room = min(room-size, self.spare_vram(reserved=reserved, for_weights=True))
+            room = min(room-device_size, self.spare_vram(reserved=reserved, for_weights=True))
         dropped = self._trim(self.ram, max(0, deficit-moved))
         if moved:
             self.placement_epoch += 1
@@ -297,6 +312,9 @@ class LayerWeightCache:
     def report(self):
         gpu = sum(t.nbytes for t in self.gpu.values())
         ram = sum(t.nbytes for t in self.ram.values())
+        saved = sum(t.raw_nbytes-t.nbytes for t in self.ram.values() if isinstance(t, Packed))
+        if saved:
+            print(f"* BF16 · RAM saved {saved / GIB:.2f} GiB · immutable weights")
         file_bytes = sum(
             key[0].length * uses for key, uses in self.uses.items()
             if key not in self.gpu and key not in self.ram

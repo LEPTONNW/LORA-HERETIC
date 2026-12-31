@@ -21,6 +21,7 @@ _LAYOUT = {
 _LOCK = threading.Lock()
 _MODULES = {}
 _VERIFIED = {}
+_MISSING_REFERENCE = set()
 _SOURCE = r"""
 using U = unsigned;
 using B = unsigned char;
@@ -107,14 +108,15 @@ def _ok(status, op):
         raise RuntimeError(f"{op} returned {status}")
 
 
-class _Module:
-    def __init__(self, device):
+class RuntimeKernel:
+    """NVRTC kernel loaded into the current PyTorch CUDA context."""
+
+    def __init__(self, device, source, symbol):
         libdir = Path(torch.__file__).parent / "lib"
         rtc = C.WinDLL(str(next(libdir.glob("nvrtc64_*.dll"))))
         self.driver = C.WinDLL("nvcuda.dll")
         program = C.c_void_p()
-        macros = "".join(f"#define {name} {i}\n" for i, name in enumerate(_LAYOUT))
-        _ok(rtc.nvrtcCreateProgram(C.byref(program), (macros+_SOURCE).encode(), b"unpack.cu",
+        _ok(rtc.nvrtcCreateProgram(C.byref(program), source.encode(), b"unpack.cu",
                                    0, None, None), "NVRTC create")
         try:
             arch = "%d%d" % torch.cuda.get_device_capability(device)
@@ -132,8 +134,24 @@ class _Module:
         finally:
             rtc.nvrtcDestroyProgram(C.byref(program))
         self.handle, self.fn = C.c_void_p(), C.c_void_p()
-        _ok(self.driver.cuModuleLoadData(C.byref(self.handle), ptx), "CUDA module")
-        _ok(self.driver.cuModuleGetFunction(C.byref(self.fn), self.handle, b"unpack"), "CUDA unpack")
+        # The first compiler call can precede the first allocation on this
+        # thread. Make PyTorch's primary context current for the driver API.
+        with torch.cuda.device(device):
+            torch.empty(1, dtype=torch.uint8, device=device)
+            _ok(self.driver.cuModuleLoadData(C.byref(self.handle), ptx), "CUDA module")
+            _ok(self.driver.cuModuleGetFunction(C.byref(self.fn), self.handle, symbol), "CUDA unpack")
+
+    def dispatch(self, device, blocks, threads, args, *, rows=1):
+        pointers = (C.c_void_p*len(args))(*(C.addressof(a) for a in args))
+        stream = C.c_void_p(torch.cuda.current_stream(device).cuda_stream)
+        _ok(self.driver.cuLaunchKernel(self.fn, blocks, rows, 1, threads, 1, 1, 0,
+                                       stream, pointers, None), "CUDA unpack launch")
+
+
+class _Module(RuntimeKernel):
+    def __init__(self, device):
+        macros = "".join(f"#define {name} {i}\n" for i, name in enumerate(_LAYOUT))
+        super().__init__(device, macros+_SOURCE, b"unpack")
 
     def launch(self, src, grid, name, shape):
         out = torch.empty(tuple(shape), device=src.device, dtype=torch.float32)
@@ -141,10 +159,7 @@ class _Module:
         args = (C.c_void_p(src.data_ptr()), C.c_void_p(grid.data_ptr()), C.c_void_p(out.data_ptr()),
                 C.c_int(tuple(_LAYOUT).index(name)), C.c_uint(_LAYOUT[name][0]),
                 C.c_uint(_width(name)), C.c_uint(n))
-        pointers = (C.c_void_p*len(args))(*(C.addressof(a) for a in args))
-        stream = C.c_void_p(torch.cuda.current_stream(src.device).cuda_stream)
-        _ok(self.driver.cuLaunchKernel(self.fn, (n+255)//256, 1, 1, 256, 1, 1, 0,
-                                       stream, pointers, None), "CUDA unpack launch")
+        self.dispatch(src.device, (n+255)//256, 256, args)
         return out
 
 
@@ -212,7 +227,14 @@ def decode(data, kind, shape, device, *, upload=None):
                     mod = _MODULES[index]
                     try:
                         _VERIFIED[key] = _verify(mod, kind, device) if mod else None
-                    except (AttributeError, ImportError, ValueError) as exc:
+                    except ImportError as exc:
+                        # Early standalone block probes can precede the host
+                        # reference engine. Retry when the teacher is available.
+                        if key not in _MISSING_REFERENCE:
+                            _MISSING_REFERENCE.add(key)
+                            print(f"GGUF · {name} CPU unpack · {exc}", flush=True)
+                        return None
+                    except (AttributeError, ValueError) as exc:
                         print(f"GGUF · {name} CPU unpack · {exc}", flush=True)
                         _VERIFIED[key] = None
         grid = _VERIFIED[key]

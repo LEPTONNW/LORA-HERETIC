@@ -119,6 +119,8 @@ def run_bounded(job, sizing, device, log, *, force_split=False, safe=False, cach
         finally:
             record["seconds"] = round(time.monotonic()-start, 3)
         # Drop the failed traceback before trying to free its tensors.
+        from .bf16_cache import release as release_weights
+        release_weights()
         gc.collect()
         torch.cuda.empty_cache()
         safe = True

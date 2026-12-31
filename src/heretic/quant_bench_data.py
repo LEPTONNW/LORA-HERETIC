@@ -242,9 +242,9 @@ def _long_chat(x, render, encode, tok):
                 return tokens
 
 
-def _build(folder, cache):
+def _build(folder, cache, *, rendering=None):
     import httpx
-    render, encode, tok = _render(folder)
+    render, encode, tok = rendering or _render(folder)
     with httpx.Client(follow_redirects=True, timeout=45) as client:
         sources = {key: _records(client, cache, key) for key in SOURCES}
     answers = {r["id"]: r["ground_truth"] for r in sources["answers"]}
@@ -278,13 +278,14 @@ def _build(folder, cache):
                     used.add(group)
                     row = dict(group=group, source=key, index=i, label=label, ids=ids)
                     if label == "tools":
-                        row["call"] = [ids.index(tok.token_to_id(m)) for m in ("<|tool_call>", "<tool_call|>")]
+                        row["call"] = (render.call_span(ids) if rendering else
+                                       [ids.index(tok.token_to_id(m)) for m in ("<|tool_call>", "<tool_call|>")])
                     yield row
             sets[split].extend(_subset(candidates(), quota))
     return sets
 
 
-def validate(sets):
+def validate(sets, *, vocab_limit=262144):
     if set(sets) != set(SPLITS):
         raise ValueError("Missing prompt benchmark split")
     seen, prompts = {}, set()
@@ -292,7 +293,7 @@ def validate(sets):
         counts = defaultdict(int)
         for row in sets[split]:
             tag, ids = row["label"], row["ids"]
-            if not 2 <= len(ids) <= LIMIT or any(type(t) is not int or not 0 <= t < 262144 for t in ids):
+            if not 2 <= len(ids) <= LIMIT or any(type(t) is not int or not 0 <= t < vocab_limit for t in ids):
                 raise ValueError("Invalid prompt length or token")
             if seen.setdefault(row["group"], split) != split or tuple(ids) in prompts:
                 raise ValueError("Repeated prompt or shared evaluation source")
@@ -306,22 +307,25 @@ def validate(sets):
             raise ValueError("Invalid benchmark token allocation")
 
 
-def prepare(folder, tokenizer_id, cache=None):
+def prepare(folder, tokenizer_id, cache=None, *, rendering=None, vocab_limit=262144):
     cache = cache or ROOT/"cache"/"quant-benchmark"
     if cache.resolve() != cache:
         raise ValueError("Invalid benchmark cache directory")
     cache.mkdir(parents=True, exist_ok=True)
-    spec = _hash(_canonical([VERSION, tokenizer_id, QUOTAS, SOURCES, "bfcl-required-v1"]))
+    identity = [VERSION, tokenizer_id, QUOTAS, SOURCES, "bfcl-required-v1"]
+    if rendering:
+        identity.extend([rendering[0].identity, vocab_limit])
+    spec = _hash(_canonical(identity))
     path = _path(cache, spec+".json")
     if not path.exists():
-        sets = _build(folder, cache)
-        validate(sets)
+        sets = _build(folder, cache, rendering=rendering) if rendering else _build(folder, cache)
+        validate(sets, vocab_limit=vocab_limit)
         _json(path, dict(spec=spec, sets=sets, digest=_hash(_canonical(sets))))
     data = json.loads(path.read_bytes())
     sets = data["sets"]
     if data["spec"] != spec or _hash(_canonical(sets)) != data["digest"]:
         raise ValueError("Cached benchmark fingerprint mismatch")
-    validate(sets)
+    validate(sets, vocab_limit=vocab_limit)
     hashes = {s: _hash(_canonical(sets[s])) for s in SPLITS}
     print(f"Bench · {VERSION} · 선정 {BUDGET:,} + 보고 {BUDGET:,} · 최대 {LIMIT:,} tokens · "
           f"{len(sets[SPLITS[0]])} + {len(sets[SPLITS[1]])} prompts", flush=True)

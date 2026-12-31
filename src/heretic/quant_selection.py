@@ -163,6 +163,30 @@ def replacement_check(original, previous, candidate, *, policy="bounded-v1"):
     return dict(previous=current, original=first, passed=current["passed"] and first["passed"])
 
 
+def portable_improved(previous, candidate):
+    """Only retire an approved portable GGUF after paired, full-vocabulary checks."""
+    from .quant_block_guard import selection_passes
+    try:
+        if previous["schema"] != 2 or any(
+            previous[key] != candidate[key] for key in summary(previous) if key != "metrics"
+        ):
+            return False
+        vocab = previous["metrics"]["vocabulary"]
+        if type(vocab) is not int or vocab<2:
+            return False
+        for before,after in ((previous,candidate),(previous["selection"],candidate["selection"])):
+            if (not before["token_ids_sha256"] or before["input_set"]!=after["input_set"]
+                    or not selection_passes(before,after)):
+                return False
+            for split in (before,after):
+                for m in (split["metrics"],split["long_context_8192_plus"]):
+                    if m["vocabulary"]!=vocab or m["kl_direction"]!="source || gguf" or m["unit"]!="nats":
+                        return False
+        return previous["token_ids_sha256"]!=previous["selection"]["token_ids_sha256"]
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return False
+
+
 def replacement_allowed(result, key):
     from .quant_guard import POLICIES, needs_initial_report, report_gate
 
@@ -172,6 +196,9 @@ def replacement_allowed(result, key):
             or gate["accepted"] is not True
             or result.get("same_bpw_comparison", {}).get("passed", True) is not True):
         return False
+    if result.get("pipeline")=="portable-gsq-v1":
+        return (gate["candidate"]==result["quality"] and gate["meets_quality_gate"] is True
+                and portable_improved(gate["previous"],gate["candidate"]))
     plan = result.get("plan_selection", {})
     policy = plan.get("acceptance_policy")
     if policy in POLICIES:

@@ -61,6 +61,7 @@ def _measure(job, reader, gains, label, safe, device):
     config._attn_implementation = "sdpa"
     layout = bench.Layout(dict(SELECTION=job.refine_guard,REPORT=[]))
     w = _Scaled(reader,device,gains)
+    w.base.safe = safe
     head = d.pre+"embed_tokens.weight"
     with bench._storage(job,len(layout.ids),config.hidden_size,device,d.bf,safe) as states:
         bench._embed(w,states,layout.ids,head,device)

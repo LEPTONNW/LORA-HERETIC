@@ -672,10 +672,14 @@ function exportDialog(ui,w,height){
   }else{
     const steps=[]
     if(quality==='high_plus')steps.push('qNextPlus')
-    steps.push(!mixed?'qNextFixed':quality==='fast'?'qNextFast':'qNextRco')
-    if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint',quality==='high_plus'?'qNextPost24':'qNextScale')
-    if(mixed && quality==='balanced')steps.push('qNextBalanced')
-    steps.push('qNextSave')
+    if(prompt.portable){
+      steps.push(mixed?'qPortableRco':'qNextFixed','qPortableInfo','qPortableSave')
+    }else{
+      steps.push(!mixed?'qNextFixed':quality==='fast'?'qNextFast':'qNextRco')
+      if(quality==='high' || quality==='high_plus')steps.push('qNextKl','qNextJoint',quality==='high_plus'?'qNextPost24':'qNextScale')
+      if(mixed && quality==='balanced')steps.push('qNextBalanced')
+      steps.push('qNextSave')
+    }
     line(split(inner,title('✓ '+t('qMeasured'),mint),title(format+' · '+t('qMode_'+quality),blue)))
     line(sub(fileTail(output+'.gguf',inner)))
     if(roomy)line()
@@ -735,7 +739,8 @@ function toolRows(ui,w,space,leftPane=false){
     if(p?.bpw)rows.push(inset(w,panel,sub(t('qBpwDefault')+'   '+formatBpw(p.bpw)+' bpw')))
     rows.push(inset(w,raised,title(t('qTarget')+'   '),title(tool.draft+'▏',gold),sub('  bpw')))
     if(value!=null){
-      rows.push(inset(w,panel,sub(t('qBpwSize')+'   '),title((value*p.gibPerBpw).toFixed(2)+' GiB',mint)))
+      const estimate=tool.estimatedGiB(value)
+      if(estimate!=null)rows.push(inset(w,panel,sub(t('qBpwSize')+'   '),title(estimate.toFixed(2)+' GiB',mint)))
       rows.push(inset(w,panel,sub('quantization\\'+p.sub+'\\')))
       rows.push(inset(w,panel,title(fileTail(tool.outputName(value)+'.gguf',w-4),ink)))
       rows.push(inset(w,bg,sub(t(tool.repair?'qApproval':'qExport'))))
@@ -767,7 +772,7 @@ function toolRows(ui,w,space,leftPane=false){
       const selected=reset===fresh, color=reset?gold:mint
       rows.push(inset(w,selected?raised:panel,title(selected?'›  ':'   ',color),
         title(t(reset?'qFresh':'qReuse'),selected?color:ink)))
-      const hint=reset?'qFreshHint':source.id?'qReuseRepairHint':'qReuseHint'
+      const hint=reset?(tool.sourceInfo?.portable?'qPortableFresh':'qFreshHint'):source.id?'qReuseRepairHint':'qReuseHint'
       if(reset || space>=7)rows.push(inset(w,panel,piece('   '+t(hint),reset?gold:soft)))
       if(!reset && space>=11)rows.push(row(w,bg))
     }
@@ -792,14 +797,14 @@ function toolRows(ui,w,space,leftPane=false){
     rows.push(inset(w,panel,sub(fileTail(file.folder,w-6))))
     rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-9),blue)))
     rows.push(inset(w,panel,piece(tool.refineHint,mint)))
-    for(const key of ['qRefineInfo','qRefineDisk','qRefineSafe'])
+    for(const key of (file.portable?['qPortableInfo','qRefineSafe']:['qRefineInfo','qRefineDisk','qRefineSafe']))
       rows.push(inset(w,panel,piece(t(key),key==='qRefineDisk'?gold:ink)))
     rows.push(inset(w,raised,title(t('qRefineConfirm'),mint)))
     return rows
   }
   if(q && tool.confirming==='repair'){
     const file=tool.approval
-    if(file.fresh)rows.push(inset(w,raised,title(t('qFresh')+'  ·  '+t('qFreshHint'),gold)))
+    if(file.fresh)rows.push(inset(w,raised,title(t('qFresh')+'  ·  '+t(file.portable?'qPortableFresh':'qFreshHint'),gold)))
     const target=file.targetBpw ?? tool.formats.find(x=>x.profile===file.profile)?.bpw
     const change=Number.isFinite(file.bpw) && target && Math.abs(file.bpw-target)>=.001
       ? '  '+formatBpw(file.bpw)+' → '+formatBpw(target)+' bpw' : target?'  '+formatBpw(target)+' bpw':''
@@ -810,7 +815,7 @@ function toolRows(ui,w,space,leftPane=false){
     rows.push(inset(w,raised,chip('S',mint),title('  '+t('qSeparate'),mint)))
     rows.push(inset(w,panel,sub('     '+t('qSeparateHint'))))
     if(file.separateOnly){
-      rows.push(inset(w,panel,title(t('qSeparateOnly'),gold)))
+      rows.push(inset(w,panel,title(t(file.noKL?'qNoKL':'qSeparateOnly'),gold)))
       return rows
     }
     if(space>=10)rows.push(row(w,bg))
@@ -838,14 +843,14 @@ function toolRows(ui,w,space,leftPane=false){
     const p=tool.profile
     const reserved=leftPane?1:1+tool.displayedProgress.steps.length+(tool.confirming?1:0)+(tool.job?2:0)
     const room=space-reserved
-    const controls=6+Number(!!p?.rco)+Number(!!tool.checkpoint && !tool.job)
+    const controls=tool.quantRows.length
     if(tool.downloadStatus)rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
     const bpw=tool.refining?tool.repair?.bpw:tool.job && tool.jobBpw!=null?tool.jobBpw:p?.bpw
-    const target=bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : 'llama.cpp b12977'
+    const target=tool.qwenNvfp4?'W4A4 · PLE FP8 · BF16':bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : tool.sourceInfo?.architecture || 'llama.cpp b12977'
     const filename=(tool.job && tool.jobOutput || tool.outputName())+'.gguf'
     if(room>controls+rows.length){
       const source=tool.source?.folder==='models'?ui.stats.modelLabel:tool.source?.name
-      banner(tool.refining?'GGUF   /   ARA BF16':p?.rco?'GGUF   /   GSQ & RCO inspired':'GGUF   /   llama.cpp',
+      banner(tool.qwenNvfp4?'NVFP4   /   Safetensors + GGUF':tool.refining?(tool.repair?.portable?'GGUF   /   BF16':'GGUF   /   ARA BF16'):p?.rco?'GGUF   /   GSQ & RCO inspired':tool.sourceInfo?.portable?'GGUF':'GGUF   /   llama.cpp',
         tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):trim(source || '—',Math.min(26,w-36)))
     }
     if(tool.checkpoint && !tool.job){
@@ -856,7 +861,7 @@ function toolRows(ui,w,space,leftPane=false){
     if(tool.refining){
       const list=tool.refinable, selected=tool.repair
       const prefix=(list.findIndex(f=>f.id===selected?.id)+1)+'/'+list.length+'  '
-      line(0,t('modelSource'),selected?prefix+'‹ '+fileTail(selected.folder,w-(w>88?46:38))+' ›':t('qRefineMissing'),blue)
+      line(0,t('modelSource'),selected?prefix+'‹ '+fileTail(selected.folder,w-(w>88?46:38))+' ›':tool.refineMissing,blue)
     }else line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
     line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
     if(p?.rco){
@@ -882,24 +887,29 @@ function toolRows(ui,w,space,leftPane=false){
       if(m && [m.kl,m.top1,m.nmse].every(Number.isFinite))
         rows.push(inset(w,panel,sub(t('qRefineLast')+'   '),title('KL '+m.kl.toFixed(5)+'   Top-1 '+m.top1.toFixed(2)+'%   NMSE '+m.nmse.toFixed(5),violet)))
       line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.repair?filename:'—',tool.editing?gold:ink)
-      line(4,'GGUF',tool.repair?t('qRefineStart')+'   →   '+p.sub:t('qRefineMissing'),tool.repair?mint:faint)
+      line(4,'GGUF',tool.repair?t('qRefineStart')+'   →   '+p.sub:tool.refineMissing,tool.repair?mint:faint)
       if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineSafe'))))
-      if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineInfo'))))
+      if(room>rows.length)rows.push(inset(w,bg,sub(t(tool.repair?.hereticArchive?'qHereticArchive':tool.repair?.portable?'qPortableInfo':'qRefineInfo'))))
       if(leftPane && space-rows.length>=3)rows.push(...logRows(ui,w,space-rows.length,true))
       else if(tool.progress?.config.quality?.startsWith('refine') && space-rows.length>=3)
         rows.push(...quantLogRows(ui,w,space-rows.length))
       return rows
     }
-    line(2,t('qFilename'),tool.editing?tool.draft+'▏':filename,tool.editing?gold:ink)
-    line(3,t('qRecords'),t(tool.repair?'qRebuild':'qMeasure')+'  ›'+(w>=84?'   ·   411 matrices':''),violet)
-    line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
-    line(5,t('qManual'),p?.bpwRange?p.bpwRange.map(formatBpw).join(' – ')+' bpw':t('qBpwFixed'),p?.bpwRange?gold:faint)
+    line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.qwenNvfp4?tool.outputName():filename,tool.editing?gold:ink)
+    if(tool.qwenNvfp4){
+      line(4,'NVFP4',t('qDual')+'   →   NVFP4',mint)
+    }else{
+      const layers=tool.sourceInfo?.layers
+      line(3,t('qRecords'),t(tool.repair?'qRebuild':'qMeasure')+'  ›'+(w>=84 && layers?'   ·   '+t('layerCount',layers):''),violet)
+      line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
+      line(5,t('qManual'),p?.bpwRange?p.bpwRange.map(formatBpw).join(' – ')+' bpw':t('qBpwFixed'),p?.bpwRange?gold:faint)
+    }
     const directory='quantization\\'+(p?.sub||'—')+'\\'
     if(rows.length<room)rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
     if(rows.length<room && (tool.job || tool.detail))rows.push(inset(w,bg,title(tool.detail,blue)))
     if(rows.length<room){
       const tokens={balanced:'2,048,000',high:'4,096,000'}[tool.quality]
-      const hint=tool.repair?t('qRepairHint'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
+      const hint=tool.qwenNvfp4?t('qDualHint'):tool.repair?.hereticArchive?t('qHereticArchive'):tool.repair?t('qRepairHint'):tool.sourceInfo?.portable?t('qPortableInfo'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
         tokens?t('qMix')+' '+tokens+' tokens':tool.quality==='high_plus'?t('qPlusSource'):t('qCal')
       rows.push(inset(w,bg,sub(hint)))
     }
@@ -910,7 +920,7 @@ function toolRows(ui,w,space,leftPane=false){
     const suffix=online && !status.legacy && !status.other?'    ·    '+t(status.busy?'toolWorking':status.loaded?'chatLoaded':'chatEmpty'):''
     rows.push(inset(w,bg,title('●  '+t(state)+suffix,online&&!status.other&&!status.legacy?mint:gold)))
     const file=tool.file
-    const warning=file || tool.files.find(f=>f.id===status.gguf) || tool.files.find(f=>f.loops>=2)
+    const warning=file || tool.servable.find(f=>f.id===status.gguf) || tool.servable.find(f=>f.loops>=2)
     if(warning?.loops>=2)rows.push(inset(w,raised,title(t('qLoops',warning.loops),gold),sub('  '+warning.name)))
     line(0,t('chatModel'),'‹ '+(file?file.profile+'  ·  '+file.name:tool.fileId?t('qMissing'):t('chatPick'))+' ›',blue)
     line(1,'ON',t('chatStart'),online?faint:mint)

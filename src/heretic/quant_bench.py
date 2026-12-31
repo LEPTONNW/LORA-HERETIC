@@ -225,7 +225,8 @@ def _storage(job, n, width, device, dtype, safe, *, lanes=2):
             print(f"Bench · VRAM · {need/GIB:.2f} GiB", flush=True)
             yield states
             return
-    if host_room(percent) >= need + GIB:
+    from .bf16_cache import prioritize
+    if prioritize(need + GIB, lambda: host_room(percent)) >= need + GIB:
         states = try_buffer(lambda: torch.empty(shape, dtype=dtype))
         if states is not None:
             print(f"Bench · RAM · {need/GIB:.2f} GiB", flush=True)
@@ -458,6 +459,7 @@ def _score(path, label, job, device, safe):
     layout = Layout(sets)
     head = d.pre + "embed_tokens.weight"
     w = _Weights(path, device)
+    w.safe = safe
     print(f"Bench · {label} · 전체 프롬프트 · 선정 128,000 + 보고 128,000 · 장문 15,000 · BFCL", flush=True)
     with _storage(job, len(layout.ids), config.hidden_size, device, d.bf, safe) as states:
         _embed(w, states, layout.ids, head, device)

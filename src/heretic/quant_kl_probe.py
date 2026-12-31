@@ -138,6 +138,7 @@ def _score(reader, job, layout, plans, load, commit, device, safe):
         raise ValueError("KL screening can only change decoder matrices")
     first = min((layers[key] for key in changed), default=len(paths))
     w = _Reader(reader, device)
+    w.base.safe = safe
     head = d.pre+"embed_tokens.weight"
     width = config.hidden_size
     pos = torch.arange(bench.data.LIMIT, device=device).unsqueeze(0)

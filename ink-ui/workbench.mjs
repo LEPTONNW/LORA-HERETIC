@@ -150,7 +150,7 @@ export class Workbench {
   get checkpoints(){return this.ui.stats.quantResume || []}
   get checkpoint(){return this.checkpoints[this.resumeIndex] || this.checkpoints[0]}
   get quantRows(){
-    const rows=this.refining?[0,1,2,4]:[0,1,2,3,4,5]
+    const rows=this.refining || this.qwenNvfp4?[0,1,2,4]:[0,1,2,3,4,5]
     if(this.profile?.rco)rows.splice(2,0,this.qualityRow)
     if(this.checkpoint && !this.job)rows.unshift(7)
     return rows
@@ -172,8 +172,9 @@ export class Workbench {
     if(this.job && this.progress)return this.progress
     const card=this.qIndex===7?this.checkpoint:null
     if(!card && this.progress && this.progressKey===this.selectionKey())return this.progress
-    const profile=card?this.formats.find(p=>p.profile===card.profile):this.profile
-    const config={quality:card?.quality??this.quality,mixed:!!profile?.rco,
+    const profile=card?this.ui.stats.formats?.find(p=>p.profile===card.profile):this.profile
+    const info=card?this.ui.stats.sources?.find(s=>s.folder===card.source):this.sourceInfo
+    const config={quality:card?.quality??this.quality,mixed:!!profile?.rco,portable:!!info?.portable,layers:info?.layers,
       repair:card?!!card.replace:!!this.repair,measure:card?card.profile==='GSQ':this.qIndex===3 && !this.repair}
     const preview=new QuantProgress(config,card)
     if(card)preview.status='paused'
@@ -185,24 +186,38 @@ export class Workbench {
     return this.downloads.size?this.ui.t('qDownloading')+'  ·  '+[...this.downloads].join(' + '):''
   }
   get refining(){return !!refineSteps[this.quality]}
+  get refineMissing(){return this.ui.t(this.ui.stats.sources?.some(s=>s.portable)?'qPortableMissing':'qRefineMissing')}
   get refineHint(){
     const steps=refineSteps[this.quality]
+    if(this.repair?.portable)return steps+' · '+this.ui.t('qPortableRefine')
     return this.ui.t('qRefineHint').replace('{steps}',steps)
       .replace('{tokens}',(steps*512000).toLocaleString('en-US'))
   }
   get refinable(){
-    return this.files.filter(f=>f.folder && f.receipt && f.source?.split('/')[0]==='output' &&
+    return this.files.filter(f=>f.folder && f.receipt && (f.portable || f.source?.split('/')[0]==='output') &&
       this.formats.some(p=>p.rco && p.profile===f.profile) &&
       this.ui.stats.sources?.some(s=>s.folder===f.source))
   }
   get sources(){
     return this.refining?this.refinable:[...(this.ui.stats.sources || []),...this.files.filter(f=>f.folder)]
   }
+  get sourceInfo(){
+    const path=this.files.find(f=>f.folder===this.sourcePath)?.source || this.sourcePath
+    return this.ui.stats.sources?.find(s=>s.folder===path)
+  }
+  get qwenNvfp4(){return this.format==='NVFP4' && !!this.sourceInfo?.qwenNvfp4}
   get formats(){return this.ui.stats.formats || []}
   get files(){return this.ui.stats.ggufs || []}
+  // Restore-only GGUFs remain valid quantization and repair inputs.
+  get servable(){return this.files.filter(f=>!f.hereticArchive)}
   get source(){return this.sources.find(s=>s.folder===this.sourcePath)}
   get profile(){return this.formats.find(s=>s.profile===this.format)}
-  get file(){return this.files.find(s=>s.id===this.fileId)}
+  get file(){return this.servable.find(s=>s.id===this.fileId)}
+  estimatedGiB(bpw){
+    const data=this.sourceInfo?.portable || this.source?.portable ? this.sourceInfo : this.profile
+    if(!Number.isFinite(data?.gibPerBpw) || !Number.isFinite(bpw))return null
+    return bpw*data.gibPerBpw+(data.fixedGiB||0)
+  }
   get repair(){return this.source?.id ? this.source : null}
   get name(){
     return this.filename || (this.repair ?
@@ -217,6 +232,7 @@ export class Workbench {
   }
   outputName(bpw=null){
     if(!this.name)return ''
+    if(this.qwenNvfp4)return Array.from(this.name.replace(/-NVFP4$/i,'')).slice(0,122).join('')+'-NVFP4'
     if(this.refining){
       const stem=this.filename || baseName(this.repair?.name||'').slice(0,105)+'-'+this.repair?.id.slice(0,8)
       const suffix='-'+qualitySuffix[this.quality]
@@ -238,6 +254,12 @@ export class Workbench {
   get blocked(){return this.job || this.ui.worker || this.ui.observer || this.server.busy || this.server.loaded}
   sync(){
     if (!this.sourcePath && this.sources.length) this.sourcePath=this.sources[0].folder
+    // Default only on entering this source. The status poll must not undo a user's choice.
+    if(this.sourcePath!==this.lastSourcePath){
+      this.lastSourcePath=this.sourcePath
+      if(this.sourceInfo?.qwenNvfp4 && !this.repair && !this.job && !this.refining)this.format='NVFP4'
+    }
+    if((this.qwenNvfp4 || this.sourceInfo?.portable) && !this.quantRows.includes(this.qIndex))this.qIndex=4
   }
   start(){
     this.refresh()
@@ -320,13 +342,17 @@ export class Workbench {
   confirmRepair(file,targetBpw=null,fresh=false,percent=null){
     if(this.job || this.preparing || !file?.receipt)return
     if(this.refining){
-      if(!this.refinable.some(f=>f.id===file.id)){this.ui.notice=this.ui.t('qRefineMissing');return}
+      if(!this.refinable.some(f=>f.id===file.id)){this.ui.notice=this.refineMissing;return}
       if(this.sourcePath!==file.folder)this.filename=''
       this.sourcePath=file.folder
       this.format=file.profile
       this.ui.setTab(4)
       this.qIndex=4
-      this.exportPrompt={ara:{...file,key:this.selectionKey(),output:this.outputName()},proceed:true}
+      const approval={...file,key:this.selectionKey(),output:this.outputName()}
+      if(file.portable && this.sourceInfo?.ara===false){
+        this.approval={...approval,protectAra:false}
+        this.confirming='refine'
+      }else this.exportPrompt={ara:approval,proceed:true}
       this.ui.dirty=true
       return
     }
@@ -340,7 +366,7 @@ export class Workbench {
       return
     }
     this.approval={...file,fresh,percent,quality:this.quality,targetBpw,output:this.outputName(targetBpw),
-      separateOnly:file.quality_mode!==this.quality}
+      separateOnly:file.quality_mode!==this.quality || !!file.noKL}
     this.confirming='repair'
   }
   async startRefine(file){
@@ -363,7 +389,8 @@ export class Workbench {
   }
   async quant(measure,approved=null,targetBpw=approved?.targetBpw ?? null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null,confirmed=false){
     if(this.preparing || this.job || this.exportPrompt)return
-    if(this.refining){this.ui.notice=this.ui.t('qRefineMissing');return}
+    if(this.qwenNvfp4 && (measure || approved || targetBpw!=null || fresh || percent!=null))return
+    if(this.refining){this.ui.notice=this.refineMissing;return}
     const source=this.source, selection=this.selectionKey()
     const plus=!measure && this.quality==='high_plus'
     if(plus && percent==null && !approved && !this.repair && source){
@@ -394,7 +421,7 @@ export class Workbench {
       ui.notice=ui.t('qMissing');ui.dirty=true;return
     }
     const profile=measure?'GSQ':this.profile.profile
-    const separate=!!approved && (approved.mode==='separate' || this.repair.quality_mode!==this.quality)
+    const separate=!!approved && (approved.mode==='separate' || this.repair.quality_mode!==this.quality || !!this.repair.noKL)
     const args=approved?[separate?'--save-separate':'--replace-approved',approved.id,approved.receipt,approved.output]:
       [this.source.folder,profile,output]
     if(targetBpw!=null)args.unshift('--bpw',formatBpw(targetBpw))
@@ -431,12 +458,13 @@ export class Workbench {
   runQuant(args,profile,approved,targetBpw,separate,card=null){
     const ui=this.ui
     const scan=profile==='GSQ' && !approved ? {
-      key:this.selectionKey(),quality:this.quality,format:this.format,mixed:!!this.profile?.rco,
+      key:this.selectionKey(),quality:this.quality,format:this.format,mixed:!!this.profile?.rco,portable:!!this.sourceInfo?.portable,
       output:this.outputName(),proceed:false
     } : null
     const job=this.job=this.launchQuant(args)
     this.ui.telemetry.resetJob()
     this.progress=new QuantProgress({quality:this.quality,mixed:!!this.profile?.rco,
+      layers:this.sourceInfo?.layers,portable:!!this.sourceInfo?.portable,
       measure:profile==='GSQ',repair:!!approved},card)
     this.progress.status='running'
     this.progressKey=this.selectionKey()
@@ -615,8 +643,8 @@ export class Workbench {
     }
     if(ui.tab===4 && this.job && value.toLowerCase()==='c'){this.confirming='cancel';return true}
     if(ui.tab===5 && value.toLowerCase()==='r' && !key.ctrl && !key.meta){
-      const target=this.file || this.files.find(f=>f.id===this.server.gguf) ||
-        this.files.find(f=>f.loops>=2)
+      const target=this.file || this.servable.find(f=>f.id===this.server.gguf) ||
+        this.servable.find(f=>f.loops>=2)
       if(target?.loops>=2)this.confirmRepair(target)
       return true
     }
@@ -647,7 +675,7 @@ export class Workbench {
               this.refinable.find(f=>f.profile===this.format) || this.refinable[0]
             this.sourcePath=f?.folder || ''
             if(f)this.format=f.profile
-            else ui.notice=ui.t('qRefineMissing')
+            else ui.notice=this.refineMissing
             this.filename=''
           }else if(!this.source)this.sync()
           this.detail=this.jobStatus=''
@@ -656,6 +684,7 @@ export class Workbench {
       }
       if(i===0 && this.sources.length){
         this.sourcePath=this.sources[next(this.sources,this.sources.indexOf(this.source),delta)].folder
+        this.sync()
         if(this.repair)this.format=this.repair.profile
         this.filename=''
         this.detail=this.jobStatus=''
@@ -677,13 +706,13 @@ export class Workbench {
         this.confirming='measure'
       }
       if(i===4 && key.return){
-        if(this.refining && !this.repair){ui.notice=ui.t('qRefineMissing');return true}
+        if(this.refining && !this.repair){ui.notice=this.refineMissing;return true}
         if(this.repair)this.confirmRepair(this.repair)
         else this.quant(false)
       }
     }else{
       if(i===0){
-        const ids=['',...this.files.map(x=>x.id)]
+        const ids=['',...this.servable.map(x=>x.id)]
         this.fileId=ids[next(ids,ids.indexOf(this.fileId),delta)]
       }else if(key.return && !this.pending){
         if(i===1)this.web('start')

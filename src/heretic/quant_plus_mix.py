@@ -244,7 +244,7 @@ def _chat_rows(order):
     return rows
 
 
-def joint_mix(folder, cache, tokenizer_id, windows, label, *, records=None, raw_seen=None):
+def joint_mix(folder, cache, tokenizer_id, windows, label, *, records=None, raw_seen=None, raw_only=False):
     """Read the shared raw pool without mutating any of the source files."""
     ids, tok, order, _, origin, topics, counts = collect_mix(
         folder, cache, tokenizer_id, windows, label, unique_refine=True, records=records)
@@ -253,7 +253,7 @@ def joint_mix(folder, cache, tokenizer_id, windows, label, *, records=None, raw_
         raw_seen.update(hashlib.sha256(row).digest() for row in ids)
     pos = np.tile(np.arange(LENGTH, dtype="<i4"), (windows, 1))
     seg = np.zeros_like(pos)
-    chats = _chat_rows(order)
+    chats = [] if raw_only else _chat_rows(order)
     for i in chats:
         topic = "code" if order[i] in sources.CODE else order[i]
         ids[i], pos[i], seg[i] = cal._chat_window(tok, topic, ids[i])
@@ -270,6 +270,8 @@ def joint_mix(folder, cache, tokenizer_id, windows, label, *, records=None, raw_
                 stack_tokens=topics["code"]*LENGTH, local_tokens=0,
                 chat_windows=chats, chat_length=cal.CHAT_LENGTH, chat_prefix=cal.CHAT_PREFIX,
                 chat_positions=cal.chat_positions(), chat_task="source continuation")
+    if raw_only:
+        info.update(chat_length=0, chat_prefix="", chat_positions=[], chat_task=None)
     return (ids, pos, seg), info
 
 

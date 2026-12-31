@@ -478,6 +478,15 @@ class ModelKL:
         for local, key in d.paths(i).items():
             shape = d.hdr[key]["shape"]
             if teacher or len(shape) != 2:
+                if teacher and len(shape) == 2 and not self.safe:
+                    from .quant_bf16 import cached_matrix
+                    mapped = getattr(self.reader, "mapped", None)
+                    source = self.reader if mapped is not None else d
+                    value = cached_matrix(getattr(source, "store", None), key, self.device,
+                                          upload=upload, mapped=mapped)
+                    if value is not None:
+                        state[local] = value
+                        continue
                 if teacher and hasattr(self.reader, "mapped"):
                     value = self.reader.mapped(key)
                     state[local] = upload(value) if upload else value.to(self.device)

@@ -329,9 +329,12 @@ def _layer(reader, cfg, i, pos, seg, layout, device, parts, teacher, *,
     for name, key in d.paths(i).items():
         if name in NAMES.values():
             if teacher:
-                value = reader.store.entries[key].load(torch.device("cpu"), d.bf, None)
-                if upload:
-                    value = upload(value)
+                from .quant_bf16 import cached_matrix
+                value = cached_matrix(reader.store, key, dest, upload=upload, safe=parts > 1)
+                if value is None:
+                    value = reader.store.entries[key].load(torch.device("cpu"), d.bf, None)
+                    if upload:
+                        value = upload(value)
             else:
                 value = None
                 if dest.type == "cuda":

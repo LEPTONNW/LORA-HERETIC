@@ -29,10 +29,13 @@ class Transfers:
         self.count = lanes
         self.streams = []
         self.pool = None
+        self.decoder = None
         self.tile = tile
 
     def __enter__(self):
         if self.device.type == "cuda":
+            from .bf16_codec import DecodePipeline
+            self.decoder = DecodePipeline()
             self.main = torch.cuda.current_stream(self.device)
             self.streams = [torch.cuda.Stream(device=self.device) for _ in range(self.count)]
             self.copy = torch.cuda.Stream(device=self.device)
@@ -49,6 +52,7 @@ class Transfers:
             for stream in self.streams:
                 stream.synchronize()
             self.slots.clear()
+            self.decoder = None
 
     def upload(self, host):
         if host.device.type != "cpu":
@@ -69,6 +73,33 @@ class Transfers:
             target[start:start+len(fragment)].copy_(pinned, non_blocking=True)
             self.busy[slot] = self.copy.record_event()
         return dst
+
+    def upload_packed(self, item):
+        """Reuse the existing two pinned slots on the lookahead copy stream."""
+        from .bf16_codec import restore_into
+
+        result = torch.empty(item.shape, device=self.device, dtype=torch.bfloat16)
+        flat = result.view(-1)
+        for offset, part in item.chunks():
+            dst = flat[offset:offset + part.numel()]
+            if self.pool is None or part.nbytes > self.tile:
+                restore_into(part, dst)
+                continue
+            slot = self.index
+            self.index ^= 1
+            if self.busy[slot] is not None:
+                self.busy[slot].synchronize()
+            pinned = self.slots[slot][:part.nbytes]
+            pinned.copy_(part.data)
+            try:
+                if self.decoder is None:
+                    restore_into(part, dst, staged=pinned)
+                else:
+                    restore_into(part, dst, staged=pinned, pipeline=self.decoder)
+            finally:
+                # Even on a failed decode a DMA may still reference the slot.
+                self.busy[slot] = self.copy.record_event()
+        return result
 
     @torch.no_grad()
     def _fetch(self, load, i):
@@ -128,6 +159,8 @@ def recoverable(exc):
 
 def release(model):
     import gc
+    from .bf16_cache import release as release_weights
+    release_weights()
     model.safe = True
     gc.collect()
     if model.device.type == "cuda":

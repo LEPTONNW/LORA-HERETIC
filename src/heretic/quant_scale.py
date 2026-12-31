@@ -243,11 +243,14 @@ def train_step(model, indices, teacher, params, rows, *, refine_step=None, accum
                   model.training[0].shape[1] * torch.empty((), dtype=model.dtype).element_size())
     reserve = sum(p.numel()*p.element_size() for layer in params.values() for p in layer.values())
     percent = 85 if model.safe else 90
-    host = max(0, host_room(percent) - 2*reserve - GIB)
     # Allow both vocabulary distributions, two prefetched layers and backward
     # scratch to coexist with the history. Never raise the allocator limit.
     workspace = 16*GIB + 2*reserve
     gpu = max(0, device_room(model.device, percent)-workspace) if model.device.type == "cuda" else 0
+    from .bf16_cache import prioritize
+    windows = min(16, len(indices)) if refine_step is not None else len(indices)
+    demand = max(0, windows*per_window-gpu) + 2*reserve + GIB
+    host = max(0, prioritize(demand, lambda: host_room(percent)) - 2*reserve - GIB)
     available = gpu + host
     spill = getattr(model, "spill_file", None)
     aligned = getattr(model, "prompt_mix", False)

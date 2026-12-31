@@ -8,7 +8,17 @@ export function layerAt(motion,now){
 }
 
 // Track work units. A layer, candidate, or optimizer step is not a time estimate.
-function stages({mixed,measure,quality,repair,second,scale}){
+function stages({mixed,measure,quality,repair,second,scale,portable}){
+  if(portable){
+    if(quality?.startsWith('refine'))return ['Cal','Verify','Refine','Save']
+    const steps=mixed || measure?['Cal','Scan']:repair?['Cal']:['Prep']
+    if((mixed || measure) && quality!=='fast')steps.push('Second')
+    if(measure)return steps
+    steps.push('Alloc','Encode','Verify')
+    if(quality==='high' || quality==='high_plus')steps.push('Kl')
+    if(mixed && quality!=='fast')steps.push('Joint','Scale')
+    return [...steps,'Save']
+  }
   if(quality?.startsWith('refine'))return ['Prep','Refine','Verify','Save']
   if(!mixed && !measure && !repair)return ['Prep','Encode','Verify','Save']
   const steps=['Cal','Scan',repair?'Repair':'Alloc']
@@ -76,8 +86,13 @@ export class QuantProgress {
       this.units({joint:'Joint',KL:'Kl','scale KL':'Scale'}[m[1]],+m[2],+m[3])
     }else if((m=s.match(/^GSQ\+ (\d+) · Lion (\d+)/))){
       const n=+m[1], step=+m[2], steps=saved?.lionSteps
-      this.move('Joint',(n-1+(steps?step/steps:0))/60,n+'/60 · '+step)
-    }else if(s.startsWith('KL'))this.move('Kl')
+      const layers=this.config.layers || 60
+      this.move('Joint',(n-1+(steps?step/steps:0))/layers,n+'/'+layers+' · '+step)
+    }else if(this.config.portable && s==='GSQ activation capture')this.move('Cal')
+    else if(this.config.portable && s==='allocation')this.move('Alloc',1)
+    else if(this.config.portable && s==='encode')this.move('Encode')
+    else if(this.config.portable && s==='verify')this.move('Verify')
+    else if(s.startsWith('KL'))this.move('Kl')
     else if(s==='joint')this.move('Joint')
     else if(s==='scale KL')this.move('Scale')
     else if(s==='GSQ · second pass')this.move('Second')
@@ -152,7 +167,9 @@ export class QuantProgress {
       if(!data || typeof data!=='object')return false
       onEvent?.(data)
       if(data.calibration || data.report || data.layer || data.checkpoint)return true
-      if(data.phase==='Save' && data.total>1)
+      if(data.phase==='Capture')this.units('Scan',data.done,data.total)
+      else if(data.phase==='KL')this.units('Kl',data.done,data.total)
+      else if(data.phase==='Save' && data.total>1)
         this.move('Save',data.done/data.total,data.done>data.total/2?'SHA-256':'GGUF')
       else if(['Scale','Refine'].includes(data.phase) && data.detail && data.total>0)
         this.move(data.phase,data.done/data.total,data.done+'/'+data.total+' · '+data.detail)
@@ -190,7 +207,9 @@ export class QuantProgress {
              (m=text.replaceAll(',','').match(/^Bench · (\S+) · logits (\d+)\/(\d+)/))){
       if(m[1]==='previous')return
       const logits=text.startsWith('Bench · ')
-      const fraction=logits ? (60+m[2]/m[3])/61 : +m[2]/(+m[3]+Number(text.includes('128k + 128k')))
+      if(!logits)this.benchLayers=+m[3]
+      const layers=this.benchLayers || this.config.layers || 60
+      const fraction=logits ? (layers+m[2]/m[3])/(layers+1) : +m[2]/(+m[3]+Number(text.includes('128k + 128k')))
       const count=logits?'logits '+Math.round(100*m[2]/m[3])+'%':m[2]+'/'+m[3]
       if(this.config.quality?.startsWith('refine')){
         if(m[1]==='baseline')this.move('Prep',fraction,count)

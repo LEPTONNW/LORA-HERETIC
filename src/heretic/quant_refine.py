@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from . import disk_guard
+from .bf16_cache import prioritize
 from .memory_tiers import try_buffer
 from .quant_block import NAMES
 from .quant_calibration import kl_schedule
@@ -262,7 +263,9 @@ def _iq_powers(model, indices, matrices, job, step):
             count = min(count, max(1, gpu_count))
             if not (isinstance(model.head, torch.Tensor) and model.head.is_cuda):
                 # CPU lookup holds the gathered and scaled BF16 embeddings briefly.
-                cpu_count = (host_room(85 if model.safe else 90)-GIB//2)//(length*model.cfg.hidden_size*4)
+                unit = length*model.cfg.hidden_size*4
+                room = prioritize(count*unit+GIB//2, lambda: host_room(85 if model.safe else 90))
+                cpu_count = (room-GIB//2)//unit
                 count = min(count, max(1, cpu_count))
         count = extent(model,indices[done:],count)
         print(f"Refine · IQ calibration · {done+1}-{done+count}/{len(indices)} windows", flush=True)
@@ -407,7 +410,7 @@ class _PagedWeights(_Weights):
 
 
 def _model(path, job, schedule):
-    reader_type = _PagedWeights if host_room() < 10*GIB else _Weights
+    reader_type = _PagedWeights if prioritize(10*GIB, host_room) < 10*GIB else _Weights
     reader = reader_type(path, torch.device("cpu"))
     model = ModelKL(reader, {}, job.kl_data, schedule["position_stride"],
                     schedule.get("chat_positions"), defer_teacher=True, adaptive=True)
@@ -535,7 +538,7 @@ def refine(job, prior, tmp, *, embedded=None):
             print(f"Refine · Lion ×{schedule['updates_per_step']}/step · initial LR {initial_lr:g} · "
                   f"IQ {tokens*epochs//total:,} tokens · "
                   f"up to {FULL_IQ_LAYERS} layers · top {100/FULL_IQ_FRACTION:g}% blocks", flush=True)
-    reference = {} if host_room() >= 10*GIB else None
+    reference = {} if prioritize(10*GIB, host_room) >= 10*GIB else None
     if "refine_initial" not in state:
         print("Refine · ARA BF16 · baseline", flush=True)
         if embedded is None:

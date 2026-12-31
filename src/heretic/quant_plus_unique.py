@@ -96,7 +96,8 @@ class PagedCalibration:
 
 class _Store:
     """Persist one immutable packed window per scheduled slot, in small transactions."""
-    def __init__(self, db, order, tok, raw_seen, prefix, seed):
+    def __init__(self, db, order, tok, raw_seen, prefix, seed, *, raw_only=False):
+        self.raw_only = raw_only
         self.db, self.order, self.tok, self.seed = db, order, tok, seed
         self.raw = raw_seen
         self.packed = {hashlib.sha256(row).digest() for row in prefix[0]}
@@ -118,7 +119,7 @@ class _Store:
                 "SELECT slot,label,raw,digest,chat,shard FROM windows WHERE slot<? ORDER BY slot",(len(order),)):
             if (label not in self.slots or not self.left(label) or slot != self.next_slot(label)
                     or raw in self.raw or digest in self.packed or len(raw)!=32 or len(digest)!=32
-                    or chat != self.done[label]%2):
+                    or chat != (0 if self.raw_only else self.done[label]%2)):
                 raise ValueError("Invalid cached GSQ+ slot or duplicate training window")
             self.done[label] += 1
             self.raw.add(raw)
@@ -146,7 +147,7 @@ class _Store:
             return False
         # The 16,384-window prefix has an even count in every language.
         # The format of any suffix slot is independent of the chosen percentage.
-        chat = self.done[label]%2
+        chat = 0 if self.raw_only else self.done[label]%2
         if chat:
             topic = "code" if label in sources.CODE else label
             ids = np.asarray(cal._chat_window(self.tok,topic,ids)[0],dtype="<i4")
@@ -261,11 +262,12 @@ def _other(client, store, source):
                              "Collected data retained for resume.")
 
 
-def prepare_unique(folder, cache, tokenizer_id, budget, job, *, validation_only=False):
+def prepare_unique(folder, cache, tokenizer_id, budget, job, *, validation_only=False, raw_only=False):
     total = budget.windows
     seed, raw = {}, set()
     prefix, info = mix.joint_mix(folder,cache,tokenizer_id,min(SEED_WINDOWS,total),
-                                 f"GSQ+ · {budget.percent}%",records=seed,raw_seen=raw)
+                                 f"GSQ+ · {budget.percent}%",records=seed,raw_seen=raw,
+                                 **({"raw_only":True} if raw_only else {}))
     path = None
     if total > SEED_WINDOWS:
         order = mix.schedule(total)
@@ -278,7 +280,7 @@ def prepare_unique(folder, cache, tokenizer_id, budget, job, *, validation_only=
         disk_guard.check(cache)
         print(f"GSQ+ · {budget.percent}% · required {total:,} distinct windows · checking cache",flush=True)
         with closing(sqlite3.connect(path)) as db:
-            store = _Store(db,order,tok,raw,prefix,seed)
+            store = _Store(db,order,tok,raw,prefix,seed, raw_only=raw_only)
             print(f"GSQ+ · {store.prefix+sum(store.done.values()):,}/{total:,} cached windows",flush=True)
             try:
                 if any(store.left(k) for k in store.slots):
@@ -298,7 +300,7 @@ def prepare_unique(folder, cache, tokenizer_id, budget, job, *, validation_only=
                     fineweb2_tokens=sum(counts[k] for k in sources.LANG)*LENGTH,
                     stack_tokens=topics["code"]*LENGTH)
         info["sha256"] = hashlib.sha256((info["seed_sha256"]+tail).encode()).hexdigest()
-        info["chat_window_count"] = sum(c//2 for c in counts.values())
+        info["chat_window_count"] = 0 if raw_only else sum(c//2 for c in counts.values())
         info.pop("chat_windows")
     info.update(recipe=UNIQUE_RECIPE,percent=budget.percent,tokens=budget.tokens,steps=budget.steps,
                 topic_windows=info["windows"], windows=total, cohort_windows=COHORT,

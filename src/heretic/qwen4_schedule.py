@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Bounded GPU scheduling for the unquantized Qwen4 decode path."""
+"""Bounded GPU scheduling for unquantized Qwen4 generation."""
 
 from contextlib import ExitStack
 from types import MethodType
@@ -73,8 +73,8 @@ class DecodePlan:
 class ProjectionGraphs:
     """A bounded, shared scratch window for repeated single-expert linear calls.
 
-    Replay reads only private buffers. A cache eviction can never leave a
-    pointer to freed weights in a graph. No token padding or GEMM shape change.
+    Replay reads only private buffers or fixed, leased staging slots. A cache
+    eviction cannot invalidate graph pointers. No token padding or GEMM changes.
     """
     width = 4
 
@@ -88,6 +88,14 @@ class ProjectionGraphs:
         self.graphs = {}
         self.pages_run = 0
         self.replays = 0
+        self.direct = {}
+        self.direct_pages = 0
+        self.direct_checked = set()
+        self._next_index = 0
+        self._index_slots = [
+            (torch.empty(rows * top_k, dtype=torch.long, pin_memory=True), torch.cuda.Event())
+            for _ in range(4)
+        ]
         bf = dict(device=device, dtype=torch.bfloat16)
         self.x = torch.zeros((rows, dim), **bf)
         self.scales = torch.zeros((rows, top_k), **bf)
@@ -109,9 +117,70 @@ class ProjectionGraphs:
                 self.graphs[count] = graph
         torch.cuda.current_stream(device).wait_stream(stream)
 
-    def _window(self, count, ranges):
+    def _window(self, count, ranges, pages=None):
         coords = self.coords.index_select(1, self.take[:self.width * count])
-        self.project(self.partials, self.x, coords, self.scales, self.pages, ranges, self.mid)
+        self.project(self.partials, self.x, coords, self.scales,
+                     self.pages if pages is None else pages, ranges, self.mid)
+
+    def bind_staging(self, stream, transfers):
+        """Capture only the dominant one-token case in aligned fixed slots.
+
+        Each window stays leased through its last projection on the main
+        stream. The transfer ring waits on that consumer before overwriting
+        a slot. Do not capture cache entries or per-call allocations.
+        """
+        windows = getattr(transfers, "device_windows", None)
+        if (windows is None or windows.shape[1] < self.width or 1 not in self.graphs
+                or windows.shape[2] != self.pages[0].numel()):
+            return
+        stream.wait_stream(transfers.stream)
+        ranges = [v for i in range(self.width) for v in (i, 1)]
+        try:
+            with torch.cuda.stream(stream):
+                for slot in windows:
+                    for start in range(0, len(slot) - self.width + 1, self.width):
+                        pages = list(slot[start:start + self.width].unbind())
+                        graph = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(graph, stream=stream):
+                            self._window(1, ranges, pages)
+                        # Keep the views alive along with their captured addresses.
+                        self.direct[tuple(p.data_ptr() for p in pages)] = (graph, pages)
+        finally:
+            transfers.stream.wait_stream(stream)
+            torch.cuda.current_stream(stream.device).wait_stream(stream)
+
+    def _indices(self, positions):
+        # A host slot cannot be mutated until all of its previous H2D reads
+        # complete. If the ring is busy, let PyTorch lease a fresh pinned row.
+        host, done = self._index_slots[self._next_index]
+        if not done.query():
+            return torch.tensor(positions, dtype=torch.long, pin_memory=True), None
+        self._next_index = (self._next_index + 1) % len(self._index_slots)
+        host.numpy()[:len(positions)] = positions
+        return host, done
+
+    def _replay(self, length, group):
+        if self.direct and length == 1:
+            key = tuple(p.data_ptr() for p in group)
+            bound = self.direct.get(key)
+            if bound is not None:
+                bound[0].replay()
+                if key not in self.direct_checked:
+                    # Check the actual device pages once per bound address.
+                    # Keep the original copy-based result on any discrepancy.
+                    candidate = self.partials[:self.width].clone()
+                    torch.cat(group, out=self.flat)
+                    self.graphs[1].replay()
+                    if torch.equal(candidate.view(torch.int16),
+                                   self.partials[:self.width].view(torch.int16)):
+                        self.direct_checked.add(key)
+                    else:
+                        self.direct.pop(key)
+                    return
+                self.direct_pages += self.width
+                return
+        torch.cat(group, out=self.flat)
+        self.graphs[length].replay()
 
     @torch.inference_mode()
     def run(self, parts, x, coords, weights, pages, ranges, mid):
@@ -143,17 +212,20 @@ class ProjectionGraphs:
             self.x.copy_(x)
             self.scales.copy_(weights)
             self.coords.copy_(coords)
-            indices = torch.tensor(positions, dtype=torch.long, device="cpu", pin_memory=True)
+            indices, done = self._indices(positions)
             cursor = 0
-            for length, group in ready:
-                n = length * self.width
-                self.take[:n].copy_(indices[cursor:cursor+n], non_blocking=True)
-                cursor += n
-                torch.cat(group, out=self.flat)
-                self.graphs[length].replay()
-                parts.index_copy_(0, self.take[:n], self.partials[:n])
-                self.pages_run += self.width
-                self.replays += 1
+            try:
+                for length, group in ready:
+                    n = length * self.width
+                    self.take[:n].copy_(indices[cursor:cursor+n], non_blocking=True)
+                    cursor += n
+                    self._replay(length, group)
+                    parts.index_copy_(0, self.take[:n], self.partials[:n])
+                    self.pages_run += self.width
+                    self.replays += 1
+            finally:
+                if done is not None:
+                    done.record(torch.cuda.current_stream(x.device))
         if tail:
             self.project(parts, x, coords, weights, tail, offsets, mid)
 
@@ -218,6 +290,9 @@ class GpuSchedule:
         self.hits = self.misses = self.shared = 0
         self.disabled = False
         self.pairs = self.reused = 0
+        self.prefill_pairs = self.prefill_reused = 0
+        self.prefill_checked = set()
+        self.prefill_disabled = False
         self.hot = None
         self.cold = None
         self.peer = None
@@ -243,6 +318,11 @@ class GpuSchedule:
                 self.peer = DecodePlan(device, count, rows, top_k, self.side)
             except (MemoryError, RuntimeError) as exc:
                 print(f"* Qwen4 second route plan unavailable · one batch ({exc})")
+            try:
+                self.cold.bind_staging(self.side, layer.pool.transfers)
+            except (MemoryError, RuntimeError) as exc:
+                self.cold.direct.clear()
+                print(f"* Qwen4 direct staging graph unavailable · private buffer ({exc})")
 
     def report(self):
         if self.disabled:
@@ -250,17 +330,97 @@ class GpuSchedule:
         routes = self.plan.replays + (self.peer.replays if self.peer else 0)
         return (f"GPU-first {self.hits} · streamed {self.misses} · shared {self.shared} · "
                 f"paired layers {self.pairs} · H2D saved {self.reused} pages · "
+                f"prefill pairs {self.prefill_pairs} · shared pages {self.prefill_reused} · "
+                f"direct graph pages {self.cold.direct_pages if self.cold else 0} · "
                 f"graph {routes} · graphed experts {self.hot.pages_run if self.hot else 0}"
                 f"/{self.cold.pages_run if self.cold else 0} (side/main) "
                 f"· ordered sums {self.ordered.replays if self.ordered else 0} "
                 f"· route waits {self.metadata_waits}/{self.metadata_calls} "
                 f"· checked {len(self.checked)}")
 
+    def _paired_prefill(self, layer):
+        pipeline = layer.pool.pipeline
+        return (self.peer is not None and pipeline is not None and pipeline.paired
+                and not pipeline.decoding)
+
+    def can_prefill(self, layer, x):
+        return (self._paired_prefill(layer) and not self.prefill_disabled
+                and not self.disabled and not layer.pool.reference_mode
+                and layer.pool.dispatch is not None and layer.local is None
+                and x.is_cuda and x.dtype == torch.bfloat16 and not torch.is_grad_enabled())
+
     def can_run(self, layer, x):
         return (not self.disabled and not torch.is_grad_enabled() and x.is_cuda
                 and x.dtype == torch.bfloat16 and not layer.pool.cache.safe_mode
                 and layer.local is None and 0 < x.shape[0] <= 32
+                and not self._paired_prefill(layer)
                 and layer.num_experts == self.plan.mask.numel())
+
+    def prefill(self, layer, x, ids, weights, output):
+        # Rendezvous at the original experts call, regardless of the two
+        # prompt lengths. Shared expert, gate and KV states remain independent.
+        result = layer.pool.pipeline.exchange(
+            ("prefill", layer.cache_index), (x, ids, weights, output),
+            lambda a, b: self._prefill_pair(layer, a, b),
+        )
+        if result is None:
+            from .qwen4_pipeline import PipelineMismatch
+
+            raise PipelineMismatch("Qwen4 prefill peer ended before the expert exchange")
+        return result
+
+    def _prefill_pair(self, layer, a, b):
+        """Stage each distinct expert once. Preserve each lane's ATen calls."""
+        pool = layer.pool
+        lanes = a, b
+        routes = [layer._routes(ids, x.device) for x, ids, _, _ in lanes]
+        # A sorted union makes each lane's offsets contiguous even when an
+        # expert belongs only to the other lane. No concatenation of tokens.
+        union = np.flatnonzero((routes[0][0] > 0) | (routes[1][0] > 0)).tolist()
+        ends = []
+        for counts, _ in routes:
+            active = np.flatnonzero(counts)
+            if active.size:
+                layer._rank(active)
+            pool.active += len(active)
+            pool.possible += layer.num_experts
+            ends.append([0, *counts[union].cumsum().tolist()])
+        # Do not repurpose a page that is still needed by the other lane.
+        protected = {i for i in union if layer.pages[i] in pool.cache.gpu}
+        cursor = 0
+        with ExitStack() as stack:
+            windows = layer._fetch(union, {}, stack, protected) if union else ()
+            for pages in windows:
+                for lane, (x, _, weights, output) in enumerate(lanes):
+                    offsets = ends[lane]
+                    selected = []
+                    spans = [offsets[cursor]]
+                    for i, page in enumerate(pages, cursor):
+                        if offsets[i+1] != offsets[i]:
+                            selected.append(page)
+                            spans.append(offsets[i+1])
+                    if selected:
+                        pool.dispatch(output, x, routes[lane][1], weights, selected,
+                                      spans, layer.shapes[1][2])
+                        pool.native_pages += len(selected)
+                cursor += len(pages)
+        if cursor != len(union):
+            raise RuntimeError("Incomplete Qwen4 prefill expert window")
+        self.prefill_pairs += 1
+        self.prefill_reused += np.count_nonzero((routes[0][0] > 0) & (routes[1][0] > 0))
+        if layer.cache_index not in self.prefill_checked:
+            pool.checking = True
+            try:
+                reference = tuple(layer.forward(x, ids, weights) for x, ids, weights, _ in lanes)
+            finally:
+                pool.checking = False
+            if any(not torch.equal(ref.view(torch.int16), lane[3].view(torch.int16))
+                   for ref, lane in zip(reference, lanes)):
+                self.prefill_disabled = True
+                print(f"* Qwen4 prefill mismatch at layer {layer.cache_index} · serial prefill")
+                return reference
+            self.prefill_checked.add(layer.cache_index)
+        return a[3], b[3]
 
     def start_route(self, layer, ids):
         # Issue the first lane's tiny D2H before handing over to its peer.

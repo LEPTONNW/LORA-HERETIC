@@ -26,6 +26,8 @@ def _error(sums):
 
 
 class _Weights:
+    safe = False
+
     def __init__(self, path, device, *, writable=False):
         import dense31 as d
         from native31 import library
@@ -83,8 +85,24 @@ class _Weights:
         if student_only and measure:
             raise ValueError("Measuring weights requires the source tensor")
         cmp = torch.empty(count, device=self.device, dtype=torch.bfloat16)
-        ref = None if student_only else torch.empty_like(cmp)
-        with (nullcontext() if student_only else entry.reader()) as f:
+        ref = None
+        if not student_only and not self.safe and rows is None and len(shape) == 2 and layer < 60:
+            from .quant_bf16 import cached_matrix
+
+            def map_source(_):
+                data = np.memmap(entry.file, offset=entry.offset, mode="c",
+                                 dtype=np.uint16, shape=shape)
+                return torch.from_numpy(data).view(torch.bfloat16)
+
+            # Use the restored tensor as ref itself; do not allocate a second
+            # matrix or cache the (possibly modified) student GGUF payload.
+            ref = cached_matrix(self.store, key, self.device, mapped=map_source)
+            if ref is not None:
+                ref = ref.view(-1)
+        stream = not student_only and ref is None
+        if stream:
+            ref = torch.empty_like(cmp)
+        with (entry.reader() if stream else nullcontext()) as f:
             if f is not None:
                 f.seek(entry.offset + start*2)
             for i in range(0, count, 2**22):
@@ -93,8 +111,7 @@ class _Weights:
                     buf = bytearray(f.read(length*2))
                     if len(buf) != length*2:
                         raise EOFError(key)
-                    x = torch.frombuffer(buf, dtype=torch.bfloat16).to(self.device)
-                    ref[i:i+length].copy_(x)
+                    ref[i:i+length].copy_(torch.frombuffer(buf, dtype=torch.bfloat16).to(self.device))
                 data = int(payload.ctypes.data) + (start+i)//block*size
                 values = np.empty(length, dtype=np.float32)
                 if kind.name == 'F32':
@@ -106,7 +123,7 @@ class _Weights:
                     y.mul_(unit)
                 cmp[i:i+length].copy_(y)
                 if measure:
-                    xf = x.float()
+                    xf = ref[i:i+length].float()
                     self.acc += torch.stack((xf.square().sum(), y.square().sum(),
                                              (xf-y).square().sum())).double()
         if measure:

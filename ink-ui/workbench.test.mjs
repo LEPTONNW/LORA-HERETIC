@@ -21,6 +21,96 @@ function session(){
   return ui
 }
 
+test('Qwen4 defaults to the dual export and can switch to GSQ without polling resetting it',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.stats.sources[1]={name:'Qwen4-35B-A3B',folder:'models',qwenNvfp4:true}
+  tool.runQuant=args=>calls.push(args)
+  ui.input('5',{},()=>assert.fail('exit'))
+  ui.input('',{rightArrow:true},()=>assert.fail('exit'))
+  assert.equal(tool.sourcePath,'models')
+  assert.equal(tool.format,'NVFP4')
+  assert.equal(tool.quality,'fast')
+  assert.deepEqual(tool.formats.map(p=>p.profile),['Q4_K_M','NVFP4'])
+  assert.deepEqual(tool.quantRows,[0,1,2,4])
+  await tool.quant(true)
+  await tool.quant(false,null,4.5)
+  await tool.quant(false)
+  assert.deepEqual(calls,[['models','NVFP4','Qwen4-35B-A3B-NVFP4']])
+  tool.filename='Trial-062-NVFP4'
+  assert.equal(tool.outputName(),'Trial-062-NVFP4')
+  tool.filename=''
+  tool.qIndex=1
+  tool.input('',{leftArrow:true})
+  tool.sync()
+  assert.equal(tool.format,'Q4_K_M')
+  assert.ok(tool.quantRows.includes(3))
+  await tool.quant(true)
+  await tool.quant(false)
+  assert.deepEqual(calls.slice(1),[['models','GSQ','Qwen4-35B-A3B'],['models','Q4_K_M','Qwen4-35B-A3B-Fast']])
+  tool.qIndex=0
+  ui.input('',{leftArrow:true},()=>assert.fail('exit'))
+  assert.equal(tool.sourcePath,'output')
+  assert.equal(tool.formats.length,2)
+  assert.ok(tool.quantRows.includes(3))
+})
+
+test('portable model uses its own parameter estimate and measured layer counters',()=>{
+  const ui=session(), tool=ui.tools
+  Object.assign(ui.stats.sources[0],{portable:true,layers:40})
+  assert.equal(tool.estimatedGiB(2.5),null)
+  Object.assign(ui.stats.sources[0],{gibPerBpw:4,fixedGiB:15})
+  assert.equal(tool.estimatedGiB(2.5),25)
+  tool.selectedQuality='high'
+  const p=tool.displayedProgress
+  assert.deepEqual(p.steps,['Cal','Scan','Second','Alloc','Encode','Verify','Kl','Joint','Scale','Save'])
+  for(const phase of ['Cal','Capture','Second','Alloc','Encode','Verify','KL']){
+    p.observe('HERETIC-QUANT '+JSON.stringify({phase,done:4,total:8}))
+    assert.equal(p.phase,({Capture:'Scan',KL:'Kl'})[phase] || phase)
+    assert.equal(p.fraction,.5)
+  }
+  p.restore({status:'GSQ+ 21 · Lion 8',progress:{lionSteps:16}})
+  assert.equal(p.count,'21/40 · 8')
+  assert.equal(p.fraction,20.5/40)
+  const bench=new QuantProgress({quality:'fast',mixed:false})
+  bench.observe('GGUF KL · layer 40/40 · 128k + 128k')
+  bench.observe('Bench · GGUF · logits 1/2')
+  assert.equal(bench.fraction,40.5/41)
+})
+
+test('portable archives stay in repair and refinement but are never direct serving targets',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  const original=ui.stats.ggufs[0]
+  Object.assign(ui.stats.sources[1],{portable:true,layers:32,ara:false})
+  const archive={...original,id:'a'.repeat(32),folder:'quantization/Q4/arch.gguf',source:'models',
+    bpw:4.8,receipt:'123',quality_mode:'fast',portable:true,hereticArchive:true,noKL:true}
+  const native={...archive,id:'b'.repeat(32),folder:'quantization/Q4/native.gguf',hereticArchive:false}
+  ui.stats.ggufs.push(archive,native)
+  ui.setTab(5)
+  tool.fileId=original.id
+  tool.input('',{rightArrow:true})
+  assert.equal(tool.file,native)
+  tool.fileId=archive.id
+  assert.equal(tool.file,undefined)
+  assert.ok(tool.sources.includes(archive))
+  assert.ok(tool.refinable.includes(archive))
+  tool.runQuant=args=>calls.push(args)
+  tool.confirmRepair(archive)
+  assert.ok(tool.approval.separateOnly)
+  tool.input('y',{})
+  assert.equal(calls.length,0)
+  tool.input('s',{})
+  await Promise.resolve()
+  assert.equal(calls[0][0],'--save-separate')
+  tool.selectedQuality='refine'
+  tool.confirmRepair(archive)
+  assert.equal(tool.confirming,'refine')
+  assert.equal(tool.approval.protectAra,false)
+  await tool.startRefine(tool.approval)
+  assert.equal(calls[1][0],'--quality')
+  assert.equal(calls[1][1],'refine')
+  assert.ok(!calls[1].includes('--protect-ara'))
+})
+
 test('full prompt evaluation keeps the vocabulary pass in progress after layer 60',()=>{
   const p=new QuantProgress({quality:'fast',mixed:false})
   p.observe('GGUF KL · layer 60/60 · 128k + 128k · selection NMSE 0.15')

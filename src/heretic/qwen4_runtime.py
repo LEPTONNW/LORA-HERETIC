@@ -23,11 +23,11 @@ def display_cache_policy(policy, model):
     return policy
 
 
-def activate():
+def activate(directory=None):
     root = Path(__file__).resolve().parents[2]
     args = sys.argv[1:]
-    model = root / "models"
-    if "--model" in args and args.index("--model") + 1 < len(args):
+    model = directory if directory is not None else root / "models"
+    if directory is None and "--model" in args and args.index("--model") + 1 < len(args):
         model = Path(args[args.index("--model") + 1])
     if not is_qwen4(model):
         return

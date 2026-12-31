@@ -22,6 +22,8 @@ FILES += ("scale-teacher.bin", "scale0.bin", "scale1.bin", "codes.part", "residu
 FILES += ("refine-grad0.bin", "refine-grad1.bin")
 FILES += ("iq-power0.bin", "iq-power1.bin")
 FILES += ("c.part", "archive.part", "archive.partial.json")
+FILES += ("qwen4-cal-0.bin", "qwen4-cal-1.bin")
+FILES += ("header.bin",)
 
 
 def _path(folder, name):

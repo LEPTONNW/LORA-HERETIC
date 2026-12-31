@@ -98,6 +98,12 @@ def _dispose_pair(path, side, receipt, identities):
         raise OSError("기존 파일 삭제를 완료하지 못했습니다.")
 
 
+def _has_kl(meta):
+    quality = meta.get("quality") or {}
+    value = (quality.get("metrics") or {}).get("kl_divergence")
+    return type(value) in (float, int) and math.isfinite(value) and value >= 0
+
+
 def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, quality_mode="fast", gsq_percent=None):
     if save_mode not in ("replace", "separate"):
         raise ValueError("재양자화 저장 방식을 확인하세요.")
@@ -107,6 +113,10 @@ def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, qual
     if save_mode == "replace" and meta.get("quality_mode") != quality_mode:
         save_mode = "separate"
         print("GGUF · 다른 품질 모드 또는 구버전 · 기존 파일 보존 및 별도 저장", flush=True)
+    portable = meta.get("pipeline") == "portable-gsq-v1"
+    if save_mode == "replace" and portable and not _has_kl(meta):
+        save_mode = "separate"
+        print("GGUF · 기존 KL 측정값 없음 · 기존 파일 보존 및 별도 저장", flush=True)
     expected = (q.TARGETS.get(meta["profile"]) if target_bpw is None
                 else q.parse_bpw(meta["profile"], target_bpw))
     _idle(key)
@@ -133,15 +143,20 @@ def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, qual
         raise ValueError("재양자화 도중 기존 파일이 변경되었습니다.")
     fresh, report = q.resolve_model(result["id"])
     from .quant_selection import replacement_allowed
+    # Missing evaluator data is valid ONLY for explicitly separate portable
+    # artifacts. Malformed metrics and all replacement requests fail closed.
+    unevaluated = (save_mode == "separate" and portable and report.get("pipeline") == "portable-gsq-v1"
+                   and "quality" in report and report["quality"] is None)
     if (fresh != target or fresh == path or report != result or
             report["target_bpw"] != expected or report["manual_bpw"] != (target_bpw is not None) or
             report["repair"]["save_mode"] != save_mode or report["repair"]["previous_id"] != key or
-            not math.isfinite(report["quality"]["metrics"]["kl_divergence"])):
+            not (unevaluated or _has_kl(report))):
         raise ValueError("새 결과물 또는 KL 기록 불일치. 기존 파일을 보존합니다.")
     if save_mode == "separate":
         print(f"기존 GGUF와 JSON 유지 · 별도 저장 완료 · {fresh.name}", flush=True)
         return True
     if (meta.get("quality_mode") != quality_mode or report.get("quality_mode") != quality_mode
+            or (portable and report["repair"]["comparison"]["previous"] != meta["quality"])
             or not replacement_allowed(report, key)):
         raise ValueError("교체 기준을 확인할 수 없습니다. 기존 파일을 보존합니다.")
     with fresh.open('rb'), fresh.with_suffix(".gguf.json").open('rb'):

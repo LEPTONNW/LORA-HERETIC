@@ -183,6 +183,9 @@ class Checkpoint:
         for name in files:
             if (self.root / name).is_file():
                 shutil.copyfile(self.root / name, out / name)
+        if self.qwen4:
+            from .qwen4_nvfp4 import copy_compat
+            copy_compat(self.root, out)
 
     def validate_text(self, entries):
         expected = {key for key in self.entries if key.startswith("model.language_model.")}

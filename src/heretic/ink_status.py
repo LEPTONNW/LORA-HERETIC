@@ -2,10 +2,13 @@
 """Read-only status stream for Ink. Never load the model or open the journal for writing."""
 
 import json
+import math
+import struct
 import sys
 import time
 import tomllib
 from dataclasses import asdict
+from functools import lru_cache
 
 from .project_paths import MODEL, ROOT, STAGED, PROJECT_ID, active_journal, missing_model_file
 from .qwen4_runtime import display_cache_policy
@@ -14,17 +17,77 @@ from .quant_budget import MANUAL_LIMITS, MODELSIZE
 from .tui_status import Hardware, Snapshot, in_use, model_label
 
 
+@lru_cache(maxsize=32)
+def _payload_estimate(path, stamp):
+    """Estimate payload from local safetensors shapes without loading any weights."""
+    if path.name.endswith(".index.json"):
+        if path.stat().st_size > 64 * 1024**2:
+            raise ValueError("Large checkpoint index")
+        files = {path.parent / name for name in json.loads(path.read_bytes())["weight_map"].values()}
+    else:
+        files = {path}
+    body = external = 0
+    for shard in files:
+        if (shard.parent != path.parent or shard.suffix != ".safetensors" or shard.resolve() != shard):
+            raise ValueError("Invalid shard path")
+        with shard.open("rb") as f:
+            size, = struct.unpack("<Q", f.read(8))
+            if not 0 < size <= 100_000_000:
+                raise ValueError("Invalid tensor header")
+            header = json.loads(f.read(size))
+        for key, record in header.items():
+            if key == "__metadata__" or key.startswith(("vision_tower.", "model.visual.", "model.vision_tower.")):
+                continue
+            shape = record["shape"]
+            if any(type(n) is not int or n <= 0 for n in shape):
+                raise ValueError("Invalid tensor shape")
+            count = math.prod(shape)
+            if "ngram" in key or "per_layer_token_embd" in key:
+                # The portable exporter accounts for these Q8_0 tables outside the BPW budget.
+                external += count * 34/32 if len(shape) >= 2 and shape[-1] % 32 == 0 else (
+                    record["data_offsets"][1] - record["data_offsets"][0])
+            else:
+                body += count
+    if not 0 < body < 2**60 or not 0 <= external < 2**60:
+        raise ValueError("Invalid model size")
+    return body / 8 / 2**30, external / 2**30
+
+
+def _sources():
+    items = sources()
+    for item in items:
+        if not item.get("portable"):
+            continue
+        folder = ROOT / item["folder"]
+        item["ara"] = (folder / "layerwise-ara.json").is_file()
+        try:
+            path = folder / "model.safetensors.index.json"
+            if not path.is_file():
+                path = folder / "model.safetensors"
+            if path.resolve() != path:
+                continue
+            stat = path.stat()
+            item["gibPerBpw"], item["fixedGiB"] = _payload_estimate(path, (stat.st_mtime_ns, stat.st_size))
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, OverflowError, struct.error):
+            # A partially transferred checkpoint has no reliable estimate.
+            continue
+    return items
+
+
 def _catalog():
     for item, _, meta in models():
         quality = meta.get("quality") or {}
-        metrics = quality.get("metrics", {})
+        metrics = quality.get("metrics") or {}
+        if item.get("portable"):
+            kl = metrics.get("kl_divergence")
+            item["noKL"] = not (type(kl) in (int, float) and math.isfinite(kl) and kl >= 0)
         if item["profile"] in RCO and str(item.get("source", "")).split("/")[0] == "output":
             layers = quality.get("layers", [])
-            if (isinstance(layers, list) and len(layers) == 60
+            if (isinstance(layers, list) and layers
                     and all(isinstance(row, dict) and isinstance(row.get("hidden_state_nmse"), (float,int))
                             for row in layers)):
                 item["lastScores"] = dict(kl=metrics.get("kl_divergence"), top1=metrics.get("top1_agreement_pct"),
-                                          nmse=sum(row["hidden_state_nmse"] for row in layers)/60)
+                                          nmse=sum(row["hidden_state_nmse"] for row in layers)/len(layers))
                 item["layerNmse"] = [row["hidden_state_nmse"] for row in layers]
         yield item
 
@@ -58,7 +121,7 @@ def monitor():
             missing = missing_model_file(MODEL)
             event = dict(
                 project=PROJECT_ID, formats=formats, quantResume=pending(), missingModel=missing,
-                sources=[s for s in sources() if not missing or s["folder"] != "models"],
+                sources=[s for s in _sources() if not missing or s["folder"] != "models"],
                 ggufs=list(_catalog()),
                 **sample, busy=in_use(),
                 model=str(MODEL), modelLabel=model_label(MODEL), journal=str(STAGED), fresh=str(STAGED),

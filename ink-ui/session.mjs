@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {Workbench} from './workbench.mjs'
+import {CustomPrompts} from './custom-prompts.mjs'
 import {Telemetry} from './telemetry.mjs'
 import {spawn} from 'node:child_process'
 import {readdirSync, statSync} from 'node:fs'
@@ -32,6 +33,7 @@ function expand(path) { return path.trim().replace(/^"|"$/g,'').replace(/^~(?=[\
 export class Session {
   telemetry = new Telemetry()
   tools = new Workbench(this,python,childOptions)
+  bank = new CustomPrompts(this,python,childOptions)
   language = readLanguage()
   t = translator(this.language)
   languageIndex = languages.indexOf(this.language)
@@ -81,10 +83,12 @@ export class Session {
     return promptText(this.question?.message || '',this.t,this.language)
   }
   setTab(tab) {
+    if(this.tab===6 && this.bank.locked)return
     this.tools.confirming=''
     this.tools.editing=false
     this.tab=tab
-    if(tab>=4)this.tools.refresh()
+    if(tab===4||tab===5)this.tools.refresh()
+    if(tab===6)void this.bank.refresh()
     if (tab===3) this.languageIndex=languages.indexOf(this.language)
   }
   get historyRows() {
@@ -276,6 +280,7 @@ export class Session {
           const mark=groups?.estimated?'≈':''
           this.logs.add(t=>'#'+id+'  '+t('histTotal')+' '+count+'  KL '+kl.toFixed(6)
             +(groups?'  '+t('histHarm')+' '+mark+groups.harmful+'/100  '
+              +(groups.custom_total?t('histCustom')+' '+groups.custom+'/'+groups.custom_total+'  ':'')
               +t('histSafe')+' '+mark+groups.xstest+'/214':''),'TRIAL',stamp)
         }
         const n=Number.parseInt(count,10)
@@ -344,7 +349,7 @@ export class Session {
     if (msg.event === 'phase') {this.phase = msg.text; this.speed = ''}
     if (msg.event === 'safe') this.safe = [msg.gpu,msg.ram]
     if (msg.event === 'generation') {
-      const name = {314:'eval',200:'prefix'}[msg.total] || 'generate'
+      const name = msg.total>=314 && msg.total<=414?'eval':msg.total===200?'prefix':'generate'
       this.phase = t=>t(name)+'   '+t('prompts',msg.done+' / '+msg.total)+'   × '+msg.slots
       this.speed = Number(msg.rate).toFixed(1)+' tok/s'
     }
@@ -359,7 +364,7 @@ export class Session {
     this.stopping = false
     this.question = {...msg, message:clean(msg.message), labels:msg.labels.map(clean)}
     this.index = msg.kind === 'confirm' ? 0 : msg.index
-    if (this.tab!==3) this.tab = 0
+    if (this.tab!==3 && !(this.tab===6 && this.bank.locked)) this.tab = 0
     if (this.editing) {
       this.text = String(msg.initial ?? '')
       this.cursor = Array.from(this.text).length
@@ -464,10 +469,12 @@ export class Session {
     if (this.closing) return
     this.dirty = true
     this.notice = ''
+    if(this.tab===6 && this.bank.locked){this.bank.input(value,key);return}
     const c = value.toLowerCase()
     const interrupt = key.ctrl && c === 'c'
     if (this.trialSave && !this.tools.exportPrompt) {this.trialSaveInput(c,key);return}
-    if ((this.tools.exportPrompt || this.tab>=4) && this.tools.input(value,key))return
+    if ((this.tools.exportPrompt || this.tab===4 || this.tab===5) && this.tools.input(value,key))return
+    if(this.tab===6 && this.bank.input(value,key))return
     if (this.tools.job && (interrupt || (!this.tab && (key.escape || c==='q')))){
       this.setTab(4); this.tools.confirming='cancel';return
     }
@@ -490,8 +497,8 @@ export class Session {
     if (this.tools.job && c==='q') {this.setTab(4);this.tools.confirming='cancel';return}
     if (!this.worker && c === 'q') return this.quit(exit)
     if (this.stopping && !key.leftArrow && !key.rightArrow && !key.upArrow && !key.downArrow) return
-    if (key.tab) {this.setTab((this.tab+(key.shift?5:1))%6); return}
-    if (/^[123456]$/.test(c)) {this.setTab(Number(c)-1);return}
+    if (key.tab) {this.setTab((this.tab+(key.shift?6:1))%7); return}
+    if (/^[1-7]$/.test(c)) {this.setTab(Number(c)-1);return}
     if (c==='f') {this.tab=2; this.logs.browser.cycle(); return}
     if (c==='l') {this.tab=this.tab===2 ? 0:2; return}
     const dir = key.upArrow || key.leftArrow ? -1 : key.downArrow || key.rightArrow ? 1 : 0
@@ -542,6 +549,7 @@ export class Session {
   }
   close() {
     this.closing = true
+    this.bank.cancel()
     this.tools.close()
     this.monitor?.kill()
     this.worker?.stdin.end()

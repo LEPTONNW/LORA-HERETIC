@@ -855,14 +855,15 @@ test('the home screen shows missing model files and clears the warning after a r
   }
 })
 
-test('six mouse regions fit in every supported language and viewport',()=>{
+test('seven mouse regions fit in every supported language and viewport',()=>{
   const ui=session()
+  ui.bank.refresh=async()=>{}
   for(const lang of languages){
     ui.language=lang
     ui.t=translator(lang)
     for(const columns of [59,66,74,80,101,140,210]){
       for(const rows of [15,22,48]){
-        for(const n of [4,5]){
+        for(const n of [4,5,6]){
           ui.setTab(n)
           const tree=Screen({ui,columns,rows})
           const lines=tree.props.children
@@ -874,7 +875,7 @@ test('six mouse regions fit in every supported language and viewport',()=>{
             const hit=tabAt(ui,columns,rows,x,y)
             if(hit>=0)visible.add(hit)
           }
-          assert.deepEqual([...visible],[0,1,2,3,4,5],lang+' '+columns+'x'+rows)
+          assert.deepEqual([...visible],[0,1,2,3,4,5,6],lang+' '+columns+'x'+rows)
         }
       }
     }
@@ -1031,8 +1032,13 @@ test('keyboard selection, name editing and stop confirmation never launch a job 
   press('return')
   press('return')
   assert.deepEqual(calls.at(-1),['stop'])
+  ui.bank.refresh=async()=>{}
+  press('tab')
+  assert.equal(ui.tab,6)
   press('tab')
   assert.equal(ui.tab,0)
+  key('',{tab:true,shift:true})
+  assert.equal(ui.tab,6)
   key('',{tab:true,shift:true})
   assert.equal(ui.tab,5)
 })

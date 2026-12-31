@@ -17,6 +17,7 @@ const sampleLabel=(s,k)=>k==='power'?metric(s?.watts,'W'):pc(s?.[k])
 // Keep the six tab targets and every form at their original terminal coordinates.
 // Reserve log and control rows before fitting charts to the remaining height.
 export function scopeHeight(ui,w,space){
+  if(ui.tab===6)return 0
   if(!ui.telemetry?.samples.length || ui.telemetry.mode===2 || ui.tools.exportPrompt || ui.trialSave ||
      ui.editing || ui.stopping || ui.question || ui.tools.editing || ui.tools.confirming ||
      (ui.stats.missingModel && ui.tab===0)) return 0

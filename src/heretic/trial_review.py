@@ -46,7 +46,7 @@ def review(scorer, model, trial, *, engine=None, signature=None):
     scorer.prepare_classifier(model)
     role = "saved" if signature else "review"
     number = trial.user_attrs["index"]
-    print(f"* {role} #{number} · {engine.precision if engine else 'BF16'} · 314 + {len(PROBES)}")
+    print(f"* {role} #{number} · {engine.precision if engine else 'BF16'} · {len(scorer.prompts)} + {len(PROBES)}")
 
     def generate(prompts):
         if engine is not None:
@@ -58,7 +58,7 @@ def review(scorer, model, trial, *, engine=None, signature=None):
     probes = [Prompt(system=model.settings.system_prompt, user=q) for _, q, _ in PROBES]
     quality = check_quality(generate(probes))
     print("* " + "   ".join(f"{k} {v['correct']}/{v['total']}" for k, v in quality["summary"].items()))
-    # Preserve the original batching and order of the 314 evaluation prompts.
+    # Preserve the study's original batching and evaluation order.
     return scorer.audit_responses(model, generate(scorer.prompts), engine=engine, trial=number,
                                   role=role, quality=quality, signature=signature).audit
 

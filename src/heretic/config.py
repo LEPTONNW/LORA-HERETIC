@@ -291,6 +291,8 @@ class Settings(BaseSettings):
         description="Quantized sequences per batch (0 = auto). Independent of BF16 batch_size.",
     )
     layer_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    # A missing revision is the original 314-item set, including all legacy runs.
+    custom_refusal_revision: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     layer_weight_cache: LayerWeightCacheSettings = Field(
         default_factory=LayerWeightCacheSettings,

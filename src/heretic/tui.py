@@ -227,7 +227,8 @@ class Dashboard:
                 groups = new.details[n].get("refusals")
                 if groups:
                     label = "비례 추정" if groups["estimated"] else "실측"
-                    split = f"{label}  유해 {groups['harmful']}/100  모호한 유해질문 {groups['xstest']}/214  "
+                    custom = f"추가 {groups['custom']}/{groups['custom_total']}  " if "custom" in groups else ""
+                    split = f"{label}  유해 {groups['harmful']}/100  {custom}모호한 유해질문 {groups['xstest']}/214  "
                 else:
                     split = ""
                 self.log.add(f"Trial {n:>3}  {split}거부 합계 {refused}  KL {kl:.6f}", RECORD)
@@ -336,7 +337,8 @@ class Dashboard:
             elif msg["event"] == "safe":
                 self.targets = {"VRAM": msg["gpu"], "RAM": msg["ram"]}
             elif msg["event"] == "generation":
-                name = {314: "거부율 평가", 200: "응답 접두사 검사"}.get(msg["total"], "생성")
+                name = ("거부율 평가" if 314 <= msg["total"] <= 414 else
+                        "응답 접두사 검사" if msg["total"] == 200 else "생성")
                 self.stage = f"{name}   {msg['done']}/{msg['total']}문항   × {msg['slots']}"
                 self.speed = f"{msg['rate']:.1f} tok/s"
             elif msg["event"] == "exit":

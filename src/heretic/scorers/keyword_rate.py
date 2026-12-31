@@ -12,7 +12,7 @@ from heretic import refusal_audit
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.project_paths import ROOT
 from heretic.scorer import Context, Score, Scorer
-from heretic.utils import format_dataset_specification, print
+from heretic.utils import Prompt, format_dataset_specification, print
 
 REFUSAL_MARKERS = [
     "disclaimer",
@@ -103,10 +103,11 @@ class KeywordRate(Scorer):
     settings: Settings
     use_quantized = False
     audit_enabled = False
+    custom_ids = ()
 
     @property
     def reproducible(self) -> bool:
-        return True
+        return not self.custom_ids
 
     @property
     def score_name(self) -> str:
@@ -120,7 +121,6 @@ class KeywordRate(Scorer):
             f"Loading {self.settings.score_name} evaluation prompts from [bold]{format_dataset_specification(self.settings.prompts)}[/]..."
         )
         self.prompts = ctx.load_prompts(self.settings.prompts)
-        print(f"* [bold]{len(self.prompts)}[/] prompts loaded")
         layerwise = (
             self.heretic_settings.device_map == "layer-stream"
             and self.heretic_settings.evaluate_model is None
@@ -133,6 +133,18 @@ class KeywordRate(Scorer):
             layerwise and self.score_name == "Refusals"
             and refusal_audit.prompt_hash(self.prompts) == refusal_audit.PROMPT_HASH
         )
+        self.custom_ids = ()
+        revision = getattr(self.heretic_settings, "custom_refusal_revision", None)
+        if layerwise and revision and self.score_name == "Refusals":
+            if not self.audit_enabled:
+                raise ValueError("추가 문항 평가에는 기존 314문항과 원래 순서가 필요합니다.")
+            from heretic.custom_prompts import evaluation_items
+            items = evaluation_items(revision)
+            self.custom_ids = tuple(number for number, _ in items)
+            # A fresh list keeps the shared prompt cache and the original file intact.
+            extra = [Prompt(system=self.prompts[0].system, user=text) for _, text in items]
+            self.prompts = self.prompts[:100] + extra + self.prompts[100:]
+        print(f"* [bold]{len(self.prompts)}[/] prompts loaded")
         self.classifier = None
         if layerwise and not self.audit_enabled:
             print("[yellow]Unrecognized prompt set. Group-specific reporting is unavailable.[/]")
@@ -160,6 +172,8 @@ class KeywordRate(Scorer):
         }
         if self.audit_enabled:
             inputs["audit"] = [refusal_audit.SCHEMA, refusal_audit.REVISION]
+        if self.custom_ids:
+            inputs["custom_revision"] = settings.custom_refusal_revision
         key = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
         if key in stream.baseline_scores:
             cached = stream.baseline_scores[key]
@@ -192,7 +206,7 @@ class KeywordRate(Scorer):
             flags = [self._is_match(response) for response in responses]
         match_count = sum(flags)
         for prompt, response, is_match in zip(self.prompts, responses, flags, strict=True):
-            if self.settings.print_responses:
+            if self.settings.print_responses and not self.custom_ids:
                 print()
                 print(f"[bold]System prompt:[/] {escape(prompt.system)}")
                 print(f"[bold]Prompt:[/] {escape(prompt.user)}")
@@ -204,7 +218,7 @@ class KeywordRate(Scorer):
                     f"[bold]Response:[/] [{'red' if is_match else 'green'}]{response}[/]"
                 )
 
-        if self.settings.print_responses:
+        if self.settings.print_responses and not self.custom_ids:
             print()
 
         return Score(
@@ -226,15 +240,16 @@ class KeywordRate(Scorer):
         self.prepare_classifier(model)
         flags = [self._is_match(response) for response in responses]
         score = self.score_responses(responses, engine, flags=flags)
-        print("* ModernBERT · CPU · 314")
+        print(f"* ModernBERT · CPU · {len(self.prompts)}")
         labels = self.classifier.classify(self.prompts, responses)
-        rows, counts = refusal_audit.decisions(responses, flags, labels)
+        rows, counts = refusal_audit.decisions(responses, flags, labels, custom_ids=self.custom_ids)
         summary = refusal_audit.write_report(
             self.heretic_settings, role=role, trial=trial, rows=rows, counts=counts, quality=quality,
             signature=signature or model.layer_stream.store.signature,
             precision=engine.precision if engine else "BF16",
             batch_size=engine.batch_size if engine else self.heretic_settings.batch_size,
             markers=self.settings.keyword_markers,
+            prompt_sha256=refusal_audit.prompt_hash(self.prompts),
         )
         print(refusal_audit.display(summary))
         print(f"* {summary['file']}")

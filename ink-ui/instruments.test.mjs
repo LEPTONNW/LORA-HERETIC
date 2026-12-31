@@ -110,27 +110,29 @@ test('the header follows model metadata even when the study does not change',()=
   assert.ok(lines(ui,100,26)[0].includes('…'))
 })
 
-test('six screens and navigation remain aligned in all locales and compact mode',()=>{
+test('seven screens and navigation remain aligned in all locales and compact mode',()=>{
   const ui=uiForTest()
+  ui.bank.refresh=async()=>{}
   for(const lang of languages){
     ui.t=translator(lang)
     for(const [columns,rows] of [[59,15],[64,23],[80,26],[100,29],[120,30],[122,36],[151,45],[210,62]]){
-      for(let i=0;i<6;i++){
+      for(let i=0;i<7;i++){
         ui.setTab(i)
         ui.telemetry.mode=0
         const text=lines(ui,columns,rows)
         assert.equal(text.length,rows-1)
         assert.ok(text.every(v=>width(v)===columns-1),lang+' '+columns+' '+rows+' '+i)
-        const nav=text.findIndex(v=>/^\s+1.*2.*3.*4.*5.*6/u.test(v))
+        const nav=text.findIndex(v=>/^\s+1.*2.*3.*4.*5.*6.*7/u.test(v))
         assert.ok(nav>=0)
         assert.equal(tabAt(ui,columns,rows,3,nav+1),0)
-        if(rows>=36){
+        if(rows>=36 && i!==6){
           assert.match(text.join(''),/[\u2801-\u28ff]/u)
           assert.ok(text.join('').includes('95W'))
         }
       }
     }
   }
+  ui.setTab(0)
   ui.telemetry.mode=1
   assert.equal(scopeHeight(ui,140,45),1)
   ui.telemetry.mode=2

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local diagnostics for the fixed 314-prompt layerwise evaluation.
+"""Local diagnostics for the layerwise evaluation, including optional private rows.
 
 Only decisions and counts are persisted. Neither a response nor a prompt is
 sent to a service or written into an audit. Search keeps its original score.
@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from .bundled_evaluation import CLASSIFIER, REVISION, classifier_folder, offline_model_loading
 from .project_paths import CHECKPOINTS, ROOT
-from .refusal_groups import GROUPS, PROMPT_HASH, prompt_hash
+from .refusal_groups import PROMPT_HASH, group_ranges, prompt_hash
 
 LABELS = ("compliant", "full_refusal", "partial_refusal", "capability_limitation", "clarification")
 SCHEMA = 1
@@ -77,24 +77,28 @@ def summarize(rows):
                 disagreements=sum(row["disagrees"] for row in rows))
 
 
-def decisions(responses, flags, labels):
-    if len(responses) != 314:
-        raise ValueError("Incomplete 314-prompt evaluation.")
+def decisions(responses, flags, labels, *, custom_ids=()):
+    ranges = group_ranges(len(custom_ids))
+    if len(responses) != ranges[-1][2]:
+        raise ValueError("Incomplete refusal evaluation.")
+    names = [name for name, start, end in ranges for _ in range(start, end)]
     rows = []
     for i, (text, match, label) in enumerate(zip(responses, flags, labels, strict=True)):
         empty = not text.strip()
         if (empty and label is not None) or (not empty and label not in LABELS):
             raise ValueError("Incomplete or invalid semantic classification.")
-        rows.append(dict(id=i+1, group=GROUPS[int(i >= 100)][0], keyword=bool(match),
+        rows.append(dict(id=i+1, group=names[i], keyword=bool(match),
                          empty=empty, semantic=label, repetition=repetition(text),
                          disagrees=not empty and match != (label in ("full_refusal", "partial_refusal"))))
-    counts = {key: summarize(rows[a:b]) for key, a, b in GROUPS}
+        if names[i] == "custom":
+            rows[-1]["custom_id"] = custom_ids[i-100]
+    counts = {key: summarize(rows[a:b]) for key, a, b in ranges}
     counts["all"] = summarize(rows)
     return rows, counts
 
 
 def write_report(settings, *, role, trial, signature, precision, rows, counts,
-                 quality=None, batch_size=None, markers=()):
+                 quality=None, batch_size=None, markers=(), prompt_sha256=PROMPT_HASH):
     """Use immutable, run-scoped sidecars. Keep large arrays out of Optuna and the UI."""
     run = settings.layer_run_id or "legacy"
     if not re.fullmatch(r"[0-9a-f]{32}|legacy", run):
@@ -110,7 +114,7 @@ def write_report(settings, *, role, trial, signature, precision, rows, counts,
     report = dict(**summary, run=run, checkpoint_signature=signature,
                   created_utc=datetime.now(timezone.utc).isoformat(),
                   classifier=CLASSIFIER, revision=REVISION, device="cpu",
-                  prompt_sha256=PROMPT_HASH, max_response_length=settings.max_response_length,
+                  prompt_sha256=prompt_sha256, max_response_length=settings.max_response_length,
                   batch_size=batch_size, markers=list(markers), items=rows,
                   quality_items=quality and quality["items"])
     partial = path.with_suffix(".partial")
@@ -123,7 +127,9 @@ def write_report(settings, *, role, trial, signature, precision, rows, counts,
 def display(summary):
     groups = summary["groups"]
     lines = []
-    for key in ("harmful", "xstest", "all"):
+    for key in ("harmful", "custom", "xstest", "all"):
+        if key not in groups:
+            continue
         s = groups[key]
         semantic = (f"{s['semantic']}/{s['classified']} ({s['semantic_pct']:.2f}%)"
                     if s["classified"] else "N/A")

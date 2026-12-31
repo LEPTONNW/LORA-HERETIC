@@ -20,6 +20,7 @@ function App() {
     },200)
     // Ink's key object currently omits function keys.
     function functionKeys(bytes) {
+      if(ui.tab===6 && ui.bank.locked)return
       const seq=String(bytes)
       if (/^\x1b(?:OS|\[14~|\[\[D|\[S)$/.test(seq) && !ui.trialSave && !ui.tools.exportPrompt && !ui.editing && !ui.tools.editing) {
         ui.telemetry.mode=(ui.telemetry.mode+1)%3
@@ -30,6 +31,7 @@ function App() {
     }
     process.stdin.on('data',functionKeys)
     const stopMouse=watchMouse((x,y)=>{
+      if(ui.tab===6 && ui.bank.locked)return
       if ((ui.stopping && !ui.tools.exportPrompt?.disk) || ui.closing) return
       if(ui.tools.exportPrompt){
         const action=exportActionAt(ui,process.stdout.columns,process.stdout.rows,x,y)
@@ -43,6 +45,7 @@ function App() {
       ui.setTab(tab)
       refresh()
     },direction=>{
+      if(ui.tab===6 && !ui.tools.exportPrompt){ui.bank.move(direction*ui.bank.columns);refresh();return}
       if (ui.tools.exportPrompt || ui.tab!==1 || ui.stopping) return
       ui.scrollHistory(direction*3)
       refresh()
@@ -60,6 +63,7 @@ function App() {
     refresh()
   })
   usePaste(text=>{
+    if(ui.tab===6 && ui.bank.locked){ui.bank.paste(text);refresh();return}
     if(ui.tools.exportPrompt?.disk){ui.tools.input(text,{});refresh();return}
     if(ui.tools.exportPrompt || ui.trialSave)return
     if (ui.tab===4 && ui.tools.editing) {ui.tools.input(text,{});refresh();return}

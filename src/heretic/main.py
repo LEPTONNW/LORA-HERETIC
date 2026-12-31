@@ -376,6 +376,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
     )
     if layerwise_job:
         from .trial_choice import choose_format, recycle_previous, study_lease
+        from .custom_prompts import bind_study, evaluation_items
         from .trial_runtime import check_trial
 
         leases.enter_context(study_lease(study_checkpoint_file))
@@ -482,6 +483,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         if action == "continue":
             settings = restored
             if layerwise_job:
+                evaluation_items(settings.custom_refusal_revision)
                 check_trial(settings.trial_format)
             if layerwise_job and settings.seed is not None:
                 transformers.set_seed(settings.seed)
@@ -489,6 +491,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
             if layerwise_job:
                 if not choose_format(settings, restored):
                     return
+                bind_study(settings)
                 check_trial(settings.trial_format)
                 next_file = Path(study_checkpoint_file)
                 if portable and next_file.name != "models.jsonl":
@@ -511,6 +514,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
             raise ValueError("이어갈 레이어 탐색 기록이 없습니다. Start로 새 탐색을 시작하세요.")
         if not choose_format(settings, None):
             return
+        bind_study(settings)
         check_trial(settings.trial_format)
 
     if layerwise_job:
@@ -896,7 +900,8 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         print(f"* Modifying model using {modifier_name}...")
         modifier.modify_model(ctx, parameters)
         print("* Evaluating...")
-        send("phase", text="거부율 평가   ·   314문항")
+        if refusal_scorer is not None:
+            send("phase", text=f"거부율 평가   ·   {len(refusal_scorer.prompts)}문항")
         scores = evaluator.get_scores(trial_number=trial_index)
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
@@ -1028,7 +1033,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         from .trial_review import review, review_saved
 
         if refusal_scorer is None:
-            raise ValueError("The ordered 314-prompt layerwise study is required.")
+            raise ValueError("The ordered layerwise refusal evaluation is required.")
         try:
             if saved_folder is None:
                 with evaluation_session() as engine:

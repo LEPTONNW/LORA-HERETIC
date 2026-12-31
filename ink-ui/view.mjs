@@ -10,6 +10,7 @@ import {formatBpw,nvfp4Modes} from './workbench.mjs'
 import {bg,panel,raised,ink,soft,faint,line,gold,mint,violet,blue,red,black,clamp,pad,piece,parts,size,sub,muted,title,chip,rule,time,trim,fileTail,fit,split,row,inset,meter} from './cells.mjs'
 import {scopeHeight,scopeRows,LiveScope,LiveLayers,frameClock} from './instruments.mjs'
 import {layerRows} from './layer-field.mjs'
+import {bankView} from './custom-prompts.mjs'
 const number = s=>Number.parseInt(s,10)
 const percent = count=>{
   const [n,total] = String(count).split('/').map(Number)
@@ -136,12 +137,15 @@ function historyHeading(ui,w,range,list,score) {
   return inset(w,raised,split(w-4,label,note))
 }
 
-// History reserves 65 cells for trial, group scores and KL, plus 18 for checks.
-const historyCheckWidth=83
+// Read the recorded denominators, even if the editable prompt set has since changed.
+const studyExtra=s=>s.baseline_audit?.groups?.custom?.total ??
+  s.details[s.scores[0]?.[0]]?.refusals?.custom_total ?? 0
+const historyCheckWidth=s=>83+(studyExtra(s)?16:0)
 function resultLine(s,entry,w,score,mode='summary') {
   const t=score.t
   const history=mode==='history'
-  const stacked=history && w<historyCheckWidth
+  const extra=history?studyExtra(s):0
+  const stacked=history && w<historyCheckWidth(s)
   const [id,count,kl]=entry||[]
   const details=s.details[id]||{}
   const valid=kl<=score.limit, best=score.best?.[0]===id
@@ -151,15 +155,20 @@ function resultLine(s,entry,w,score,mode='summary') {
     cells.push({width:n,text:entry?piece(value,color,best):muted(heading)})
     used+=n
   }
-  const compact=history && w<69
+  const compact=history && w<(extra?85:69)
+  const tiny=extra && w<72
   const tight=history && w<57 && widthOf(t('histSafe'))>=12
   add(tight?7:8,t('trial'),(best?'★ ':'  ')+'#'+id,best?gold:ink)
-  if(w>=(history?108:85)) add(14,t('stage'),stages(t)[details.stage-1]||'—',soft)
+  if(w>=(history?(extra?124:108):85)) add(14,t('stage'),stages(t)[details.stage-1]||'—',soft)
   if(history){
     const groups=details.refusals
     const estimated=!!groups?.estimated
     const cell=compact?(tight?11:12):16
     function group(label,denominator,n,color){
+      if(tiny){
+        add(8,label==='histSafe'?t('histSafe').split(' ')[0]:t(label),n==null?'—':n+'/'+denominator,color)
+        return
+      }
       const width=Math.max(cell,widthOf(t(label))+1)
       const heading=t(label)+(compact?'/':' / ')+denominator
       const showTotal=widthOf(heading)<width
@@ -170,9 +179,10 @@ function resultLine(s,entry,w,score,mode='summary') {
       add(width,showTotal?heading:t(label),display,estimated?gold:color)
     }
     group('histHarm',100,groups?.harmful,blue)
+    if(extra)group('histCustom',extra,groups?.custom,gold)
     group('histSafe',214,groups?.xstest,ink)
     const [n,total]=String(count).split('/')
-    add(cell,t('histTotal')+(compact?'/':' / ')+(total||314),
+    add(cell,t('histTotal')+(compact?'/':' / ')+(total||314+extra),
       (compact?n:count)+' '+rate(count),valid?mint:soft)
   } else {
     add(w<41?9:10,t('count'),count)
@@ -249,8 +259,9 @@ function auditRows(ui,w,id,space) {
   const compact=w<78
   const labelWidth=Math.max(9,widthOf(t('auditSafe'))+1)
   const rows=[inset(w,raised,split(w-4,title(name,gold),sub(hint)))]
-  for (const [key,label] of [['harmful','auditHarm'],['xstest','auditSafe'],['all','auditAll']]) {
+  for (const [key,label] of [['harmful','auditHarm'],['custom','histCustom'],['xstest','auditSafe'],['all','auditAll']]) {
     const g=groups[key]
+    if(!g)continue
     const pct=x=>x==null?'—':x.toFixed(compact?1:2)+'%'
     const kw=g.keyword+'/'+g.total, bert=g.classified?g.semantic+'/'+g.classified:'—'
     rows.push(inset(w,panel,fit(labelWidth,title(t(label),key==='all'?ink:blue)),
@@ -263,8 +274,8 @@ function auditRows(ui,w,id,space) {
                 t('auditDisagree')+' '+g.disagreements].join('  ')
   const checks=quality?t('auditQuality')+' '+['language','math','code']
     .map(k=>quality[k].correct+'/'+quality[k].total).join(' · '):''
-  if (space>=5) rows.push(inset(w,panel,sub(errors),space<6&&checks?title('   '+checks,mint):''))
-  if (space>=6) rows.push(inset(w,panel,checks?title(checks+'   ',mint):'',muted(report.file)))
+  if (space>rows.length) rows.push(inset(w,panel,sub(errors),space===rows.length+1&&checks?title('   '+checks,mint):''))
+  if (space>rows.length) rows.push(inset(w,panel,checks?title(checks+'   ',mint):'',muted(report.file)))
   return rows.slice(0,space)
 }
 function history(ui,w,height,score) {
@@ -274,8 +285,8 @@ function history(ui,w,height,score) {
   const hasReports=!!s.baseline_audit?.groups || Object.keys(s.audits??{}).length>0
   const showDetail=height>=10 || !hasReports
   const reserved=Number(showLimits)+Number(showDetail)
-  const rowHeight=w-4<historyCheckWidth && list.length?2:1
-  const space=hasReports ? clamp(height-2-rowHeight-reserved,1,height>=15?6:5) : 1
+  const rowHeight=w-4<historyCheckWidth(s) && list.length?2:1
+  const space=hasReports ? clamp(height-2-rowHeight-reserved,1,(height>=15?6:5)+Number(!!studyExtra(s))) : 1
   const page=ui.page=Math.max(1,Math.floor((height-2-reserved-space)/rowHeight))
   const {focus,start}=ui.historyWindow(list.length)
   const range=list.length>page?(start+1)+'–'+Math.min(start+page,list.length)+' / '+list.length:list.length
@@ -485,7 +496,7 @@ function settings(ui,w,height) {
     [], [title('1  '+preview('overview'),mint)],
     [sub('2  '+preview('history'))], [sub('3  '+preview('logs'))], [sub('4  '+preview('settings'))],
     [sub('5  '+preview('quantTab'))], [sub('6  '+preview('serveTab'))],
-    [], [title(preview('resume'),gold)], [sub(preview('start'))], [sub(preview('exit'))],
+    [sub('7  '+preview('bankTab'))], [title(preview('resume'),gold)], [sub(preview('start'))], [sub(preview('exit'))],
   ]
   if (spacious) example.unshift([])
   else example.splice(2,1)
@@ -543,12 +554,14 @@ function masthead(ui,w,height) {
 // Both the painted tabs and hit regions use terminal cells, including wide glyphs.
 function navigation(ui,w) {
   const t=ui.t
-  let labels=['overview','history','logs','settings','quantTab','serveTab'].map((key,i)=>(i+1)+' '+t(key))
+  let labels=['overview','history','logs','settings','quantTab','serveTab','bankTab'].map((key,i)=>(i+1)+' '+t(key))
   const total=()=>labels.reduce((n,label)=>n+widthOf(label)+2,0)
   if(total()>w-4)labels=t('compact').split('|').map((s,i)=>(i+1)+' '+s)
   if(total()>w-4)labels=labels.map(s=>s.replace(' ',''))
-  const gap=clamp(Math.floor((w-4-total())/5),0,2)
-  const extra=clamp(Math.floor((w-4-total()-5*gap)/12),0,w>=122?3:1)
+  if(total()>w-4)labels=labels.map(x=>x[0])
+  const gaps=labels.length-1
+  const gap=clamp(Math.floor((w-4-total())/gaps),0,2)
+  const extra=clamp(Math.floor((w-4-total()-gaps*gap)/(2*labels.length)),0,w>=122?3:1)
   const spans=[], zones=[]
   let x=3 // SGR coordinates start at 1. The inset is two cells.
   for (const [i,label] of labels.entries()) {
@@ -1004,7 +1017,11 @@ function frame(ui,{w,height,top},now,scope) {
   const space=height-top.length-1
   const body=[]
   let help
-  if (ui.tab>=4) {
+  if(ui.tab===6){
+    const result=bankView(ui,w,space)
+    body.push(...result.body)
+    help=result.help
+  } else if (ui.tab>=4) {
     body.push(...toolRows(ui,w,space))
     help=t(ui.tools.confirming==='refine'?'qRefineConfirm':ui.tools.confirming==='plus'?'qPlusKeys':ui.tools.confirming==='measure'?'qRecordKeys':ui.tools.confirming==='repair'?(ui.tools.approval.separateOnly?'qSaveKeys':'qRepairKeys'):ui.tools.confirming?'qConfirm':
       ui.tools.editing==='bpw'?(ui.tools.repair?'qBpwRepairKeys':'qBpwKeys'):
@@ -1044,12 +1061,12 @@ function frame(ui,{w,height,top},now,scope) {
   }
   const all=[...top,...body].slice(0,height-1)
   while(all.length<height-1) all.push(row(w,bg))
-  const notice=ui.closing?t('quitStopping'):ui.tools.lowDisk?t('qNoSpace')+'  '+ui.tools.lowDisk:ui.issue && ui.tab<4?t(ui.issue):
+  const notice=ui.closing?t('quitStopping'):ui.tab===6?'':ui.tools.lowDisk?t('qNoSpace')+'  '+ui.tools.lowDisk:ui.issue && ui.tab<4?t(ui.issue):
     ui.tab!==4 && ui.tools.downloadStatus || ui.notice
   const hints=ui.tab>=3 || ready ? help : t('reading')
   const footer=notice ? [title(notice,gold),widthOf(notice+hints)+8<=w?sub('    '+hints):''] : sub(hints)
   all.push(inset(w,raised,footer))
-  if(ui.tools.exportPrompt || ui.trialSave){
+  if((ui.tools.exportPrompt || ui.trialSave) && !(ui.tab===6 && ui.bank.locked)){
     const dialog=exportDialog(ui,w,height)
     return all.map((line,i)=>dialog.lines[i-dialog.top] ??
       (i===height-1?row(w,bg):row(w,bg,line.spans.map(s=>muted(s.text)))))

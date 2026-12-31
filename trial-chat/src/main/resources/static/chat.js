@@ -9,11 +9,18 @@ const preferredId = Number(new URLSearchParams(location.search).get('trial'))
 const preferredFile = new URLSearchParams(location.search).get('gguf')
 const modelId = event => event.gguf || event.trial
 const fileById = id => data?.ggufs?.find(file=>file.id===id)
+const isTrialBF16 = row => !!row && !row.profile && data?.precision==='BF16'
+const savedBF16 = row => isTrialBF16(row) && data.bf16TrialRequests && data.bf16Trials?.includes(row.id)
+const liveBF16 = row => isTrialBF16(row) && data.bf16TrialRequests && data.bf16Adapters && !savedBF16(row)
+const canConnect = row => !!row && (!isTrialBF16(row) || savedBF16(row) || liveBF16(row))
+const precisionLabel = row => liveBF16(row)?'BF16 · LoRA':row?.nvfp4_mode ? row.profile+' · '+row.nvfp4_mode : row?.profile || data?.precision || '—'
+const trialHint = row => savedBF16(row)?'mergedHint':liveBF16(row)?'adapterHint':'needBase'
 const iqProfile = row => ['IQ2_S','IQ2_M','IQ3_S'].includes(row?.profile)
 const canBF16 = row => row?.profile==='NVFP4' && !!data?.nvfp4Inputs && !!data?.bf16Requests
 const canFP4 = row => iqProfile(row) ? !!data?.iqFp4 :
   row?.profile ? data?.nativeFp4 && row.profile==='NVFP4' && (!row.nvfp4_mode || data?.nvfp4Inputs) : data?.blackwell
 function defaultActivation(row){
+  if(isTrialBF16(row))return 'bf16'
   if(row?.nvfp4_mode==='W4A16' && canBF16(row))return 'bf16'
   if(row?.nvfp4_mode==='W4A8' || row?.nvfp4_mode==='W4A16')return 'q8'
   return canFP4(row) && !iqProfile(row)?'fp4':'q8'
@@ -22,6 +29,7 @@ let data, selected, connected, filter = false, running = false, closed = false
 let history = [], controller, stopping = false
 let waiting = [], generating = false
 let serverActive=false
+let previousKV='Q8', connectedOptions
 function updateUsage(used=0,limit=Number($('ctxSelect').value)) {
   if(!limit)return
   const ratio=100*used/limit
@@ -36,7 +44,7 @@ function memoryOptions(catalog) {
   if(catalog.gpu)$('online').title=catalog.gpu
   for(const [id,values,initial] of [
     ['ctxSelect',catalog.contexts || [16384],String(catalog.context)],
-    ['kvSelect',catalog.caches || ['Q8'],'Q8']
+    ['kvSelect',[...(catalog.caches || ['Q8']),'BF16'],'Q8']
   ]) {
     const select=$(id)
     const previous=select.value || initial
@@ -48,11 +56,12 @@ function memoryOptions(catalog) {
 let placement = ''
 function markConnected(event) {
   connected=modelId(event)
+  connectedOptions=event
   serverActive=true
   if(event.context)$('ctxSelect').value=String(event.context)
   if(event.kv)$('kvSelect').value=event.kv
   if(event.activation)$('activation').value=event.activation
-  placement=Number.isInteger(event.gpuLayers) && Number.isInteger(event.cpuLayers)
+  placement=event.kv==='BF16' ? ' · GPU / RAM' : Number.isInteger(event.gpuLayers) && Number.isInteger(event.cpuLayers)
     ? ' · GPU '+event.gpuLayers+' · CPU '+event.cpuLayers
     : ''
 }
@@ -118,7 +127,7 @@ function state(key,error=false,...values) {
 function controls() {
   const blocked=closed || running || stopping
   const ready=connected && connected===selected?.id
-  $('connect').disabled=blocked || !selected
+  $('connect').disabled=blocked || !canConnect(selected)
   $('connect').textContent=ready?t('connected'):selected?t('connect',label(selected.id)):t('connectAny')
   $('connect').hidden=!!ready || !!timer
   $('cancelLoad').disabled=stopping || closed
@@ -131,11 +140,22 @@ function controls() {
   }
   $('gguf').disabled=blocked
   const nv=selected?.profile==='NVFP4'
+  const native=isTrialBF16(selected)
   const inputs=$('activation').options
   inputs[0].textContent=iqProfile(selected)?t('iqPrefill'):nv?'W4A4 · Blackwell FP4':'Blackwell FP4'
   inputs[1].textContent=nv?'W4A8 · Q8':'Q8'
-  inputs[2].hidden=inputs[2].disabled=!canBF16(selected)
-  if(!canFP4(selected) && !canBF16(selected)) {
+  inputs[2].textContent=native?'BF16':'W4A16 · BF16'
+  inputs[2].hidden=inputs[2].disabled=!native && !canBF16(selected)
+  const kv=$('kvSelect')
+  for(const opt of kv.options)opt.hidden=opt.disabled=(opt.value==='BF16')!==native
+  if(native){
+    if(kv.value && kv.value!=='BF16')previousKV=kv.value
+    kv.value='BF16'
+    $('activation').value='bf16'
+    kv.disabled=$('activation').disabled=true
+    kv.title=$('activation').title=t(trialHint(selected))
+  } else if(kv.value==='BF16')kv.value=previousKV
+  if(!native && !canFP4(selected) && !canBF16(selected)) {
     $('activation').disabled=true
     $('activation').title=t('nativeFP4')
   } else if(iqProfile(selected) && !ready) $('activation').title=t('iqHelp')
@@ -208,11 +228,13 @@ function intro() {
   const ready=selected && selected.id===connected
   $('title').textContent=ready?t('chatWith',label(connected)):selected?label(selected.id):t('choose')
   $('description').textContent=selected?.profile
-    ? t('fileHint',selected.profile,(selected.size/2**30).toFixed(2)) : selected
+    ? t('fileHint',precisionLabel(selected),(selected.size/2**30).toFixed(2)) : selected
     ? t('description',selected.refused,selected.kl.toFixed(6),selected.layers)
     : t(data?.ggufs?.length?'chooseFile':'chooseHint')
-  $('gguf').value=selected?.profile ? selected.id : ''
-  if(data)$('precision').textContent=selected?.profile || data.precision || '—'
+  if(isTrialBF16(selected))$('description').textContent+=' '+t(trialHint(selected))
+  $('gguf').value=selected?.profile ? selected.id : savedBF16(selected)?'trial-'+selected.id:''
+  $('modelName').textContent=data?.modelName || '—'
+  $('precision').textContent=precisionLabel(selected)
   if(selected?.nvfp4_mode && !ready && (
       (selected.nvfp4_mode==='W4A16' && !canBF16(selected)) ||
       (selected.nvfp4_mode==='W4A4' && !canFP4(selected)))){
@@ -227,7 +249,9 @@ function choose(row) {
     reset()
     selected=row
     $('activation').options[0].disabled=!canFP4(row)
-    if (connected!==row.id) {
+    if(connected===row.id && connectedOptions){
+      markConnected(connectedOptions)
+    } else {
       $('activation').value=defaultActivation(row)
     }
     state(connected===row.id?'connected':'ready')
@@ -283,12 +307,14 @@ async function load(initial=false) {
       connected=selected=null;reset()
     }
     data=next
-    $('ggufPicker').hidden=!data.ggufs?.length
+    const merged=data.trials.filter(savedBF16)
+    $('ggufPicker').hidden=!data.ggufs?.length && !merged.length
     const placeholder=new Option(t('pickModel'),'')
     placeholder.dataset.i18n='pickModel'
     placeholder.disabled=true
-    $('gguf').replaceChildren(placeholder,...(data.ggufs||[]).map(x=>new Option(x.profile+' · '+x.name,x.id)))
-    $('gguf').value=selected?.profile ? selected.id : ''
+    $('gguf').replaceChildren(placeholder,
+      ...merged.map(x=>new Option('BF16 · '+label(x.id),'trial-'+x.id)),
+      ...(data.ggufs||[]).map(x=>new Option(precisionLabel(x)+' · '+x.name,x.id)))
     data.trials.sort((a,b)=>b.id-a.id)
     $('precision').textContent=data.precision||'—'
     if(initial)memoryOptions(data)
@@ -318,7 +344,7 @@ function append(role,text) {
   if(role==='user') item.textContent=text
   else {
     const title=document.createElement('strong')
-    title.textContent='Gemma 4 · '+label(selected.id)
+    title.textContent=selected.profile?label(selected.id):[data.modelName,label(selected.id)].filter(Boolean).join(' · ')
     const body=document.createElement('div')
     body.className='body'
     item.append(title,body,document.createElement('small'))
@@ -347,7 +373,7 @@ async function* readStream(response) {
   } finally {reader.releaseLock()}
 }
 async function run(prompt,thinking=$('level').value) {
-  if(running || closed || !selected || stopping) return
+  if(running || closed || !canConnect(selected) || stopping) return
   running=true
   generating=!!prompt
   controller=new AbortController()
@@ -498,7 +524,11 @@ $('language').onchange=()=>{
   if(follow)view.scrollTop=view.scrollHeight
 }
 $('find').oninput=list
-$('gguf').onchange=()=>{const row=fileById($('gguf').value);if(row)choose(row)}
+$('gguf').onchange=()=>{
+  const id=$('gguf').value
+  const row=fileById(id) || data.trials.find(x=>'trial-'+x.id===id && savedBF16(x))
+  if(row)choose(row)
+}
 $('passed').onclick=()=>{filter=true;list()}
 $('all').onclick=()=>{filter=false;list()}
 $('drawer').onclick=()=>document.body.classList.toggle('open')

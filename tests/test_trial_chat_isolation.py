@@ -14,6 +14,98 @@ from unittest.mock import Mock, patch
 
 
 class TrialChatIsolation(unittest.TestCase):
+    def test_merged_bf16_request_uses_native_child_once(self):
+        from heretic import trial_chat as chat
+
+        snapshot = SimpleNamespace(precision="BF16", run_id="a"*32, layer_model="b"*64)
+        folder = Path("output") / "Merged"
+        plan = {"layers": [{} for _ in range(40)]}
+        req = dict(trial=62, run=snapshot.run_id, kv="BF16", activation="bf16", context=16384)
+        engine = chat.Engine()
+        with (patch.object(chat, "selection", return_value=(snapshot, folder, plan)),
+              patch.object(chat, "emit"), patch.object(chat.subprocess, "Popen") as child,
+              patch.object(engine, "request") as rpc):
+            child.return_value.poll.return_value = None
+            for changes in ({"activation": "q8"}, {"kv": "Q8"}, {"context": 123}):
+                with self.assertRaises(ValueError):
+                    engine.connect({**req, **changes})
+            child.assert_not_called()
+            engine.connect(req)
+            engine.connect(req)
+            child.assert_called_once()
+            self.assertEqual(child.call_args.args[0][-1], "heretic.trial_chat_bf16")
+            rpc.assert_called_once_with("load", folder=str(folder), **req)
+            self.assertEqual(engine.selected, 62)
+
+    def test_bf16_export_must_match_completed_trial(self):
+        from heretic import history_export, trial_chat_bf16 as native
+
+        snapshot = SimpleNamespace(run_id="a"*32, layer_model="b"*64)
+        plan = {"layers": [{"slot": 1}]}
+        saved = (Path("output") / "Merged", plan)
+        with (patch.object(history_export, "selected_trial", return_value=({"parameters": plan},)),
+              patch.object(native, "can_replay", return_value=False) as replay,
+              patch.object(native, "exports") as catalog):
+            for matches in ([], [saved, saved], [(saved[0], {"layers": [{"slot": 2}]})]):
+                catalog.return_value = {62: matches}
+                with self.assertRaises(ValueError):
+                    native.resolve(Path("journal"), snapshot, 62)
+            catalog.return_value = {62: [saved]}
+            self.assertEqual(native.resolve(Path("journal"), snapshot, 62), saved)
+            replay.return_value = True
+            self.assertEqual(native.resolve(Path("journal"), snapshot, 61), (native.MODEL, plan))
+            self.assertEqual(native.resolve(Path("journal"), snapshot, 62), saved)
+
+    def test_bf16_live_lora_switch_reuses_only_original_base(self):
+        from heretic import trial_chat as chat
+
+        snapshot = SimpleNamespace(precision="BF16", run_id="a"*32, layer_model="b"*64)
+        plan = {"layers": [{} for _ in range(40)]}
+        req = dict(run=snapshot.run_id, kv="BF16", activation="bf16", context=16384)
+        engine = chat.Engine()
+        with (patch.object(chat, "selection", return_value=(snapshot, chat.MODEL, plan)) as select,
+              patch.object(chat, "emit"), patch.object(chat.subprocess, "Popen") as child,
+              patch.object(engine, "request") as rpc):
+            child.return_value.poll.return_value = None
+            for number in (22, 43, 43):
+                engine.connect(dict(req, trial=number))
+            child.assert_called_once()
+            self.assertEqual(rpc.call_count, 2)
+            rpc.assert_called_with("adapter", trial=43, run=snapshot.run_id)
+            self.assertEqual(engine.selected, 43)
+            merged = Path("output") / "Merged"
+            select.return_value = snapshot, merged, plan
+            engine.connect(dict(req, trial=62))
+            self.assertEqual(child.call_count, 2)
+            rpc.assert_called_with("load", folder=str(merged), trial=62, **req)
+
+    def test_bf16_adapter_change_clears_old_targets_and_kv(self):
+        from heretic import history_export, trial_chat_bf16 as native
+
+        decoder = native.BF16Decoder()
+        decoder.base_run = "a"*32
+        attn, mlp = Mock(), Mock()
+        net = Mock()
+        net.get_submodule.side_effect = {"attn":attn, "mlp":mlp}.__getitem__
+        decoder.runtime = SimpleNamespace(net=net, store=SimpleNamespace(signature="b"*64),
+                                          device="mock", names={id(attn):"attn.weight", id(mlp):"mlp.weight"})
+        with (patch.object(native, "staged_journal", return_value=Path("journal")),
+              patch.object(native.chat, "emit"), patch.object(native, "_lora_hook"),
+              patch.object(history_export, "selected_trial", return_value=({"parameters":{}}, None, 50, None)),
+              patch.object(history_export, "factors", side_effect=[
+                  {"attn.weight":1, "mlp.weight":2}, {"attn.weight":3}])):
+            decoder.attach(dict(run=decoder.base_run, trial=22))
+            decoder.cache = decoder.logits = object()
+            decoder.attach(dict(run=decoder.base_run, trial=1))
+            self.assertIsNone(decoder.cache)
+            self.assertIsNone(decoder.logits)
+            self.assertEqual(decoder.selected, 1)
+            self.assertEqual(len(decoder.hooks), 1)
+            mlp.register_forward_hook.return_value.remove.assert_called_once()
+            attn.register_forward_hook.return_value.remove.assert_called_once()
+            decoder.close()
+            self.assertEqual(decoder.hooks, [])
+
     def test_decoder_imports_without_torch(self):
         src = Path(__file__).resolve().parents[1] / "src"
         check = """

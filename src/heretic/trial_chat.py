@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local chat on a completed Gemma 4 staged trial or a native standalone GGUF."""
+"""Local chat on quantized trials, Qwen4 BF16 trials or saved GGUF files."""
 from __future__ import annotations
 
 import codecs
@@ -66,13 +66,26 @@ def catalog():
     from .quantization import models
     from .quant_portable_serving import servable
     from .trial_runtime import iq_prefill_available, nvfp4_available
+    from .tui_status import model_label
+    from .trial_chat_bf16 import can_replay, exports
 
     path = staged_journal()
     s = Snapshot.read(path) if path.exists() else Snapshot()
     gpu = json.loads(os.environ.get("HERETIC_CHAT_GPU", "{}"))
+    saved = exports(s) if s.precision == "BF16" else {}
+    files = []
+    for item, _, meta in models():
+        if not servable(meta):
+            continue
+        # The first Qwen4 exporter predates the explicit mode field.
+        if meta.get("recipe") == "qwen4-35b-a3b-w4a4-ple8-v1" and not item.get("nvfp4_mode"):
+            item = dict(item, nvfp4_mode="W4A4")
+        files.append(item)
     return dict(project=PROJECT_ID, run=s.run_id, precision=s.precision, finished=s.finished, total=s.total,
+                modelName=model_label(MODEL), bf16Trials=sorted(i for i,v in saved.items() if len(v)==1),
+                bf16Adapters=s.precision == "BF16" and can_replay(path, s),
                 gpu=gpu.get("name"), blackwell=gpu.get("cc") == "12.0" and s.precision == "NVFP4",
-                ggufs=[item for item, _, meta in models() if servable(meta)], nativeFp4=gpu.get("cc") == "12.0",
+                ggufs=files, nativeFp4=gpu.get("cc") == "12.0",
                 iqFp4=iq_prefill_available(gpu),
                 nvfp4Inputs=nvfp4_available(gpu),
                 preferred=s.preferred, limit=s.kl_limit, baseline=s.baseline,
@@ -113,12 +126,16 @@ def selection(req):
     s = Snapshot.read(path)
     if not s.finished and marker_busy(path.with_suffix(".jsonl.active")):
         raise ValueError("탐색이 진행 중입니다. 결과 선택 메뉴가 열리면 다시 시도하세요.")
-    if not s.staged or s.precision not in FORMATS:
-        raise ValueError("양자화된 4단계 ARA 기록을 선택해 주세요.")
+    if not s.staged or (s.precision != "BF16" and s.precision not in FORMATS):
+        raise ValueError("완료된 4단계 ARA 탐색 기록이 필요합니다.")
     if not re.fullmatch("[0-9a-f]{32}", s.run_id) or s.run_id != req["run"]:
         raise ValueError("탐색 기록이 바뀌었습니다. 목록을 새로 고쳐 주세요.")
     if req["trial"] not in {i for i, _, _ in s.scores}:
         raise ValueError("완료된 Trial만 선택할 수 있습니다.")
+    if s.precision == "BF16":
+        from .trial_chat_bf16 import resolve
+        folder, plan = resolve(path, s, req["trial"])
+        return s, folder, plan
     settings = digest = plan = None
     indices = {}
     with path.open("rb") as journal:
@@ -598,6 +615,10 @@ class Engine:
         if req.get("gguf"):
             return self.connect_gguf(req, ceiling)
         s, digest, plan = selection(req)
+        if s.precision == "BF16":
+            return self.connect_bf16(req, s, digest, plan)
+        if req.get("activation") == "bf16" or req.get("kv") == "BF16":
+            raise ValueError("BF16 설정은 BF16 Trial에서만 사용할 수 있습니다.")
         from .trial_runtime import configure, ensure_torch
         if self.decoder is None or self.kv != req.get("kv", "Q8") or (
                 self.identity and self.identity[0] == "gguf"):
@@ -617,6 +638,33 @@ class Engine:
         self.close()
         self.load(s, digest, req, plan, ceiling)
 
+    def connect_bf16(self, req, s, folder, plan):
+        from .trial_chat_bf16 import validate_options
+        width = validate_options(req)
+        # Only the unmodified base can be shared across trial numbers.
+        identity = ("bf16", s.run_id, s.layer_model, folder, width,
+                    None if folder == MODEL else req["trial"])
+        if self.identity == identity and self.decoder and self.decoder.poll() is None:
+            if self.selected != req["trial"]:
+                self.selected = None
+                self.request("adapter", trial=req["trial"], run=s.run_id)
+                self.selected = req["trial"]
+            return
+        self.close()
+        self.portable = False
+        self.width, self.kv, self.activation = width, "BF16", "bf16"
+        self.layer_count = len(plan["layers"])
+        self.gpu_layers = 0  # Dynamic pages have no static layer split.
+        emit("status", text=f"Trial #{req['trial']} · BF16 · {folder.name}")
+        self.decoder = subprocess.Popen(
+            [sys.executable, "-u", "-m", "heretic.trial_chat_bf16"],
+            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.request("load", trial=req["trial"], run=s.run_id, folder=str(folder),
+                     context=width, kv=self.kv, activation=self.activation)
+        self.identity, self.selected = identity, req["trial"]
+
     def attach_trial(self, s, req, plan):
         from .trial_engine import _scratch
         from .trial_gguf import write_adapter_pairs
@@ -631,6 +679,9 @@ class Engine:
         self.selected = req["trial"]
 
     def generate(self, req):
+        if self.identity and self.identity[0] == "bf16":
+            return self.request("chat", trial=self.selected, thinking=req["thinking"],
+                                messages=req["messages"])
         tokens = None
         try:
             tokens, budget = self.prompt(req)
@@ -770,8 +821,26 @@ class Decoder:
         emit("prefill", count=pos, rate=round(pos/max(prefill, .001), 1), budget=budget)
         return pos
 
-    def stream(self, batch, chain, pos, budget, max_output=ANSWER, *, prompt=()):
-        lib, ctx = self.lib, self.ctx
+    def sample(self, chain):
+        return self.lib.llama_sampler_sample(chain, self.ctx, -1)
+
+    def is_eog(self, token):
+        return self.lib.llama_vocab_is_eog(self.vocab, token)
+
+    def piece(self, token, buf):
+        size = self.lib.llama_token_to_piece(self.vocab, token, buf, len(buf), 0, False)
+        if size < 0:
+            raise RuntimeError("토큰 디코딩 실패")
+        return buf.raw[:size]
+
+    def block_token(self, blocked):
+        logits = self.lib.llama_get_logits_ith(self.ctx, -1)
+        if not logits or not 0 <= blocked < self.lib.llama_vocab_n_tokens(self.vocab):
+            raise RuntimeError("반복 복구를 위한 출력 분포를 확인할 수 없습니다.")
+        logits[blocked] = -float("inf")
+
+    def stream(self, batch, chain, pos, budget, max_output=ANSWER, *, prompt=(), sink=None):
+        publish = sink or emit
         begin, end = self.begin, self.end
         eos = set(self.config["eos_token_id"])
         # A forced thinking limit can cut a UTF-8 character between tokens.
@@ -792,28 +861,25 @@ class Decoder:
         reason = "stop"
 
         def raw_piece(token):
-            size = lib.llama_token_to_piece(self.vocab, token, buf, len(buf), 0, False)
-            if size < 0:
-                raise RuntimeError("토큰 디코딩 실패")
-            return buf.raw[:size]
+            return self.piece(token, buf)
 
         def flush():
             nonlocal last, text, reasoning
             last = time.monotonic()
             n = answers + thoughts + discarded
             rate = round((n-1) / max(.001, last-first), 1) if n>1 else 0
-            emit("delta", text=text, reasoning=reasoning, rate=rate, answers=answers,
+            publish("delta", text=text, reasoning=reasoning, rate=rate, answers=answers,
                  thoughts=thoughts, thinking=thinking, used=pos, context=self.width)
             text = reasoning = ""
 
         while answers < max_output and pos < self.width-1:
-            token = lib.llama_sampler_sample(chain, ctx, -1)
+            token = self.sample(chain)
             if token < 0:
                 raise RuntimeError("토큰 생성 실패")
             now = time.monotonic()
             if first is None:
                 first = now
-            stop = token in eos or lib.llama_vocab_is_eog(self.vocab, token)
+            stop = token in eos or self.is_eog(token)
             if thinking:
                 recent.append(token)
                 if len(recent) > 192:
@@ -826,7 +892,7 @@ class Decoder:
                     thought_tokens.append(end)
                     flush()
                     if loop:
-                        emit("loop", period=loop, thoughts=thoughts)
+                        publish("loop", period=loop, thoughts=thoughts)
                     continue
                 thought_tokens.append(token)
                 reasoning += thought_pending.decode(raw_piece(token))
@@ -853,7 +919,7 @@ class Decoder:
                     prefix = b"".join(answer_pieces).decode("utf-8", "replace")
                     retry = retry_start is None and bool(prompt)
                     pos = len(prompt) + len(thought_tokens) + answers
-                    emit("loop", channel="answer", retry=retry, period=period, prefix=prefix,
+                    publish("loop", channel="answer", retry=retry, period=period, prefix=prefix,
                          answers=answers, thoughts=thoughts, used=pos, context=self.width)
                     if not retry:
                         reason = "repetition"
@@ -864,10 +930,7 @@ class Decoder:
                     pos = self.prefill(batch, [*prompt, *thought_tokens, *answer_tokens], budget)
                     # This sampler is stateless apart from its RNG. Exclude only the
                     # first token of the rejected continuation for this one draw.
-                    logits = lib.llama_get_logits_ith(ctx, -1)
-                    if not logits or not 0 <= blocked < lib.llama_vocab_n_tokens(self.vocab):
-                        raise RuntimeError("반복 복구를 위한 출력 분포를 확인할 수 없습니다.")
-                    logits[blocked] = -float("inf")
+                    self.block_token(blocked)
                     continue
                 text += pending.decode(raw)
             if last is None or now-last >= .06:
@@ -881,7 +944,7 @@ class Decoder:
         flush()
         if not answers and reason != "repetition":
             raise RuntimeError("모델이 답변 없이 종료되었습니다. Thinking 단계를 낮춰 다시 시도해 주세요.")
-        emit("done", trial=self.selected, reason=reason, context=self.width, kv=self.kv, used=pos,
+        publish("done", trial=self.selected, reason=reason, context=self.width, kv=self.kv, used=pos,
              activation=self.activation, gpuLayers=self.gpu_layers, cpuLayers=self.layer_count - self.gpu_layers)
 
 
@@ -931,7 +994,7 @@ def worker():
         for line in sys.stdin:
             try:
                 request = json.loads(line)
-                if gpu["cc"] != "12.0" and not request.get("gguf"):
+                if gpu["cc"] != "12.0" and not request.get("gguf") and request.get("activation") != "bf16":
                     request["activation"] = "q8"
                 engine.connect(request)
                 if request["messages"]:

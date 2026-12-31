@@ -197,7 +197,7 @@ export class Session {
     const list=this.historyRows
     const row=list[this.historyWindow(list.length).focus]
     if (!row) {this.notice=this.t('noResults');return}
-    if (!this.study.staged || this.study.precision==='BF16') {this.notice=this.t('chatFormat');return}
+    if (!this.study.staged) {this.notice=this.t('chatFormat');return}
     this.notice=this.t('chatOpening',row[0])
     this.tools.web('open',row[0])
   }

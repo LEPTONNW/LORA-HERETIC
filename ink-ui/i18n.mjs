@@ -285,7 +285,7 @@ const strings = {
   histRefusals:['거부 수 · 거부율','Refusals · Rate','拒答数 · 拒答率','拒否数 · 拒否率'],
   wheel:['휠 스크롤','Wheel scroll','滚轮滚动','ホイールで移動'],
   webChat:['웹 채팅','Web chat','网页聊天','Web チャット'],
-  chatFormat:['웹 채팅은 양자화한 4단계 ARA 기록을 지원합니다.','Web chat requires a quantized 4-stage ARA run.','网页聊天需要量化的四阶段 ARA 记录。','Web チャットには量子化済みの 4 段階 ARA 記録が必要です。'],
+  chatFormat:['웹 채팅에 4단계 ARA 기록이 필요합니다.','Web chat requires a four-stage ARA run.','网页聊天需要四阶段 ARA 记录。','Web チャットには 4 段階の ARA 記録が必要です。'],
   chatOpening:['Trial #{0} 웹 채팅 여는 중…','Opening chat for Trial #{0}…','正在打开试验 #{0} 的聊天…','試行 #{0} のチャットを開いています…'],
   chatOpened:['웹에서 Trial #{0} 연결을 누르세요.','Connect Trial #{0} in the browser.','请在网页中连接试验 #{0}。','ブラウザーで試行 #{0} に接続してください。'],
   chatFailed:['웹 채팅을 열지 못했습니다. 실행 로그를 확인하세요.','Could not open web chat. See logs.','无法打开网页聊天，请查看日志。','Web チャットを開けません。ログを確認してください。'],

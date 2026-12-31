@@ -229,10 +229,57 @@ def saved_gguf(browser, width):
     print("PASS",width,"GGUF connect, send, switch and FP4")
 
 
+def bf16_choices(browser, width):
+    """Inspect load requests in the browser mock. No model or HTTP server is used."""
+    page=browser.new_page(viewport=dict(width=width,height=840), locale="ko-KR")
+    meta=dict(catalog, precision="BF16", modelName="Qwen4 35B A3B", blackwell=False,
+              bf16Trials=[62], bf16Adapters=True, bf16TrialRequests=True, bf16Requests=True, nvfp4Inputs=True,
+              trials=[dict(id=i,refused=10,kl=0.037,layers=40) for i in (61,62)],total=2,
+              ggufs=[dict(id=key,profile="NVFP4",nvfp4_mode=mode,size=17*2**30,name="Qwen4 "+mode)
+                     for key,mode in (("a"*32,"W4A4"),("b"*32,"W4A16"))])
+    page.route("**/*",route)
+    page.route(URL+"api/trials",lambda request:request.fulfill(json=meta))
+    page.add_init_script(MOCK+"\nactive={loaded:false};")
+    page.goto(URL+"?trial=62")
+    expect(page.locator("#modelName")).to_have_text("Qwen4 35B A3B")
+    expect(page.locator("#gguf")).to_have_value("trial-62")
+    assert page.evaluate("!window.lastLoad")
+    for key,kv,activation in (("trial-62","BF16","bf16"),("a"*32,"Q8","fp4"),("b"*32,"Q8","bf16")):
+        if width<=820:
+            page.locator("#drawer").click()
+        page.select_option("#gguf",key)
+        if width<=820 and page.evaluate("document.body.classList.contains('open')"):
+            page.locator("#shade").click(position={"x":width-5,"y":300})
+        page.locator("#connect").click()
+        expect(page.locator("#prompt")).to_be_enabled()
+        req=page.evaluate("lastLoad")
+        assert (req["kv"],req["activation"])==(kv,activation)
+        if key=="trial-62":
+            assert req["trial"]==62 and req["run"]==meta["run"] and "gguf" not in req
+        else:
+            assert req["trial"]==0 and req["gguf"]==key and "run" not in req
+        page.locator("#unload").click()
+        expect(page.locator("#connect")).to_be_enabled()
+    if width<=820:
+        page.locator("#drawer").click()
+    page.locator('#trials [data-id="61"]').click()
+    expect(page.locator("#precision")).to_have_text("BF16 · LoRA")
+    expect(page.locator("#connect")).to_be_enabled()
+    page.locator("#connect").click()
+    expect(page.locator("#prompt")).to_be_enabled()
+    req=page.evaluate("lastLoad")
+    assert req["trial"]==61 and req["run"]==meta["run"] and "gguf" not in req
+    assert req["activation"]=="bf16" and req["kv"]=="BF16"
+    assert not page.evaluate("sent.length")
+    page.close()
+    print("PASS",width,"Qwen4 BF16 LoRA / merged / W4A4 / W4A16 routing")
+
+
 if __name__=="__main__":
     with sync_playwright() as p:
         chrome=p.chromium.launch(channel="chrome",headless=True)
         for width in (1360,390):
             run(chrome,width)
             saved_gguf(chrome,width)
+            bf16_choices(chrome,width)
         chrome.close()

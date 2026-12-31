@@ -97,7 +97,7 @@ public class TrialChat {
             if (!query.waitFor(10,TimeUnit.SECONDS) || line == null || query.exitValue()!=0)
                 throw new IOException("Checkpoint unavailable");
             return ((com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(line))
-                .put("bf16Requests",true);
+                .put("bf16Requests",true).put("bf16TrialRequests",true);
         } finally {
             if (query.isAlive()) query.destroyForcibly();
         }
@@ -128,11 +128,13 @@ public class TrialChat {
         boolean validModel=req.gguf().isEmpty()
             ? req.trial()>0 && req.run()!=null && req.run().matches("[a-f0-9]{32}")
             : req.trial()==0 && req.gguf().matches("[a-f0-9]{32}");
-        if (!validModel ||
+        boolean bf16Trial=req.gguf().isEmpty() && "bf16".equals(req.activation());
+        boolean validPrecision=bf16Trial ? "BF16".equals(req.kv()) :
+            List.of("Q4","NVFP4","Q8","FP16").contains(req.kv()) &&
+            (req.gguf().isEmpty()?List.of("fp4","q8"):List.of("auto","fp4","q8","bf16")).contains(req.activation());
+        if (!validModel || !validPrecision ||
             req.thinking()==null || !List.of("off","low","medium","high","xhigh","max").contains(req.thinking()) ||
             !List.of(16384,32768,65536,131072,163840,262144).contains(req.context()) ||
-            !List.of("Q4","NVFP4","Q8","FP16").contains(req.kv()) ||
-            !(req.gguf().isEmpty()?List.of("fp4","q8"):List.of("auto","fp4","q8","bf16")).contains(req.activation()) ||
             req.messages()==null || req.messages().size()>65535 ||
             (load ? !req.messages().isEmpty() : req.messages().size()%2!=1))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);

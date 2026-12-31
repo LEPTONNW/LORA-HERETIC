@@ -40,7 +40,7 @@ window.fetch = async (url,opts={})=>{
   if(url==='/api/load'){
     const req=JSON.parse(opts.body);
     window.lastLoad=req;
-    active={...active,loaded:true,trial:req.trial,gguf:req.gguf,context:req.context,kv:req.kv,activation:req.activation};
+    active={...active,loaded:true,trial:req.trial,gguf:req.gguf,original:req.original,context:req.context,kv:req.kv,activation:req.activation};
     return new Response(JSON.stringify({...active,type:'done'})+'\\n')
   }
   if(url!=='/api/chat')return nativeFetch(url,opts);
@@ -229,10 +229,48 @@ def saved_gguf(browser, width):
     print("PASS",width,"GGUF connect, send, switch and FP4")
 
 
+def original_bf16(browser, width):
+    page=browser.new_page(viewport=dict(width=width,height=840), locale="ko-KR")
+    original=dict(id="original",original="e"*32,name="Qwen4 35B A3B",layers=40)
+    meta=dict(catalog, modelName=original["name"], originalRequests=True, originalModel=original,
+              bf16Kv=["BF16","Q8","NVFP4"],
+              precision=None, run=None, trials=[], total=0, ggufs=[])
+    page.route("**/*",route)
+    page.route(URL+"api/trials",lambda r:r.fulfill(json=meta))
+    page.add_init_script(MOCK+"\nactive={loaded:false};")
+    page.goto(URL+"?original=1")
+    expect(page.locator("#gguf")).to_have_value("original")
+    expect(page.locator("#title")).to_have_text("원본 모델")
+    expect(page.locator("#kvSelect")).to_have_value("BF16")
+    expect(page.locator("#activation")).to_have_value("bf16")
+    assert not page.evaluate("window.lastLoad")
+    expect(page.locator("#kvSelect")).to_be_enabled()
+    expect(page.locator("#activation")).to_be_disabled()
+    assert page.eval_on_selector_all("#kvSelect option:enabled", "opts=>opts.map(o=>o.value).sort()")==["BF16","NVFP4","Q8"]
+    page.select_option("#kvSelect","NVFP4")
+    page.locator("#connect").click()
+    expect(page.locator("#prompt")).to_be_enabled()
+    req=page.evaluate("lastLoad")
+    assert req["original"]==original["original"] and req["trial"]==0
+    assert req["kv"]=="NVFP4" and req["activation"]=="bf16"
+    expect(page.locator("#kvSelect")).to_be_disabled()
+    assert "run" not in req and "gguf" not in req
+    page.locator("#prompt").fill("안녕")
+    page.locator("#prompt").press("Enter")
+    page.wait_for_function("sent.length===1")
+    assert page.evaluate("sent[0].original")==original["original"]
+    assert page.evaluate("sent[0].kv")=="NVFP4"
+    page.evaluate("chunk({type:'delta',text:'안녕',reasoning:'',thoughts:0,answers:1,rate:1});endChat()")
+    expect(page.locator("#active")).to_contain_text("원본 모델")
+    page.close()
+    print("PASS",width,"original BF16 without trial records")
+
+
 def bf16_choices(browser, width):
     """Inspect load requests in the browser mock. No model or HTTP server is used."""
     page=browser.new_page(viewport=dict(width=width,height=840), locale="ko-KR")
     meta=dict(catalog, precision="BF16", modelName="Qwen4 35B A3B", blackwell=False,
+              bf16Kv=["BF16","Q8","NVFP4"],
               bf16Trials=[62], bf16Adapters=True, bf16TrialRequests=True, bf16Requests=True, nvfp4Inputs=True,
               trials=[dict(id=i,refused=10,kl=0.037,layers=40) for i in (61,62)],total=2,
               ggufs=[dict(id=key,profile="NVFP4",nvfp4_mode=mode,size=17*2**30,name="Qwen4 "+mode)
@@ -265,11 +303,12 @@ def bf16_choices(browser, width):
     page.locator('#trials [data-id="61"]').click()
     expect(page.locator("#precision")).to_have_text("BF16 · LoRA")
     expect(page.locator("#connect")).to_be_enabled()
+    page.select_option("#kvSelect","Q8")
     page.locator("#connect").click()
     expect(page.locator("#prompt")).to_be_enabled()
     req=page.evaluate("lastLoad")
     assert req["trial"]==61 and req["run"]==meta["run"] and "gguf" not in req
-    assert req["activation"]=="bf16" and req["kv"]=="BF16"
+    assert req["activation"]=="bf16" and req["kv"]=="Q8"
     assert not page.evaluate("sent.length")
     page.close()
     print("PASS",width,"Qwen4 BF16 LoRA / merged / W4A4 / W4A16 routing")
@@ -282,4 +321,5 @@ if __name__=="__main__":
             run(chrome,width)
             saved_gguf(chrome,width)
             bf16_choices(chrome,width)
+            original_bf16(chrome,width)
         chrome.close()

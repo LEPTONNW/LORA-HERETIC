@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Export a completed Trial directly from its journal and immutable layer bank."""
+"""Export a completed Trial or an explicitly selected, unscored reference."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from .project_paths import MODEL, OUTPUT, active_journal, checkpoint_model
 from .tui_status import model_label
 
 
-def selected_trial(path, number, run, signature, precision):
+def selected_trial(path, number, run, signature, precision, *, reference_sha256=None):
     # A retried Trial can have the same display number as a failed Optuna entry.
     # Only a COMPLETE journal record with that number may supply the plan.
     study, trials, completed = {}, {}, set()
@@ -45,6 +45,15 @@ def selected_trial(path, number, run, signature, precision):
     checkpoint_model(settings["model"], MODEL, path, signature)
     matches = [attrs for i, attrs in trials.items()
                if i in completed and attrs.get("index", i + 1) == number]
+    if reference_sha256 is not None:
+        from .reference_export import selection
+
+        if (precision != "BF16" or not run or not study.get("finished")
+                or any(attrs.get("index", i + 1) == number for i, attrs in trials.items())):
+            raise ValueError("참고 Trial 번호나 탐색 상태가 변경되었습니다.")
+        plan = selection(path, number, run, signature, reference_sha256)
+        rank = plan["reference_settings"]["rank"]
+        return dict(parameters=plan, scores=None), settings["max_shard_size"], rank, None
     if len(matches) != 1 or not matches[0].get("scores"):
         raise ValueError(f"완료된 Trial #{number}을 확인할 수 없습니다.")
     trial = matches[0]
@@ -166,29 +175,48 @@ def publish(folder, name):
     raise FileExistsError(name)
 
 
-def export(number, run, signature, precision, kind, notify):
+def export(number, run, signature, precision, kind, notify, *, reference_sha256=None):
     from .layer_stream import Checkpoint
 
     if kind not in ("adapter", "merged") or number < 1:
         raise ValueError("Invalid Trial selection")
     journal = active_journal()
-    trial, limit, rank, digest = selected_trial(journal, number, run, signature, precision)
+    trial, limit, rank, digest = selected_trial(journal, number, run, signature, precision,
+                                               reference_sha256=reference_sha256)
     store = Checkpoint(MODEL)
     if store.signature != signature:
         raise ValueError("현재 models의 원본 가중치가 선택한 Trial과 다릅니다.")
-    notify("bank")
     plan = trial["parameters"]
-    projections = factors(store, journal.parent, run, plan, rank)
+    refit = reference_sha256 is not None and plan["kind"] == "local_ara_refit"
+    if reference_sha256 is not None and not refit and kind != "merged":
+        raise ValueError("참고 Trial은 전체 BF16 병합본으로 저장하세요.")
+    if refit:
+        from . import oathburn_recipe
+        adapter_size = oathburn_recipe.estimate(store)
+    if reference_sha256 is None:
+        notify("bank")
+        projections = factors(store, journal.parent, run, plan, rank)
     OUTPUT.mkdir(exist_ok=True)
     if OUTPUT.resolve().is_relative_to(store.root):
         raise ValueError("output 경로가 원본 모델 폴더 안에 있습니다.")
     check(OUTPUT)
     size = (sum(e.length for e in store.entries.values()) if kind == "merged" else
+            adapter_size if refit else
             sum(p.a.nbytes + p.b.nbytes for p in projections.values()))
     required = size + FLOOR + 64 * 1024**2
+    if reference_sha256 is not None and not refit:
+        required += plan["source"]["bytes"]
     free = shutil.disk_usage(OUTPUT).free
     if free < required:
         raise OSError(f"저장 공간 부족 · 최소 {required / 2**30:.2f} GiB 필요 · {free / 2**30:.2f} GiB 남음")
+    if reference_sha256 is not None:
+        from . import reference_export
+
+        if refit:
+            projections = oathburn_recipe.refit(store, journal.parent / "references", plan, notify)
+        else:
+            projections = reference_export.factors(store, journal.parent / "references", notify)
+        plan["edited_tensors"] = sorted(projections)
     label = re.sub(r"[^\w.-]+", "-", model_label(MODEL)).strip("-.") or "Model"
     suffix = "LoRA" if kind == "adapter" else "Merged"
     name = f"{label}-Heretic-Trial-{number:03d}-{precision}-{suffix}"
@@ -205,6 +233,11 @@ def export(number, run, signature, precision, kind, notify):
                     export_kind=kind, plan=plan, scores=trial["scores"],
                     export_kl=dict(packed_text_sha256=digest, merged_gguf=pair) if pair else None,
                     saved_kl_measured=False)
+        if reference_sha256 is not None:
+            # The original study and the selected recipe must still agree at publication.
+            selected_trial(active_journal(), number, run, signature, precision,
+                           reference_sha256=reference_sha256)
+            meta.update(evaluated=False, origin="manual-reference")
         with (folder / "layerwise-ara.json").open("x", encoding="utf8") as file:
             json.dump(meta, file, ensure_ascii=False, indent=2, allow_nan=False)
         check()
@@ -222,6 +255,7 @@ def main():
     parser.add_argument("--signature", required=True)
     parser.add_argument("--precision", choices=("BF16", "Q4_K_M", "Q6_K", "Q8_0", "NVFP4"), required=True)
     parser.add_argument("--kind", choices=("adapter", "merged"), required=True)
+    parser.add_argument("--reference-sha256")
     args = parser.parse_args()
 
     def notify(event, **payload):
@@ -232,7 +266,8 @@ def main():
             notify("check")
             import torch
             torch.set_num_threads(min(4, torch.get_num_threads()))
-            dest = export(args.trial, args.run, args.signature, args.precision, args.kind, notify)
+            dest = export(args.trial, args.run, args.signature, args.precision, args.kind, notify,
+                          reference_sha256=args.reference_sha256)
             notify("done", folder=dest.name)
     except Exception as exc:
         notify("error", message=f"{type(exc).__name__}: {exc}")

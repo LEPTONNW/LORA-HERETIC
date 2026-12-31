@@ -7,20 +7,23 @@ const message = $('prompt')
 const smallScreen = matchMedia('(max-width:820px)')
 const preferredId = Number(new URLSearchParams(location.search).get('trial'))
 const preferredFile = new URLSearchParams(location.search).get('gguf')
-const modelId = event => event.gguf || event.trial
+const preferOriginal = new URLSearchParams(location.search).get('original')==='1'
+const modelId = event => event.original ? (event.original===data?.originalModel?.original?'original':null) : event.gguf || event.trial
+const originalRow = () => data?.originalRequests && data.originalModel
 const fileById = id => data?.ggufs?.find(file=>file.id===id)
-const isTrialBF16 = row => !!row && !row.profile && data?.precision==='BF16'
+const isTrialBF16 = row => !!row && !row.original && !row.profile && data?.precision==='BF16'
+const isNative = row => !!row?.original || isTrialBF16(row)
 const savedBF16 = row => isTrialBF16(row) && data.bf16TrialRequests && data.bf16Trials?.includes(row.id)
 const liveBF16 = row => isTrialBF16(row) && data.bf16TrialRequests && data.bf16Adapters && !savedBF16(row)
 const canConnect = row => !!row && (!isTrialBF16(row) || savedBF16(row) || liveBF16(row))
-const precisionLabel = row => liveBF16(row)?'BF16 · LoRA':row?.nvfp4_mode ? row.profile+' · '+row.nvfp4_mode : row?.profile || data?.precision || '—'
-const trialHint = row => savedBF16(row)?'mergedHint':liveBF16(row)?'adapterHint':'needBase'
+const precisionLabel = row => row?.original?'BF16':liveBF16(row)?'BF16 · LoRA':row?.nvfp4_mode ? row.profile+' · '+row.nvfp4_mode : row?.profile || data?.precision || '—'
+const trialHint = row => row?.original?'originalHint':savedBF16(row)?'mergedHint':liveBF16(row)?'adapterHint':'needBase'
 const iqProfile = row => ['IQ2_S','IQ2_M','IQ3_S'].includes(row?.profile)
 const canBF16 = row => row?.profile==='NVFP4' && !!data?.nvfp4Inputs && !!data?.bf16Requests
 const canFP4 = row => iqProfile(row) ? !!data?.iqFp4 :
   row?.profile ? data?.nativeFp4 && row.profile==='NVFP4' && (!row.nvfp4_mode || data?.nvfp4Inputs) : data?.blackwell
 function defaultActivation(row){
-  if(isTrialBF16(row))return 'bf16'
+  if(isNative(row))return 'bf16'
   if(row?.nvfp4_mode==='W4A16' && canBF16(row))return 'bf16'
   if(row?.nvfp4_mode==='W4A8' || row?.nvfp4_mode==='W4A16')return 'q8'
   return canFP4(row) && !iqProfile(row)?'fp4':'q8'
@@ -29,7 +32,7 @@ let data, selected, connected, filter = false, running = false, closed = false
 let history = [], controller, stopping = false
 let waiting = [], generating = false
 let serverActive=false
-let previousKV='Q8', connectedOptions
+let previousKV='Q8', nativeKV='BF16', connectedOptions
 function updateUsage(used=0,limit=Number($('ctxSelect').value)) {
   if(!limit)return
   const ratio=100*used/limit
@@ -59,9 +62,14 @@ function markConnected(event) {
   connectedOptions=event
   serverActive=true
   if(event.context)$('ctxSelect').value=String(event.context)
-  if(event.kv)$('kvSelect').value=event.kv
+  const native=event.activation==='bf16' && !event.gguf
+  if(event.kv){
+    if(native)nativeKV=event.kv
+    else previousKV=event.kv
+    $('kvSelect').value=event.kv
+  }
   if(event.activation)$('activation').value=event.activation
-  placement=event.kv==='BF16' ? ' · GPU / RAM' : Number.isInteger(event.gpuLayers) && Number.isInteger(event.cpuLayers)
+  placement=native ? ' · KV '+event.kv+' · GPU / RAM' : Number.isInteger(event.gpuLayers) && Number.isInteger(event.cpuLayers)
     ? ' · GPU '+event.gpuLayers+' · CPU '+event.cpuLayers
     : ''
 }
@@ -103,7 +111,7 @@ function hideProgress(){
   timer=null
   $('loading').hidden=true
 }
-const label = id => fileById(id)?.name || (typeof id==='string'?'GGUF':'Trial #'+String(id).padStart(2,'0'))
+const label = id => id==='original'?t('original'):fileById(id)?.name || (typeof id==='string'?'GGUF':'Trial #'+String(id).padStart(2,'0'))
 const header = {'Content-Type':'application/json','X-Trial-Chat':'1'}
 const post = (path,body={},signal) => fetch('/api/'+path,{method:'POST',headers:header,body:JSON.stringify(body),signal})
 
@@ -140,21 +148,23 @@ function controls() {
   }
   $('gguf').disabled=blocked
   const nv=selected?.profile==='NVFP4'
-  const native=isTrialBF16(selected)
+  const native=isNative(selected)
   const inputs=$('activation').options
   inputs[0].textContent=iqProfile(selected)?t('iqPrefill'):nv?'W4A4 · Blackwell FP4':'Blackwell FP4'
   inputs[1].textContent=nv?'W4A8 · Q8':'Q8'
   inputs[2].textContent=native?'BF16':'W4A16 · BF16'
   inputs[2].hidden=inputs[2].disabled=!native && !canBF16(selected)
   const kv=$('kvSelect')
-  for(const opt of kv.options)opt.hidden=opt.disabled=(opt.value==='BF16')!==native
+  const supported=native ? data.bf16Kv || ['BF16'] : data?.caches || ['Q8']
+  for(const opt of kv.options)opt.hidden=opt.disabled=!supported.includes(opt.value)
   if(native){
-    if(kv.value && kv.value!=='BF16')previousKV=kv.value
-    kv.value='BF16'
+    kv.value=supported.includes(nativeKV)?nativeKV:'BF16'
     $('activation').value='bf16'
-    kv.disabled=$('activation').disabled=true
-    kv.title=$('activation').title=t(trialHint(selected))
-  } else if(kv.value==='BF16')kv.value=previousKV
+    $('activation').disabled=true
+    $('activation').title=t(trialHint(selected))
+    if(supported.length===1)kv.disabled=true
+    else if(!ready)kv.title=t('packedKv')
+  } else if(data)kv.value=supported.includes(previousKV)?previousKV:supported[0]
   if(!native && !canFP4(selected) && !canBF16(selected)) {
     $('activation').disabled=true
     $('activation').title=t('nativeFP4')
@@ -171,7 +181,7 @@ function controls() {
   $('resumeQueue').textContent=t(ready?'resume':'resumeAfterConnect')
   message.disabled=inputBlocked || !ready
   message.placeholder=t(!ready?'connectPrompt':generating || waiting.length?'queuePrompt':'prompt')
-  $('active').textContent=connected?label(connected)+' · '+(fileById(connected)?.profile || data.precision)+placement:t('noTrial')
+  $('active').textContent=connected?label(connected)+' · '+(connected==='original'?'BF16':fileById(connected)?.profile || data.precision)+placement:t('noTrial')
   $('budget').textContent=data && $('level').value!=='off'?t('budget',format(data.levels[$('level').value])):''
   $('trials').inert=blocked
 }
@@ -227,12 +237,13 @@ function reset() {
 function intro() {
   const ready=selected && selected.id===connected
   $('title').textContent=ready?t('chatWith',label(connected)):selected?label(selected.id):t('choose')
-  $('description').textContent=selected?.profile
+  $('description').textContent=selected?.original ? t('originalHint') : selected?.profile
     ? t('fileHint',precisionLabel(selected),(selected.size/2**30).toFixed(2)) : selected
     ? t('description',selected.refused,selected.kl.toFixed(6),selected.layers)
-    : t(data?.ggufs?.length?'chooseFile':'chooseHint')
+    : t(originalRow() || data?.ggufs?.length?'chooseFile':'chooseHint')
   if(isTrialBF16(selected))$('description').textContent+=' '+t(trialHint(selected))
-  $('gguf').value=selected?.profile ? selected.id : savedBF16(selected)?'trial-'+selected.id:''
+  if(isNative(selected) && data.bf16Kv?.length>1)$('description').textContent+=' '+t('packedKv')
+  $('gguf').value=selected?.original || selected?.profile ? selected.id : savedBF16(selected)?'trial-'+selected.id:''
   $('modelName').textContent=data?.modelName || '—'
   $('precision').textContent=precisionLabel(selected)
   if(selected?.nvfp4_mode && !ready && (
@@ -303,16 +314,19 @@ async function load(initial=false) {
     if(!res.ok) throw new Error(t('checkServer'))
     const next=await res.json()
     if (running) return
-    if(data && (selected?.profile ? !next.ggufs?.some(x=>x.id===selected.id) : data.run!==next.run)){
+    if(data && (selected?.original ? next.originalModel?.original!==selected.original :
+        selected?.profile ? !next.ggufs?.some(x=>x.id===selected.id) : data.run!==next.run)){
       connected=selected=null;reset()
     }
     data=next
     const merged=data.trials.filter(savedBF16)
-    $('ggufPicker').hidden=!data.ggufs?.length && !merged.length
+    const original=originalRow()
+    $('ggufPicker').hidden=!original && !data.ggufs?.length && !merged.length
     const placeholder=new Option(t('pickModel'),'')
     placeholder.dataset.i18n='pickModel'
     placeholder.disabled=true
     $('gguf').replaceChildren(placeholder,
+      ...(original?[new Option(t('original')+' · BF16 · '+original.name,'original')]:[]),
       ...merged.map(x=>new Option('BF16 · '+label(x.id),'trial-'+x.id)),
       ...(data.ggufs||[]).map(x=>new Option(precisionLabel(x)+' · '+x.name,x.id)))
     data.trials.sort((a,b)=>b.id-a.id)
@@ -325,15 +339,16 @@ async function load(initial=false) {
       if (running || closed || selected) return
       serverActive=!!(health.loaded || health.busy)
       if (health.loaded && !health.busy) markConnected(health)
-      const wanted=preferredFile || preferredId || connected
-      const row=fileById(wanted) || data.trials.find(x=>x.id===wanted)
+      const wanted=preferOriginal?'original':preferredFile || preferredId || connected
+      const row=wanted==='original'?original:fileById(wanted) || data.trials.find(x=>x.id===wanted)
+        || (!wanted && !data.trials.length && !data.ggufs?.length && original)
       if(row){
         choose(row)
         $('trials').querySelector('.selected')?.scrollIntoView({block:'center'})
       }
     }
-    if(!data.trials.length && !data.ggufs?.length) state('noCompleted')
-    else if(!data.finished && !selected?.profile && data.trials.length) state('partial')
+    if(!original && !data.trials.length && !data.ggufs?.length) state('noCompleted')
+    else if(!data.finished && !selected?.profile && !selected?.original && data.trials.length) state('partial')
     intro()
   } catch(err) {state('checkServer',true)}
 }
@@ -390,7 +405,8 @@ async function run(prompt,thinking=$('level').value) {
   put($('tokens'),'')
   $('rate').querySelector('b').textContent='—'
   try{
-    const source=selected.profile ? {trial:0,gguf:selected.id} : {trial:selected.id,run:data.run}
+    const source=selected.original ? {trial:0,original:selected.original}
+      : selected.profile ? {trial:0,gguf:selected.id} : {trial:selected.id,run:data.run}
     const response=await post(prompt?'chat':'load',{...source,thinking,messages,context,kv,activation},controller.signal)
     for await(const e of readStream(response)){
       if(e.type==='error') throw Error(e.text)
@@ -516,6 +532,8 @@ $('language').onchange=()=>{
   const queueTop=$('pending').scrollTop
   const follow=view.scrollHeight-view.clientHeight-view.scrollTop<90
   ui.apply($('language').value)
+  const option=$('gguf').querySelector('option[value="original"]')
+  if(option)option.textContent=t('original')+' · BF16 · '+data.originalModel.name
   list()
   showQueue()
   intro()
@@ -526,7 +544,7 @@ $('language').onchange=()=>{
 $('find').oninput=list
 $('gguf').onchange=()=>{
   const id=$('gguf').value
-  const row=fileById(id) || data.trials.find(x=>'trial-'+x.id===id && savedBF16(x))
+  const row=id==='original'?originalRow():fileById(id) || data.trials.find(x=>'trial-'+x.id===id && savedBF16(x))
   if(row)choose(row)
 }
 $('passed').onclick=()=>{filter=true;list()}
@@ -536,6 +554,10 @@ $('shade').onclick=()=>document.body.classList.remove('open')
 $('reloadBtn').onclick=()=>load()
 $('level').onchange=controls
 $('ctxSelect').onchange=()=>updateUsage()
+$('kvSelect').onchange=()=>{
+  if(isNative(selected))nativeKV=$('kvSelect').value
+  else previousKV=$('kvSelect').value
+}
 $('connect').onclick=()=>run('')
 $('fresh').onclick=()=>{
   if(waiting.length && !confirm(t('newConfirm')))return

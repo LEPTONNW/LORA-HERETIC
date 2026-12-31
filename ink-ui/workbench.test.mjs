@@ -733,6 +733,31 @@ function launcher(){
   return child
 }
 
+test('tab 6 opens unmodified BF16 separately from GGUF and explicit trial links', async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.stats.originalModel={id:'original',original:'a'.repeat(32),name:'Qwen4 35B A3B',layers:40}
+  ui.setTab(5)
+  tool.input('',{rightArrow:true})
+  assert.equal(tool.file,ui.stats.originalModel)
+  tool.launchWeb=args=>{
+    calls.push(args)
+    const child=launcher()
+    queueMicrotask(()=>child.emit('exit',0))
+    return child
+  }
+  await tool.web('open')
+  assert.equal(calls[0].at(-1),'-Original')
+  assert.ok(!calls[0].includes('-Gguf'))
+  await tool.web('open',62)
+  assert.deepEqual(calls[1].slice(-2),['-Trial','62'])
+  tool.input('',{rightArrow:true})
+  assert.equal(tool.file,ui.stats.ggufs[0])
+  tool.input('',{leftArrow:true})
+  delete ui.stats.originalModel
+  await tool.web('open')
+  assert.equal(calls.length,2)
+})
+
 test('server start unlocks on PowerShell exit while Java holds its pipes',async()=>{
   const ui=session(), tool=ui.tools, launches=[]
   tool.launchWeb=args=>{
@@ -875,7 +900,7 @@ test('seven mouse regions fit in every supported language and viewport',()=>{
             const hit=tabAt(ui,columns,rows,x,y)
             if(hit>=0)visible.add(hit)
           }
-          assert.deepEqual([...visible],[0,1,2,3,4,5,6],lang+' '+columns+'x'+rows)
+          assert.deepEqual([...visible],[0,7,1,2,3,4,5,6],lang+' '+columns+'x'+rows)
         }
       }
     }

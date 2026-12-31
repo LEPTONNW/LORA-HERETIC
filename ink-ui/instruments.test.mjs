@@ -122,7 +122,7 @@ test('seven screens and navigation remain aligned in all locales and compact mod
         const text=lines(ui,columns,rows)
         assert.equal(text.length,rows-1)
         assert.ok(text.every(v=>width(v)===columns-1),lang+' '+columns+' '+rows+' '+i)
-        const nav=text.findIndex(v=>/^\s+1.*2.*3.*4.*5.*6.*7/u.test(v))
+        const nav=text.findIndex(v=>/^\s+0.*1.*2.*3.*4.*5.*6.*7/u.test(v))
         assert.ok(nav>=0)
         assert.equal(tabAt(ui,columns,rows,3,nav+1),0)
         if(rows>=36 && i!==6){

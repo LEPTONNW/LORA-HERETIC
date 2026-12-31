@@ -225,6 +225,27 @@ class Checkpoint:
                     output.write(data)
                     remaining -= len(data)
                 return
+            # Routed expert matrices are packed as [expert, output, input].
+            # Merge independent rank-one deltas in bounded groups, with one BF16 rounding.
+            if len(entry.shape) == 3:
+                count, rows, cols = entry.shape
+                if (entry.dtype != "BF16" or trial_fp16 or a.shape != (count, 1, cols)
+                        or b.shape != (count, rows, 1)):
+                    raise ValueError("Invalid packed BF16 expert adapter")
+                expert_size = rows * cols * torch.bfloat16.itemsize
+                step = max(1, CHUNK // expert_size)
+                for start in range(0, count, step):
+                    n = min(count - start, step)
+                    buf = bytearray(f.read(n * expert_size))
+                    if len(buf) != n * expert_size:
+                        raise EOFError(str(entry.file))
+                    w = torch.frombuffer(buf, dtype=torch.bfloat16).view(n, rows, cols)
+                    delta = b[start:start+n] * a[start:start+n]
+                    w.add_(delta.mul_(scale))
+                    if not torch.isfinite(w).all():
+                        raise ValueError("Non-finite expert weight while merging the adapter.")
+                    output.write(buf)
+                return
             # Same update as PEFT Linear.merge(), bounded by a row block.
             rows, cols = entry.shape
             dtype = DTYPES[entry.dtype]
@@ -250,6 +271,7 @@ class _Group:
         self.cache = cache
         self.weights = []
         self.adapters = []
+        self.trial_factors = None
         self.saved_adapters = []
         self.depth = 0
         module.register_forward_pre_hook(self._before)
@@ -272,12 +294,13 @@ class _Group:
                 if isinstance(placeholder, nn.Parameter):
                     tensor = nn.Parameter(tensor, requires_grad=False)
                 setattr(owner, attr, tensor)
-            for adapter in self.adapters:
+            resident = self.trial_factors.get(self) if self.trial_factors is not None else None
+            for i, adapter in enumerate(self.adapters):
                 # The selected plan stays on CPU. Calibration saves its own
                 # snapshots inside the lease, so no write-back is required.
                 original = adapter.weight
                 self.saved_adapters.append((adapter, original))
-                adapter.weight = nn.Parameter(
+                adapter.weight = resident[i] if resident is not None else nn.Parameter(
                     original.detach().to(self.device), requires_grad=original.requires_grad
                 )
         except BaseException:
@@ -325,6 +348,7 @@ class LayerStream:
         self.dtype = torch.bfloat16
         self.baseline_scores = {}
         self.trial_engine = None
+        self._kl_prefix = None
         with (torch.device("meta") if self.qwen4 else init_empty_weights(include_buffers=False)):
             net = model_class.from_config(cfg, dtype=self.dtype, experts_implementation="eager")
         net.config.name_or_path = settings.model

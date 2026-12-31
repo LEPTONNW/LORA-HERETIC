@@ -78,3 +78,17 @@ class TrainingTests(unittest.TestCase):
                   "blk.1.ffn_down.weight":["model.layers.1.mlp.down_proj.weight"]}
             self.assertEqual(_frozen(path,keys,True),{"blk.1.ssm_out.weight"})
             self.assertFalse(_frozen(path,keys,False))
+
+    def test_reference_protects_explicit_matrices(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder)
+            keys = {"token_embd.weight": ["model.embed_tokens.weight"],
+                    "blk.1.ple_value.weight": ["model.layers.1.ple.value_proj.weight"],
+                    "blk.1.ffn_down_exps.weight": ["model.layers.1.mlp.experts.down_proj"],
+                    "output.weight": ["lm_head.weight"]}
+            plan = dict(kind="external_lora", edited_tensors=[v[0] for k,v in keys.items() if k!="output.weight"])
+            (path/"layerwise-ara.json").write_text(json.dumps(dict(plan=plan)))
+            self.assertEqual(_frozen(path,keys,True),set(keys)-{"output.weight"})
+            del keys["token_embd.weight"]
+            with self.assertRaises(ValueError):
+                _frozen(path,keys,True)

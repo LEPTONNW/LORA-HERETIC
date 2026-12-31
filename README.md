@@ -107,7 +107,7 @@ In **2 Trials**, press `K` to filter by KL or `B` to jump to the starred candida
 In the results menu, choose **Select a trial to apply** and pick a trial number. The export menu lists Pareto-optimal candidates, so check that the trial you want to save appears there. Compare candidates with the same prompts and settings to spot differences in repetition, formatting and response quality.
 
 - **In the terminal**, choose **Chat with this model** for either a BF16 or a quantized run. Submit an empty message to return to the menu.
-- **In the browser**, select a completed trial from a quantized run in **2 Trials**, press `W` and click **Connect**. You can also open **6 Serve** → **Trial list** → **ON · Start server** → **WEB · Open web chat**. The default address is [127.0.0.1:18761](http://127.0.0.1:18761/).
+- **In the browser**, select a completed trial from a quantized run or a Qwen4 BF16 run in **2 Trials**, press `W` and click **Connect**. You can also open **6 Serve** → **Trial list** → **ON · Start server** → **WEB · Open web chat**. The default address is [127.0.0.1:18761](http://127.0.0.1:18761/).
 
 ![Tab 6 with controls for selecting a model, opening chat and stopping the server](docs/images/06-serving.jpg)
 
@@ -318,16 +318,18 @@ Plan for about 58.25 GiB for the original weights. An NVFP4 search saves roughly
 
 This repository includes the measurements for Trial 96. To load that exact trial, you need the original run’s local checkpoint and candidate weights. Model files and private checkpoints are excluded from the repository.
 
-## The six tabs
+## TUI tabs
 
 | Tab | What you can do |
 | --- | --- |
-| **1 Overview** | Start or resume a search, track progress and memory use, and see the preferred trial. |
+| **0 Overview** | Start or resume a search, track progress and memory use, and see the preferred trial. |
+| **1 Residuals** | Compare layer activations on the original or merged BF16 model. See the [analysis guide](LAYERWISE_ARA.md#1?-??-??). |
 | **2 Trials** | Scroll with the mouse wheel. Press `K` to filter by KL, `B` to jump to the preferred trial or `W` to select a trial in web chat. |
 | **3 Logs** | Inspect Python and llama.cpp output. Press `F` to change the filter. |
 | **4 Settings** | Choose English, 한국어, 简体中文 or 日本語. |
 | **5 Quantize** | Measure weight sensitivity, allocate bits, export a GGUF or requantize an existing one. |
-| **6 Serve** | Select a trial or GGUF, start or stop Spring Boot and open web chat. |
+| **6 Serve** | Select an original BF16 model, trial or GGUF, start or stop Spring Boot and open web chat. |
+| **7 Custom prompts** | Add, replace or delete up to 100 evaluation prompts. The editor displays your draft and lists saved items by number only. |
 
 RAM starts at 90% and drops to 85% on the first recoverable allocation failure. Qwen4 BF16 steps down from 97.5% VRAM to 95%, 90% and 85%. Other layerwise models retain the 90% to 85% fallback.
 

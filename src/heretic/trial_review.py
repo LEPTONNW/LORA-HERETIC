@@ -40,11 +40,11 @@ def check_quality(answers):
     return dict(summary=summary, items=results)
 
 
-def review(scorer, model, trial, *, engine=None, signature=None):
+def review(scorer, model, trial, *, engine=None, signature=None, merged=False):
     from .utils import Prompt, print
 
     scorer.prepare_classifier(model)
-    role = "saved" if signature else "review"
+    role = "merged" if merged else "saved" if signature else "review"
     number = trial.user_attrs["index"]
     print(f"* {role} #{number} · {engine.precision if engine else 'BF16'} · {len(scorer.prompts)} + {len(PROBES)}")
 
@@ -80,6 +80,8 @@ def review_saved(scorer, model, trial, destination, digest):
     if saved.entries.keys() != stream.store.entries.keys():
         raise ValueError("The saved checkpoint is incomplete.")
     merged = {k: e for k, e in saved.entries.items() if k.startswith("model.language_model.")}
+    if stream.qwen4 and "lm_head.weight" in saved.entries:
+        merged["lm_head.weight"] = saved.entries["lm_head.weight"]
     scorer.prepare_classifier(model)
     # The LoRA is already merged. Hold only the checkpoint in use in the cache.
     # Otherwise the original shards occupy RAM and each generated token rereads

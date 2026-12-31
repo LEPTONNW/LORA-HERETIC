@@ -14,6 +14,78 @@ from unittest.mock import Mock, patch
 
 
 class TrialChatIsolation(unittest.TestCase):
+    def test_original_without_journal_rejects_changed_or_mixed_sources(self):
+        from heretic import trial_chat as chat, original_chat as source
+
+        info = dict(name="Qwen4", original="e"*32, layers=40, architecture="qwen4_moe")
+        req = dict(trial=0, original=info["original"], context=16384, activation="bf16", kv="BF16")
+        engine = chat.Engine()
+        with (patch.object(source, "original_model", return_value=info),
+              patch.object(chat, "selection", side_effect=AssertionError("unexpected Trial lookup")),
+              patch.object(chat, "emit"), patch.object(chat.subprocess, "Popen") as child,
+              patch.object(engine, "request") as rpc):
+            child.return_value.poll.return_value = None
+            for change in ({"trial": 62}, {"run": "c"*32}, {"gguf": "d"*32},
+                           {"original": "f"*32}, {"activation": "fp4"}, {"kv": "Q4"}):
+                with self.assertRaises(ValueError):
+                    engine.connect({**req, **change})
+            child.assert_not_called()
+            engine.connect(req)
+            engine.connect(req)
+            child.assert_called_once()
+            rpc.assert_called_once_with("load", folder=str(chat.MODEL), **req)
+            self.assertEqual(engine.selected, 0)
+            engine.generate(dict(thinking="low", messages=[]))
+            rpc.assert_called_with("chat", trial=0, thinking="low", messages=[])
+
+    def test_bf16_storage_mode_changes_require_a_new_decoder(self):
+        from heretic import trial_chat as chat
+
+        snapshot = SimpleNamespace(precision="BF16", run_id="a"*32, layer_model="b"*64)
+        engine = chat.Engine()
+        with (patch.object(chat, "selection", return_value=(snapshot, chat.MODEL, {"layers":[{}]*40})),
+              patch.object(chat, "emit"), patch.object(chat.subprocess, "Popen") as child,
+              patch.object(engine, "request") as rpc):
+            child.return_value.poll.return_value = None
+            for mode in ("Q8", "NVFP4", "BF16"):
+                req = dict(trial=62, run=snapshot.run_id, context=16384, kv=mode, activation="bf16")
+                engine.connect(req)
+                engine.connect(req)
+                rpc.assert_called_with("load", folder=str(chat.MODEL), **req)
+                self.assertEqual(engine.kv, mode)
+            self.assertEqual(child.call_count, 3)
+
+    def test_original_never_reuses_live_lora_decoder(self):
+        from heretic import trial_chat as chat, original_chat as source
+
+        engine = chat.Engine()
+        s = SimpleNamespace(precision="BF16", run_id="a"*32, layer_model="b"*64)
+        opts = dict(context=16384, activation="bf16", kv="BF16")
+        info = dict(original="c"*32, name="Qwen4", layers=40)
+        trial = dict(opts, trial=62, run=s.run_id)
+        with (patch.object(source, "original_model", return_value=info),
+              patch.object(chat, "selection", return_value=(s, chat.MODEL, {"layers":[{}]*40})),
+              patch.object(chat, "emit"), patch.object(chat.subprocess, "Popen") as child,
+              patch.object(engine, "request") as rpc):
+            child.return_value.poll.return_value = None
+            engine.connect(trial)
+            engine.connect(dict(opts, original=info["original"], trial=0))
+            engine.connect(trial)
+            self.assertEqual(child.call_count, 3)
+            self.assertEqual([c.args[0] for c in rpc.call_args_list], ["load"]*3)
+            self.assertEqual(child.return_value.stdin.close.call_count, 2)
+
+    def test_missing_bf16_shards_are_not_offered(self):
+        from heretic import original_chat as source
+
+        with patch.object(Path, "exists", return_value=False), \
+             patch.object(Path, "is_file", autospec=True, side_effect=lambda p: p.suffix!=".safetensors"), \
+             patch.object(Path, "read_bytes",return_value=b'{"weight_map":{"x":"model-01.safetensors"}}'), \
+             patch.object(Path, "stat", return_value=SimpleNamespace(st_size=120)), \
+             patch.object(Path, "resolve", autospec=True,side_effect=lambda p:p):
+            with self.assertRaisesRegex(ValueError, "Incomplete BF16"):
+                source.weight_paths(Path("models"))
+
     def test_merged_bf16_request_uses_native_child_once(self):
         from heretic import trial_chat as chat
 
@@ -26,7 +98,7 @@ class TrialChatIsolation(unittest.TestCase):
               patch.object(chat, "emit"), patch.object(chat.subprocess, "Popen") as child,
               patch.object(engine, "request") as rpc):
             child.return_value.poll.return_value = None
-            for changes in ({"activation": "q8"}, {"kv": "Q8"}, {"context": 123}):
+            for changes in ({"activation": "q8"}, {"kv": "FP16"}, {"context": 123}):
                 with self.assertRaises(ValueError):
                     engine.connect({**req, **changes})
             child.assert_not_called()

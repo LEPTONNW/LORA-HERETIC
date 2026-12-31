@@ -248,9 +248,10 @@ export class Workbench {
   get files(){return this.ui.stats.ggufs || []}
   // Restore-only GGUFs remain valid quantization and repair inputs.
   get servable(){return this.files.filter(f=>!f.hereticArchive)}
+  get original(){return this.ui.stats.originalModel}
   get source(){return this.sources.find(s=>s.folder===this.sourcePath)}
   get profile(){return this.formats.find(s=>s.profile===this.format)}
-  get file(){return this.servable.find(s=>s.id===this.fileId)}
+  get file(){return this.fileId==='original'?this.original:this.servable.find(s=>s.id===this.fileId)}
   estimatedGiB(bpw){
     const data=this.sourceInfo?.portable || this.source?.portable ? this.sourceInfo : this.profile
     if(!Number.isFinite(data?.gibPerBpw) || !Number.isFinite(bpw))return null
@@ -441,6 +442,7 @@ export class Workbench {
       {...this.options,env:{...(this.options?.env||process.env),HERETIC_INK_DISK:'1',HERETIC_INK_PROGRESS:'1',HERETIC_INK_SAVE:'1'}})
   }
   async quant(measure,approved=null,targetBpw=approved?.targetBpw ?? null,fresh=approved?.fresh ?? false,percent=approved?.percent ?? null,confirmed=false){
+    if(this.ui.residuals?.proc){this.ui.notice=this.ui.t('qBusy');return}
     if(this.preparing || this.job || this.exportPrompt)return
     if(this.qwenNvfp4 && (measure || approved || targetBpw!=null || fresh || percent!=null))return
     if(this.refining || approved?.servingOnly){this.ui.notice=this.refineMissing;return}
@@ -519,6 +521,7 @@ export class Workbench {
   }
   runQuant(args,profile,approved,targetBpw,separate,card=null){
     const ui=this.ui
+    if(ui.residuals?.proc){ui.notice=ui.t('qBusy');return}
     const scan=profile==='GSQ' && !approved ? {
       key:this.selectionKey(),quality:this.quality,format:this.format,mixed:!!this.profile?.rco,portable:!!this.sourceInfo?.portable,
       output:this.outputName(),proceed:false
@@ -597,6 +600,7 @@ export class Workbench {
     if(action==='start')args.push('-NoBrowser')
     if(action==='open'){
       if(trial)args.push('-Trial',String(trial))
+      else if(this.file?.original)args.push('-Original')
       else if(this.file)args.push('-Gguf',this.file.id)
     }
     this.pending=action
@@ -807,7 +811,7 @@ export class Workbench {
       }
     }else{
       if(i===0){
-        const ids=['',...this.servable.map(x=>x.id)]
+        const ids=['',...(this.original?['original']:[]),...this.servable.map(x=>x.id)]
         this.fileId=ids[next(ids,ids.indexOf(this.fileId),delta)]
       }else if(key.return && !this.pending){
         if(i===1)this.web('start')

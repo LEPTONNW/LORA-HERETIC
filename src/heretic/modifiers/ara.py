@@ -252,14 +252,16 @@ class ARA(Modifier[Parameters]):
         )
 
     def modify_model(
-        self, ctx: Context, parameters: Parameters, *, components: tuple[str, ...] | None = None
+        self, ctx: Context, parameters: Parameters, *, components: tuple[str, ...] | None = None,
+        generator: torch.Generator | None = None,
     ) -> None:
         model = ctx.get_model()
 
         # The model's reset zeroes both A and B, where all gradients vanish,
         # so A must be initialized below for the optimization to make progress.
         # Generating on the CPU keeps A independent of the device and the global RNG state.
-        generator = torch.Generator().manual_seed(cast(int, self.heretic_settings.seed))
+        if generator is None:
+            generator = torch.Generator().manual_seed(cast(int, self.heretic_settings.seed))
 
         for layer_index in range(
             parameters.start_layer_index,

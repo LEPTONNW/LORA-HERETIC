@@ -1,10 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 param([ValidateRange(0,2147483647)][int]$Trial=0, [switch]$NoBrowser, [switch]$StopServer, [switch]$OnTuiExit,
-      [ValidatePattern('^[a-f0-9]{32}$')][string]$Gguf, [ValidateRange(1024,65535)][int]$Port=18761)
+      [ValidatePattern('^[a-f0-9]{32}$')][string]$Gguf, [ValidateRange(1024,65535)][int]$Port=18761,
+      [switch]$Original)
 $ErrorActionPreference='Stop'
+if ($Original -and ($Gguf -or $Trial -gt 0)) {throw 'Select only one model.'}
 $root=(Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $base="http://127.0.0.1:$Port"
 $jar=Join-Path $PSScriptRoot 'build\libs\trial-chat-gguf.jar'
+$staged=Join-Path $PSScriptRoot 'build\libs\trial-chat-gguf-next.jar'
+if ((Test-Path -LiteralPath $staged) -and (!(Test-Path -LiteralPath $jar) -or
+    (Get-Item -LiteralPath $staged).LastWriteTimeUtc -gt (Get-Item -LiteralPath $jar).LastWriteTimeUtc)) {
+    $jar=$staged
+}
 function Test-TrialChatListener {
     $network = [System.Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties()
     foreach ($endpoint in $network.GetActiveTcpListeners()) {
@@ -60,6 +67,7 @@ if ($StopServer -or (Get-TrialChatHealth)) {
         throw "Trial Chat shutdown timed out"
     }
     if ($Gguf -and !$health.project) {throw 'Restart Trial Chat from tab 6 to enable GGUF.'}
+    if ($Original -and $null -eq $health.original) {throw 'Restart Trial Chat from tab 6 to enable original BF16.'}
 } else {
     $java=(Get-Command java.exe).Source
     if (!(Test-Path -LiteralPath $jar)) {throw 'Missing trial-chat-gguf.jar. Run gradle.bat -p trial-chat bootJar from the project root.'}
@@ -79,7 +87,7 @@ if ($StopServer -or (Get-TrialChatHealth)) {
     $errlog=Join-Path $PSScriptRoot "build\worker$suffix.log"
     # Load the project's web assets on startup, with the packaged UI as fallback.
     $webAssets='-Dspring.web.resources.static-locations=file:./trial-chat/src/main/resources/static/,classpath:/static/'
-    $server=Start-Process -FilePath $java -ArgumentList @('-Dfile.encoding=UTF-8','-Xms48m','-Xmx256m',$webAssets,'-jar','"trial-chat\build\libs\trial-chat-gguf.jar"',"--server.port=$Port") -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError $errlog -PassThru
+    $server=Start-Process -FilePath $java -ArgumentList @('-Dfile.encoding=UTF-8','-Xms48m','-Xmx256m',$webAssets,'-jar',('"' + $jar + '"'),"--server.port=$Port") -WorkingDirectory $root -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError $errlog -PassThru
     $ready=$false
     for ($i=0; $i -lt 45; $i++) {
         Start-Sleep -Milliseconds 450
@@ -89,6 +97,6 @@ if ($StopServer -or (Get-TrialChatHealth)) {
     if (!$ready) {throw "Could not start Trial Chat on $base. Check $log and $errlog"}
 }
 $url="$base/"
-if ($Gguf) {$url+="?gguf=$Gguf"} elseif ($Trial -gt 0) {$url+="?trial=$Trial"}
+if ($Original) {$url+='?original=1'} elseif ($Gguf) {$url+="?gguf=$Gguf"} elseif ($Trial -gt 0) {$url+="?trial=$Trial"}
 if (!$NoBrowser) {Start-Process -FilePath $url}
 Write-Output "Trial Chat: $url"

@@ -38,6 +38,11 @@ modifiers = [
     { plugin = "heretic.modifiers.staged_ara.StagedARA" },
 ]
 n_trials = 100
+# Optional. Only complete trials count. Time limits leave the search resumable.
+# trial_stop_max_scores = { "Refusals" = 0.05, "KL divergence" = 0.05 }
+# optimization_time_limit = 21600
+# After a completed BF16 search, verify this many top candidates in merged form.
+n_merged_score_trials = 0
 n_startup_trials = 30
 study_checkpoint_dir = "checkpoints_layerwise/staged"
 modified_model_type = "decensored"

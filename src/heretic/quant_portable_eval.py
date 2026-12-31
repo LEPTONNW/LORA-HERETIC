@@ -35,7 +35,15 @@ def _frozen(folder, names, enabled):
     path = folder/"layerwise-ara.json"
     if not path.is_file():
         raise ValueError("Missing layerwise-ara.json for protected refinement")
-    layers = json.loads(path.read_bytes())["plan"]["layers"]
+    plan = json.loads(path.read_bytes())["plan"]
+    if plan.get("kind") == "external_lora":
+        # Explicit edits include the embedding and PLE, which are not ARA slots.
+        edited = set(plan["edited_tensors"])
+        protected = {key for key, src in names.items() if edited.intersection([key, *src])}
+        if not protected or edited.difference(t for k in protected for t in [k, *names[k]]):
+            raise ValueError("Unable to match all imported LoRA targets for protection")
+        return protected
+    layers = plan["layers"]
     outputs = {"attn":("o_proj","out_proj","attn_output","ssm_out"),
                "mlp":("down_proj","ffn_down")}
     protected = set()

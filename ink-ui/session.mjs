@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {Workbench} from './workbench.mjs'
+import {ANALYSIS,tabs,adjacent} from './tabs.mjs'
+import {Residuals} from './residuals.mjs'
 import {CustomPrompts} from './custom-prompts.mjs'
 import {Telemetry} from './telemetry.mjs'
 import {spawn} from 'node:child_process'
@@ -31,6 +33,7 @@ function lines(stream, callback, invalid) {
 function expand(path) { return path.trim().replace(/^"|"$/g,'').replace(/^~(?=[\\/]|$)/,homedir()) }
 
 export class Session {
+  residuals = new Residuals(this,python,childOptions)
   telemetry = new Telemetry()
   tools = new Workbench(this,python,childOptions)
   bank = new CustomPrompts(this,python,childOptions)
@@ -92,13 +95,19 @@ export class Session {
     if (tab===3) this.languageIndex=languages.indexOf(this.language)
   }
   get historyRows() {
-    const {scores,kl_limit}=this.study
-    return this.eligible ? scores.filter(row=>row[2]<=(kl_limit ?? 0.1)) : scores
+    const {scores,kl_limit,references}=this.study
+    if(this.eligible)return scores.filter(row=>row[2]<=(kl_limit ?? 0.1))
+    if(!references?.length)return scores
+    return scores.concat(references.map(ref=>[ref.trial,null,null,ref]))
+  }
+  get historyReference() {
+    const list=this.historyRows
+    return list[this.historyWindow(list.length).focus]?.[3]
   }
   auditOptions(id) {
     const trials=this.study.audits?.[id] ?? {}
     const baseline=this.study.baseline_audit
-    const sources=[trials.trial, trials.review, trials.saved].filter(x=>x?.groups)
+    const sources=[trials.trial, trials.review, trials.merged, trials.saved].filter(x=>x?.groups)
     if (!sources.length && (id || !baseline?.groups)) sources.push({role:'missing'})
     if (baseline?.groups) sources.push(baseline)
     return sources
@@ -127,7 +136,12 @@ export class Session {
     const {focus}=this.historyWindow(list.length)
     const row=list[focus]
     if(!row){this.notice=this.t('noResults');return}
-    if(this.tools.job || this.tools.preparing){this.notice=this.t('qBusy');return}
+    const reference=row[3]
+    if(reference && !reference.exportHash){
+      this.trialSave={state:'reference',reference:row[3]}
+      return
+    }
+    if(this.tools.job || this.tools.preparing || this.residuals.proc){this.notice=this.t('qBusy');return}
     const {run_id:run,layer_model:signature,precision}=this.study
     if(this.issue || !signature || !precision){this.notice=this.t('checkpointError');return}
     // Freeze the displayed Trial, including when the history was following the newest row.
@@ -140,7 +154,7 @@ export class Session {
       }
     } catch {bytes=0}
     this.trialSave={trial:row[0],run:run||'',signature,precision,label:this.stats.modelLabel,
-      bytes,merged:false,state:'select'}
+      bytes,reference,merged:!!reference && !reference.localARA,state:'select'}
   }
   trialSaveInput(c,key) {
     const p=this.trialSave
@@ -150,14 +164,21 @@ export class Session {
       return
     }
     if(p.state!=='select')return
-    if(key.upArrow || key.downArrow || key.leftArrow || key.rightArrow || key.tab)p.merged=!p.merged
+    if((!p.reference || p.reference.localARA) && (key.upArrow || key.downArrow || key.leftArrow || key.rightArrow || key.tab))p.merged=!p.merged
     if(!key.return)return
     const s=this.study
+    const scored=s.scores.some(([id])=>id===p.trial)
+    const available=p.reference
+      ? !scored && s.references?.some(r=>r.trial===p.trial && r.exportHash===p.reference.exportHash)
+      : scored
     if(this.issue || (s.run_id||'')!==p.run || s.layer_model!==p.signature ||
-       s.precision!==p.precision || !s.scores.some(([id])=>id===p.trial)){
+       s.precision!==p.precision || !available){
       this.trialSave=null
       this.notice=this.t('qSelectionChanged')
       return
+    }
+    if(p.reference?.localARA && (this.worker || this.observer || this.tools.job || this.tools.preparing)){
+      p.state='error';p.error=this.t('qBusy');return
     }
     this.startTrialSave(p)
   }
@@ -165,15 +186,16 @@ export class Session {
     p.state='saving'
     p.phase='check'
     const kind=p.merged?'merged':'adapter'
+    const referenceArgs=p.reference?['--reference-sha256',p.reference.exportHash]:[]
     const proc=launch(python,['-u','-m','heretic.history_export','--trial',String(p.trial),
-      '--run',p.run,'--signature',p.signature,'--precision',p.precision,'--kind',kind],
-      {...childOptions,env:{...childOptions.env,HF_HUB_OFFLINE:'1',CUDA_VISIBLE_DEVICES:'-1'}})
+      '--run',p.run,'--signature',p.signature,'--precision',p.precision,'--kind',kind,...referenceArgs],
+      {...childOptions,env:{...childOptions.env,HF_HUB_OFFLINE:'1',...(p.reference?.localARA?{}:{CUDA_VISIBLE_DEVICES:'-1'})}})
     proc.stdin.end()
     this.logs.add('Trial #'+p.trial+' · '+this.t(p.merged?'trialMerged':'trialAdapter')+' → output','SAVE')
     lines(proc.stdout,msg=>{
       if(msg.event==='done')p.folder=msg.folder
       else if(msg.event==='error')p.error=clean(msg.message)
-      else if(['check','bank','base','adapter','weights','verify','pair'].includes(msg.event)){
+      else if(['check','download','calibrate','bank','base','adapter','weights','verify','pair'].includes(msg.event)){
         p.phase=msg.event
         p.percent=msg.percent
       }
@@ -201,6 +223,7 @@ export class Session {
     const list=this.historyRows
     const row=list[this.historyWindow(list.length).focus]
     if (!row) {this.notice=this.t('noResults');return}
+    if (row[3]) {this.notice=this.t(row[3].exportHash?'trialRefExport':'trialReferenceOnly');return}
     if (!this.study.staged) {this.notice=this.t('chatFormat');return}
     this.notice=this.t('chatOpening',row[0])
     this.tools.web('open',row[0])
@@ -304,6 +327,7 @@ export class Session {
     this.dirty = true
   }
   launch(resume) {
+    if(this.residuals.proc){this.notice=this.t('qBusy');return}
     if (this.tools.job || this.tools.preparing){this.notice=this.t('qBusy');return}
     if (!this.home || this.issue) return
     if (this.stats.missingModel) {this.auto='';this.notice=this.t('missingModel');return}
@@ -497,12 +521,13 @@ export class Session {
     if (this.tools.job && c==='q') {this.setTab(4);this.tools.confirming='cancel';return}
     if (!this.worker && c === 'q') return this.quit(exit)
     if (this.stopping && !key.leftArrow && !key.rightArrow && !key.upArrow && !key.downArrow) return
-    if (key.tab) {this.setTab((this.tab+(key.shift?6:1))%7); return}
-    if (/^[1-7]$/.test(c)) {this.setTab(Number(c)-1);return}
+    if (key.tab) {this.setTab(adjacent(this.tab,key.shift)); return}
+    if (/^[0-7]$/.test(c)) {this.setTab(tabs[Number(c)]);return}
     if (c==='f') {this.tab=2; this.logs.browser.cycle(); return}
     if (c==='l') {this.tab=this.tab===2 ? 0:2; return}
     const dir = key.upArrow || key.leftArrow ? -1 : key.downArrow || key.rightArrow ? 1 : 0
     const scroll = key.pageUp ? -1 : key.pageDown ? 1 : 0
+    if(this.tab===ANALYSIS){this.residuals.input(c,key);return}
     if (this.tab>=4)return
     if (this.tab===3) {
       if (dir) this.languageIndex=(this.languageIndex+dir+languages.length)%languages.length
@@ -515,6 +540,7 @@ export class Session {
       if (key.return) {this.openTrialSave();return}
       if (c==='w') {this.openTrialChat();return}
       if (c==='d') {
+        if(this.historyReference){this.notice=this.t('trialReference');return}
         const {focus}=this.historyWindow(this.historyRows.length)
         const id=this.historyRows[focus]?.[0]
         const options=this.auditOptions(id)
@@ -549,6 +575,7 @@ export class Session {
   }
   close() {
     this.closing = true
+    this.residuals.stop()
     this.bank.cancel()
     this.tools.close()
     this.monitor?.kill()

@@ -448,6 +448,11 @@ class Settings(BaseSettings):
         description="Number of trials to run during optimization.",
     )
 
+    trial_stop_max_scores: dict[str, float] = Field(default_factory=dict)
+    optimization_time_limit: PositiveInt | None = None
+    n_merged_score_trials: NonNegativeInt = 0
+    layer_module_targets: dict[str, list[str]] | None = None
+
     n_startup_trials: NonNegativeInt = Field(
         default=30,
         description="Number of trials that use random sampling for the purpose of exploration.",

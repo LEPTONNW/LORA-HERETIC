@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Read-only status stream for Ink. Never load the model or open the journal for writing."""
 
+import hashlib
 import json
 import math
 import struct
@@ -15,6 +16,48 @@ from .qwen4_runtime import display_cache_policy
 from .quantization import PROFILES, TARGETS, RCO, sources, models
 from .quant_budget import MANUAL_LIMITS, MODELSIZE
 from .tui_status import Hardware, Snapshot, in_use, model_label
+from .original_chat import original_model
+
+
+def _history_references(journal, snap):
+    """Display notes only. Never add a synthetic observation to the Optuna study."""
+    from .reference_export import supported
+
+    if not (snap.run_id and snap.layer_model and snap.finished):
+        return []
+    folder = journal.parent / "references"
+    if not folder.is_dir() or folder.resolve() != folder:
+        return []
+    used = {i for i, _, _ in snap.scores}
+    refs = []
+    for path in folder.glob("Trial-*.json"):
+        try:
+            if path.resolve() != path or path.stat().st_size > 64 * 1024:
+                continue
+            data = path.read_bytes()
+            item = json.loads(data)
+            if not isinstance(item, dict) or item.get("kind") != "manual-reference":
+                continue
+            number = item.get("trial")
+            if (type(number) is not int or number <= 0 or number in used
+                    or item.get("run_id") != snap.run_id or item.get("layer_model") != snap.layer_model
+                    or item.get("precision") != snap.precision or item.get("evaluated") is not False):
+                continue
+            title, notes = item["title"], item["notes"]
+            if (not isinstance(notes, list) or not 1 <= len(notes) <= 6
+                    or not all(isinstance(s, str) and s.isprintable() and len(s) <= 100
+                               for s in [title, *notes])):
+                continue
+            ref = dict(trial=number, title=title, notes=notes)
+            if path.name == f"Trial-{number}.json" and supported(item):
+                ref["exportHash"] = hashlib.sha256(data).hexdigest()
+                if number == 102 and item.get("source", {}).get("oathburn_version"):
+                    ref["localARA"] = True
+            refs.append(ref)
+            used.add(number)
+        except (OSError, ValueError, KeyError):
+            continue
+    return sorted(refs, key=lambda r: r["trial"])
 
 
 @lru_cache(maxsize=32)
@@ -131,7 +174,7 @@ def monitor():
             event = dict(
                 project=PROJECT_ID, formats=formats, quantResume=pending(), missingModel=missing,
                 sources=[s for s in _sources() if not missing or s["folder"] != "models"],
-                ggufs=list(_catalog()),
+                ggufs=list(_catalog()), originalModel=original_model(),
                 **sample, busy=in_use(),
                 model=str(MODEL), modelLabel=model_label(MODEL), journal=str(STAGED), fresh=str(STAGED),
                 legacy=False, total=settings["n_trials"],
@@ -141,12 +184,16 @@ def monitor():
                 path = active_journal()
                 event.update(journal=str(path.parent), legacy=path.parent != STAGED)
                 stat = path.stat() if path.is_file() else None
-                stamp = (str(path), stat.st_mtime_ns, stat.st_size) if stat else ()
+                refs = path.parent / "references"
+                stamps = tuple(sorted((p.name, p.stat().st_mtime_ns, p.stat().st_size)
+                                      for p in refs.glob("Trial-*.json"))) if refs.resolve() == refs else ()
+                stamp = (str(path), stat.st_mtime_ns, stat.st_size, stamps) if stat else ()
                 if stamp != previous:
                     snap = Snapshot.read(path) if stat else Snapshot()
                     event["study"] = asdict(snap)
                     if stat:
                         event["study"]["created"] = stat.st_ctime
+                        event["study"]["references"] = _history_references(path, snap)
                     previous = stamp
             except (OSError, ValueError, TypeError, AttributeError, KeyError) as exc:
                 event["problem"] = f"체크포인트 확인 중  {exc}"

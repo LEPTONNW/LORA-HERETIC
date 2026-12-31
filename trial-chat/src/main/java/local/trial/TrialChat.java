@@ -30,12 +30,13 @@ public class TrialChat {
     private static final Path ROOT = Path.of("").toAbsolutePath();
     private static final String PY = ROOT.resolve(".venv/Scripts/python.exe").toString();
     private static final String MODULE = "heretic.trial_chat";
+    private static final List<String> BF16_KV = List.of("BF16","Q8","NVFP4");
     private final ObjectMapper json = new ObjectMapper();
     private final ConfigurableApplicationContext context;
     private final AtomicBoolean busy = new AtomicBoolean();
     private volatile Process worker;
-    private record Placement(int trial, String gguf, int gpuLayers, int cpuLayers, int context, String kv, String activation) {}
-    private static final Placement EMPTY = new Placement(0, "", 0, 0, 0, "", "");
+    private record Placement(int trial, String gguf, String original, int gpuLayers, int cpuLayers, int context, String kv, String activation) {}
+    private static final Placement EMPTY = new Placement(0, "", "", 0, 0, 0, "", "");
     private volatile Placement loaded = EMPTY;
     private volatile long use = System.nanoTime();
     private volatile long activity = use;
@@ -82,7 +83,8 @@ public class TrialChat {
         var result = new HashMap<String,Object>();
         result.put("project",System.getenv().getOrDefault("HERETIC_CHAT_PROJECT",""));
         result.put("gguf",p.gguf());
-        result.putAll(Map.of("app","heretic-trial-chat","busy",busy.get(),"loaded",p.trial()>0 || !p.gguf().isEmpty(),
+        result.put("original",p.original());
+        result.putAll(Map.of("app","heretic-trial-chat","busy",busy.get(),"loaded",p!=EMPTY,
                       "trial",p.trial(),"gpuLayers",p.gpuLayers(),"cpuLayers",p.cpuLayers(),
                       "context",p.context(),"kv",p.kv(),"activation",p.activation()));
         return result;
@@ -96,20 +98,23 @@ public class TrialChat {
             String line = query.inputReader(StandardCharsets.UTF_8).readLine();
             if (!query.waitFor(10,TimeUnit.SECONDS) || line == null || query.exitValue()!=0)
                 throw new IOException("Checkpoint unavailable");
-            return ((com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(line))
-                .put("bf16Requests",true).put("bf16TrialRequests",true);
+            var result = ((com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(line))
+                .put("bf16Requests",true).put("bf16TrialRequests",true).put("originalRequests",true);
+            result.set("bf16Kv",json.valueToTree(BF16_KV));
+            return result;
         } finally {
             if (query.isAlive()) query.destroyForcibly();
         }
     }
 
     record Message(String role,String content) {}
-    record Chat(int trial,String run,String thinking,List<Message> messages,Integer context,String kv,String activation,String gguf) {
+    record Chat(int trial,String run,String thinking,List<Message> messages,Integer context,String kv,String activation,String gguf,String original) {
         Chat {
             if (gguf==null) gguf="";
+            if (original==null) original="";
             if (context==null) context=16384;
-            if (kv==null) kv="Q8";
             if (activation==null) activation=gguf.isEmpty()?"fp4":"auto";
+            if (kv==null) kv=gguf.isEmpty() && "bf16".equals(activation) ? "BF16":"Q8";
         }
     }
 
@@ -125,14 +130,17 @@ public class TrialChat {
     @PostMapping(value={"/api/chat","/api/load"},produces="application/x-ndjson")
     ResponseEntity<StreamingResponseBody> chat(@RequestBody Chat req, HttpServletRequest http) throws IOException {
         boolean load="/api/load".equals(http.getRequestURI());
-        boolean validModel=req.gguf().isEmpty()
+        boolean bare=!req.original().isEmpty();
+        boolean validModel=bare
+            ? req.trial()==0 && req.run()==null && req.gguf().isEmpty() && req.original().matches("[a-f0-9]{32}")
+            : req.gguf().isEmpty()
             ? req.trial()>0 && req.run()!=null && req.run().matches("[a-f0-9]{32}")
             : req.trial()==0 && req.gguf().matches("[a-f0-9]{32}");
         boolean bf16Trial=req.gguf().isEmpty() && "bf16".equals(req.activation());
-        boolean validPrecision=bf16Trial ? "BF16".equals(req.kv()) :
+        boolean validPrecision=bf16Trial ? BF16_KV.contains(req.kv()) :
             List.of("Q4","NVFP4","Q8","FP16").contains(req.kv()) &&
             (req.gguf().isEmpty()?List.of("fp4","q8"):List.of("auto","fp4","q8","bf16")).contains(req.activation());
-        if (!validModel || !validPrecision ||
+        if (!validModel || !validPrecision || (bare && !bf16Trial) ||
             req.thinking()==null || !List.of("off","low","medium","high","xhigh","max").contains(req.thinking()) ||
             !List.of(16384,32768,65536,131072,163840,262144).contains(req.context()) ||
             req.messages()==null || req.messages().size()>65535 ||
@@ -154,7 +162,8 @@ public class TrialChat {
             Process current=null;
             try {
                 current=engine();
-                if (loaded.trial()!=req.trial() || !loaded.gguf().equals(req.gguf()) || loaded.context()!=req.context() ||
+                if (loaded.trial()!=req.trial() || !loaded.gguf().equals(req.gguf()) ||
+                    !loaded.original().equals(req.original()) || loaded.context()!=req.context() ||
                     !loaded.kv().equals(req.kv()) || !loaded.activation().equals(req.activation()))
                     loaded=EMPTY;
                 var sink=current.outputWriter(StandardCharsets.UTF_8);
@@ -169,8 +178,10 @@ public class TrialChat {
                     String type=event.path("type").asText();
                     if ("done".equals(type) && !req.gguf().isEmpty())
                         ((com.fasterxml.jackson.databind.node.ObjectNode)event).put("gguf",req.gguf());
+                    if ("done".equals(type) && bare)
+                        ((com.fasterxml.jackson.databind.node.ObjectNode)event).put("original",req.original());
                     if (current==worker) {
-                        if ("done".equals(type)) loaded=new Placement(event.path("trial").asInt(),req.gguf(),
+                        if ("done".equals(type)) loaded=new Placement(event.path("trial").asInt(),req.gguf(),req.original(),
                             event.path("gpuLayers").asInt(), event.path("cpuLayers").asInt(),
                             event.path("context").asInt(), event.path("kv").asText(),
                             event.path("activation").asText());

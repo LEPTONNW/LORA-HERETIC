@@ -526,6 +526,22 @@ class Model:
 
     def get_layer_modules(self, layer_index: int) -> dict[str, list[Module]]:
         layer = self.get_layers()[layer_index]
+        patterns = getattr(getattr(self, "settings", None), "layer_module_targets", None)
+        if patterns is not None:
+            from .trial_controls import select_modules
+            cfg = self.model.config
+            width = getattr(cfg, "text_config", cfg).hidden_size
+            selected = select_modules(layer, patterns, width)
+            if self.layer_stream is not None:
+                # The streamed bank stores component+slot, so the export and chat
+                # replay paths must still resolve each slot to the same matrix.
+                qwen = self.qwen4_stream
+                attn = (layer.linear_attn.out_proj if qwen and layer.layer_type == "linear_attention"
+                        else layer.self_attn.o_proj)
+                mlp = layer.mlp.shared_expert.down_proj if qwen else layer.mlp.down_proj
+                if selected != {"attn.o_proj": [attn], "mlp.down_proj": [mlp]}:
+                    raise ValueError(f"Layer {layer_index}: selected targets differ from streamed replay slots.")
+            return selected
         if getattr(self, "qwen4_stream", False):
             # Routed experts are packed 3-D parameters, not per-token LoRA targets.
             attn = (layer.linear_attn.out_proj if layer.layer_type == "linear_attention"

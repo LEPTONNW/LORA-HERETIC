@@ -112,6 +112,7 @@ from .evaluator import Evaluator
 from .model import Model, get_model_class
 from .modifier import load_and_init_modifiers
 from .plugin import Context, is_builtin_plugin
+from .qwen4_adapters import trial_adapters
 from .reproduce import (
     check_environment,
     collect_reproducibles,
@@ -796,7 +797,8 @@ def _run(trial_files: ExitStack, leases: ExitStack):
             # is actually complete (e.g. not missing a trailing newline).
             print("* Rechecking with prefix...")
             responses = prefix_responses()
-            additional_prefix = commonprefix(responses).rstrip(" ")
+            from .trial_controls import whitespace_extension
+            additional_prefix = whitespace_extension(responses)
             if additional_prefix:
                 settings.response_prefix += additional_prefix
                 print(
@@ -902,7 +904,8 @@ def _run(trial_files: ExitStack, leases: ExitStack):
         print("* Evaluating...")
         if refusal_scorer is not None:
             send("phase", text=f"거부율 평가   ·   {len(refusal_scorer.prompts)}문항")
-        scores = evaluator.get_scores(trial_number=trial_index)
+        with trial_adapters(model.layer_stream):
+            scores = evaluator.get_scores(trial_number=trial_index)
         objective_values = evaluator.get_objective_values(scores)
         for name, score in scores:
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
@@ -953,9 +956,11 @@ def _run(trial_files: ExitStack, leases: ExitStack):
             return len(completed(study))
         return sum(t.state != TrialState.WAITING for t in study.trials)
 
+    stop_limits = None
+
     def update_finished():
         count = budget_used() if staged else sum(t.state.is_finished() for t in study.trials)
-        if count == settings.n_trials:
+        if count == settings.n_trials or (stop_limits and stop_limits.reason == "score_limits"):
             study.set_user_attr("finished", True)
 
     # Derive objective info from the configured scorers.
@@ -1013,20 +1018,41 @@ def _run(trial_files: ExitStack, leases: ExitStack):
             return trial_session(model, trial_base)
         return nullcontext()
 
-    def optimize_pending(count: int) -> None:
-        nonlocal start_time, trial_base
+    def optimize_pending(count: int, *, additional=False) -> None:
+        nonlocal start_time, trial_base, stop_limits
+        stop_limits = None
         if count <= 0:
             return
+        callbacks = [record_preferred] if staged else []
+        if staged and not additional and (settings.trial_stop_max_scores or settings.optimization_time_limit):
+            from .trial_controls import StopLimits
+            stop_limits = StopLimits(settings.trial_stop_max_scores, settings.optimization_time_limit)
+            callbacks.append(stop_limits.after)
+        if study.user_attrs.get("optimization_stopped"):
+            study.set_user_attr("optimization_stopped", None)
         with evaluation_session() as engine:
             prepare_search_baseline(engine)
             start_time = time.perf_counter()
             try:
-                study.optimize(objective_wrapper, n_trials=count,
-                               callbacks=[record_preferred] if staged else None)
+                study.optimize(objective_wrapper, n_trials=count, callbacks=callbacks)
+                if stop_limits and stop_limits.reason:
+                    print(f"* Trial stop · {stop_limits.reason}")
+                if staged and settings.n_merged_score_trials and (
+                        budget_used() >= settings.n_trials or (stop_limits and stop_limits.reason == "score_limits")):
+                    if use_quantized:
+                        print("* Automatic merged review requires a BF16 search. Use saved-model review.")
+                    else:
+                        from .trial_controls import review_top
+                        update_finished()
+                        review_top(study, completed(study), settings.n_merged_score_trials,
+                                   modifier.settings.kl_limit, model, evaluator, modifier, settings)
             except BaseException:
                 trial_files.close()
                 trial_base = None
                 raise
+            finally:
+                if model.layer_stream is not None and model.layer_stream.qwen4:
+                    model.layer_stream._kl_prefix = None
 
     def run_review(selected, saved_folder=None):
         nonlocal trial_base, restored_entries
@@ -1237,7 +1263,7 @@ def _run(trial_files: ExitStack, leases: ExitStack):
                         if staged:
                             trial_index = budget_used()
                         start_index = trial_index
-                        optimize_pending(n_additional_trials)
+                        optimize_pending(n_additional_trials, additional=True)
                     except KeyboardInterrupt:
                         pass
 

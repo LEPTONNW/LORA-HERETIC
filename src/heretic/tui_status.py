@@ -101,7 +101,7 @@ class Snapshot:
                         if baseline.get("audit"):
                             out.baseline_audit = baseline["audit"]
                     for name, audit in attrs.items():
-                        if name.startswith(("audit_review_", "audit_saved_")):
+                        if name.startswith(("audit_review_", "audit_saved_", "audit_merged_")):
                             out.audits.setdefault(audit["trial"], {})[audit["role"]] = audit
                             out.last_review = {k: audit[k] for k in ("trial", "role", "file")}
                     if "settings" in attrs:

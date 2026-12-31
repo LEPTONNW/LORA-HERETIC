@@ -11,4 +11,6 @@ dependencies {
 }
 java { sourceCompatibility = JavaVersion.VERSION_17 }
 tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
-bootJar { archiveFileName = 'trial-chat-gguf.jar' }
+// A running Windows JVM can keep its current archive open. Stage an update
+// beside it with -PstageChatUpdate, leaving existing conversations untouched.
+bootJar { archiveFileName = project.hasProperty('stageChatUpdate') ? 'trial-chat-gguf-next.jar' : 'trial-chat-gguf.jar' }

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Local chat on quantized trials, Qwen4 BF16 trials or saved GGUF files."""
+"""Local chat on the original BF16 model, trials and saved GGUF files."""
 from __future__ import annotations
 
 import codecs
@@ -20,6 +20,7 @@ from .project_paths import MODEL, PROJECT_ID, ROOT, STAGED, checkpoint_model, st
 from .study_lock import marker_busy
 from .tui_status import Hardware, Snapshot
 from .nvfp4_modes import ACTIVATIONS, MODES
+from .original_chat import original_model, check_original
 from .trial_chat_context import (
     ANSWER, BUDGET, CACHES, CONTEXT, CONTEXTS, kv_sizes, options, prepare_chat,
 )
@@ -82,7 +83,8 @@ def catalog():
             item = dict(item, nvfp4_mode="W4A4")
         files.append(item)
     return dict(project=PROJECT_ID, run=s.run_id, precision=s.precision, finished=s.finished, total=s.total,
-                modelName=model_label(MODEL), bf16Trials=sorted(i for i,v in saved.items() if len(v)==1),
+                modelName=model_label(MODEL), originalModel=original_model(),
+                bf16Trials=sorted(i for i,v in saved.items() if len(v)==1),
                 bf16Adapters=s.precision == "BF16" and can_replay(path, s),
                 gpu=gpu.get("name"), blackwell=gpu.get("cc") == "12.0" and s.precision == "NVFP4",
                 ggufs=files, nativeFp4=gpu.get("cc") == "12.0",
@@ -612,6 +614,9 @@ class Engine:
             return
 
     def connect(self, req, ceiling=None):
+        if req.get("original"):
+            info = check_original(req)
+            return self.connect_bf16(req, None, MODEL, info)
         if req.get("gguf"):
             return self.connect_gguf(req, ceiling)
         s, digest, plan = selection(req)
@@ -641,27 +646,34 @@ class Engine:
     def connect_bf16(self, req, s, folder, plan):
         from .trial_chat_bf16 import validate_options
         width = validate_options(req)
-        # Only the unmodified base can be shared across trial numbers.
-        identity = ("bf16", s.run_id, s.layer_model, folder, width,
-                    None if folder == MODEL else req["trial"])
+        # Bare weights never share a decoder with a run that can attach adapters.
+        if s is None:
+            identity = ("bf16", "original", plan["original"], width, req["kv"])
+            layers, label = plan["layers"], plan["name"] + " · 원본"
+            source = dict(original=plan["original"])
+        else:
+            identity = ("bf16", s.run_id, s.layer_model, folder, width, req["kv"],
+                        None if folder == MODEL else req["trial"])
+            layers, label = len(plan["layers"]), f"Trial #{req['trial']}"
+            source = dict(run=s.run_id)
         if self.identity == identity and self.decoder and self.decoder.poll() is None:
-            if self.selected != req["trial"]:
+            if s is not None and self.selected != req["trial"]:
                 self.selected = None
                 self.request("adapter", trial=req["trial"], run=s.run_id)
                 self.selected = req["trial"]
             return
         self.close()
         self.portable = False
-        self.width, self.kv, self.activation = width, "BF16", "bf16"
-        self.layer_count = len(plan["layers"])
+        self.width, self.kv, self.activation = width, req["kv"], "bf16"
+        self.layer_count = layers
         self.gpu_layers = 0  # Dynamic pages have no static layer split.
-        emit("status", text=f"Trial #{req['trial']} · BF16 · {folder.name}")
+        emit("status", text=f"{label} · BF16 · KV {self.kv} · {folder.name}")
         self.decoder = subprocess.Popen(
             [sys.executable, "-u", "-m", "heretic.trial_chat_bf16"],
             cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        self.request("load", trial=req["trial"], run=s.run_id, folder=str(folder),
+        self.request("load", trial=req["trial"], **source, folder=str(folder),
                      context=width, kv=self.kv, activation=self.activation)
         self.identity, self.selected = identity, req["trial"]
 

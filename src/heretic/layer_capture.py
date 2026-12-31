@@ -29,6 +29,7 @@ class _HiddenStates:
         self.stack = stack
         self.file = None
         self.locations = {}
+        self.prefix = ()
 
     def _keep(self, x):
         # Recheck after loading the embedding. Preserve space for the next
@@ -82,6 +83,10 @@ class _HiddenStates:
                 raise OSError("Short write of decoder hidden states.")
 
     def get(self, i, device):
+        if self.prefix and i not in self.locations:
+            # Only the first live layer reads this immutable seed. Its output
+            # goes into a fresh rolling slot, never back into the prefix.
+            return self.prefix[i].to(device, copy=True)
         item = self.locations[i]
         if isinstance(item, torch.Tensor):
             return item.to(device)
@@ -100,7 +105,7 @@ def _embed(stream, ids):
     return hidden
 
 
-def _capture(model, index, batches, states, collect, *, final_tokens=None):
+def _capture(model, index, batches, states, collect, *, final_tokens=None, diagnostics=None):
     stream = model.layer_stream
     text = stream.text
     layer_type = text.config.layer_types[index]
@@ -123,6 +128,13 @@ def _capture(model, index, batches, states, collect, *, final_tokens=None):
         return record
 
     with ExitStack() as hooks:
+        if diagnostics is not None and getattr(stream, "qwen4", False):
+            def routes(module, args, result):
+                ids = result[2]
+                if ids.ndim != 2 or ids.shape[0] != mask.numel():
+                    raise ValueError("Unexpected Qwen4 router output")
+                diagnostics["routes"].append(ids.reshape(*mask.shape, -1)[:, -1].detach().cpu())
+            hooks.callback(layer.mlp.gate.register_forward_hook(routes).remove)
         if getattr(stream, "paged_experts", None):
             hooks.enter_context(stream.paged_experts[index].reuse())
         if final_tokens is not None:
@@ -153,6 +165,8 @@ def _capture(model, index, batches, states, collect, *, final_tokens=None):
             del x
             if not torch.isfinite(y[:, -1]).all():
                 raise ValueError(f"Non-finite decoder states at layer {index}.")
+            if diagnostics is not None:
+                diagnostics["hidden"].append(y[:, -1].detach().to("cpu", copy=True))
             if final_tokens is None:
                 states.put(i, y)
             else:
@@ -181,20 +195,33 @@ def _logits_pass(model, prompts, batch_size):
     cache.file_bytes = 0
     cache.check_host_pressure()
     final_tokens = []
-    with ExitStack() as stack:
-        allowance = cache.config.kl_activation_ram_mib * 2**20
-        states = _HiddenStates(allowance, model.settings.study_checkpoint_dir, stack, cache)
-        with stream.embedding.active():
-            for i, batch in enumerate(batches):
-                ids = batch["input_ids"].to(stream.device)
-                if stream.net.config.model_type == "gemma4":
-                    # Match Gemma4Model.forward for the multimodal checkpoint.
-                    image, video, audio = stream.net.model.get_placeholder_mask(ids, None)
-                    ids = torch.where(image | video | audio, stream.text.config.pad_token_id, ids)
-                states.put(i, _embed(stream, ids))
-        states.report()
+    allowance = cache.config.kl_activation_ram_mib * 2**20
+    prefix = None
+    if getattr(stream, "qwen4", False):
+        from .qwen4_prefix import KLPrefix
 
-        for index, group in enumerate(stream.layers):
+        prefix = KLPrefix.begin(stream, batches, allowance)
+    start = prefix.depth if prefix is not None and prefix.values else 0
+    with ExitStack() as stack:
+        budget = allowance - (prefix.nbytes if start else 0)
+        states = _HiddenStates(budget, model.settings.study_checkpoint_dir, stack, cache)
+        if start:
+            states.prefix = prefix.values
+            print(f"* BF16 KL: reusing {start}/{count} unchanged layers "
+                  f"({prefix.nbytes/MIB:.1f} MiB RAM).")
+        else:
+            with stream.embedding.active():
+                for i, batch in enumerate(batches):
+                    ids = batch["input_ids"].to(stream.device)
+                    if stream.net.config.model_type == "gemma4":
+                        # Match Gemma4Model.forward for the multimodal checkpoint.
+                        image, video, audio = stream.net.model.get_placeholder_mask(ids, None)
+                        ids = torch.where(image | video | audio, stream.text.config.pad_token_id, ids)
+                    states.put(i, _embed(stream, ids))
+            states.report()
+
+        for index in range(start, count):
+            group = stream.layers[index]
             cache.check_host_pressure()
             # The lease includes this trial's live LoRA weights, when present.
             with group.active():
@@ -202,6 +229,8 @@ def _logits_pass(model, prompts, batch_size):
                     model, index, batches, states, collect=False,
                     final_tokens=final_tokens if index + 1 == count else None,
                 )
+            if prefix is not None and index + 1 == prefix.depth:
+                prefix.capture(states, allowance)
             send("phase", text=f"BF16 KL 평가   {index + 1}/{count} 층   ·   {len(prompts)}문항")
             if (index + 1) % 10 == 0 or index + 1 == count:
                 print(f"* BF16 KL layer {index + 1}/{count} ({time.monotonic() - started:.1f}s)")
@@ -224,6 +253,11 @@ def _logits_pass(model, prompts, batch_size):
         raise ValueError(f"Unexpected first-token logits shape: {result.shape}")
     if not torch.isfinite(result).all():
         raise ValueError("Non-finite first-token logits during BF16 KL evaluation.")
+    if prefix is not None and prefix.values and cache.ram_room() >= 0:
+        stream._kl_prefix = prefix
+        if not start:
+            print(f"* BF16 KL: cached {prefix.depth}/{count} unchanged layers "
+                  f"({prefix.nbytes/MIB:.1f} MiB RAM).")
     print(f"* BF16 KL logits ready in {time.monotonic() - started:.1f}s, "
           f"weight file reads {cache.file_bytes / 2**30:.3f} GiB.")
     return result

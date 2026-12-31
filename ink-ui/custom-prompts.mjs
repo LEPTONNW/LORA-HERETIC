@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {spawn} from 'node:child_process'
+import widthOf from 'string-width'
 import {panel,raised,soft,ink,gold,mint,blue,red,clamp,piece,sub,muted,title,chip,rule,fit,split,inset,meter} from './cells.mjs'
 
 const limit=100
+const graphemes=new Intl.Segmenter('ko',{granularity:'grapheme'})
+// Two-set Korean keyboard equivalents, only for commands outside the editor.
+const koreanKeys={'ㅁ':'a','ㄷ':'e','ㅇ':'d','ㄱ':'r','ㅛ':'y','ㅜ':'n'}
 const errors={stale:'bankStale',file:'bankError',invalid:'bankEmptyInput',full:'bankFull',
   long:'bankLong',protection:'bankProtection',busy:'bankBusy'}
 const label=id=>'#'+String(id).padStart(3,'0')
 
-// Keep private text off the command line, log stream, render tree and shared Session fields.
+// Keep private text off the command line, log stream and shared Session fields.
 function request(python,options,payload) {
   return new Promise(resolve=>{
     const proc=spawn(python,['-B','-m','heretic.custom_prompts'],{...options,stdio:['pipe','pipe','ignore']})
@@ -26,6 +30,7 @@ function request(python,options,payload) {
 
 export class CustomPrompts {
   #draft=''
+  #caret=0
   ids=[]
   revision=null
   focus=0
@@ -44,6 +49,7 @@ export class CustomPrompts {
   get locked(){return !!this.mode || this.busy}
   cancel(){
     this.#draft=''
+    this.#caret=0
     this.mode=''
     this.status=''
   }
@@ -96,14 +102,50 @@ export class CustomPrompts {
   }
   paste(value){
     if(this.busy||!this.editing)return
-    const next=this.#draft+value.replace(/\r\n?/g,'\n')
+    const text=value.replace(/\r\n?/g,'\n')
+    const next=this.#draft.slice(0,this.#caret)+text+this.#draft.slice(this.#caret)
     if(next.includes('\0')||Buffer.byteLength(next)>65536){this.status='bankLong';return}
     this.#draft=next
+    this.#caret+=text.length
     this.status=''
+  }
+  #editKey(key){
+    const at=this.#caret
+    const parts=graphemes.segment(this.#draft)
+    const prev=parts.containing(at-1)?.index??0
+    const following=parts.containing(at)
+    const next=following?following.index+following.segment.length:this.#draft.length
+    if(key.home)this.#caret=0
+    else if(key.end)this.#caret=this.#draft.length
+    else if(key.leftArrow)this.#caret=prev
+    else if(key.rightArrow)this.#caret=next
+    else if(key.backspace){
+      this.#draft=this.#draft.slice(0,prev)+this.#draft.slice(at)
+      this.#caret=prev
+    }else if(key.delete)this.#draft=this.#draft.slice(0,at)+this.#draft.slice(next)
+    this.status=''
+  }
+  // Keep the current line in view. Indices are UTF-16 offsets, x is a terminal cell.
+  draftView(width,height){
+    if(!this.editing||this.busy)return null
+    const rows=['']
+    let x=0,caretX=0,caretY=0
+    for(const {index,segment} of graphemes.segment(this.#draft)){
+      // Prevent control sequences from pasted text reaching the terminal.
+      const cell=segment==='\t'?'    ':segment.normalize('NFC').replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,'�')
+      const size=widthOf(cell)
+      if(segment!=='\n' && x+size>width){rows.push('');x=0}
+      if(index<=this.#caret){caretX=x;caretY=rows.length-1}
+      if(segment==='\n'){rows.push('');x=0}
+      else {rows[rows.length-1]+=cell;x+=size}
+    }
+    if(this.#caret===this.#draft.length){caretX=x;caretY=rows.length-1}
+    const start=clamp(caretY-height+1,0,Math.max(0,rows.length-height))
+    return {lines:rows.slice(start,start+height),x:caretX,y:caretY-start,start,total:rows.length}
   }
   input(value,key){
     if(this.busy)return true
-    const c=value.toLowerCase()
+    const c=(!this.editing && koreanKeys[value])||value.toLowerCase()
     if(this.mode){
       if(key.escape || (key.ctrl && c==='c')){this.cancel();return true}
       if(this.editing){
@@ -111,11 +153,10 @@ export class CustomPrompts {
           if(!this.#draft.trim()){this.status='bankEmptyInput';return true}
           if(this.mode==='add')void this.submit('add')
           else {this.mode='confirm';this.status=''}
-        }else if(key.backspace||key.delete){
-          this.#draft=Array.from(this.#draft).slice(0,-1).join('')
-          this.status=''
-        }else if(key.ctrl && c==='u'){this.#draft='';this.status=''}
-        else if(value&&!key.ctrl&&!key.meta&&!key.tab)this.paste(value)
+        }else if(key.backspace||key.delete||key.leftArrow||key.rightArrow||key.home||key.end){
+          this.#editKey(key)
+        }else if(key.ctrl && c==='u'){this.#draft='';this.#caret=0;this.status=''}
+        else if(value&&!key.tab&&((!key.ctrl&&!key.meta)||/\p{Script=Hangul}/u.test(value)))this.paste(value)
       }else if(!key.ctrl && !key.meta){
         if(c==='y')void this.submit(this.mode==='confirm'?'replace':'delete')
         else if(c==='n')this.cancel()
@@ -158,10 +199,14 @@ export function bankView(ui,w,space){
   if(bank.busy){
     line(title(t('bankBusy'),gold))
   }else if(bank.editing){
-    line(title(bank.mode==='add'?t('bankAdd'):t('bankReplace',item),gold))
-    line(sub(t('bankMasked')))
-    const length=bank.length
-    lines.push(inset(w,raised,split(inner,[title('› ',mint),title('•'.repeat(Math.min(32,length)),ink),title('▏',mint)],sub(String(length)))))
+    const draft=bank.draftView(inner-4,Math.max(1,space-lines.length-5))
+    const range=draft.total>draft.lines.length?(draft.start+1)+'–'+(draft.start+draft.lines.length)+' / '+draft.total+'    ':''
+    line(split(inner,title(bank.mode==='add'?t('bankAdd'):t('bankReplace',item),gold),sub(range+t('bankChars',bank.length))))
+    for(const [i,text] of draft.lines.entries()){
+      const row=inset(w,raised,title(i===draft.y?'› ':'  ',mint),piece(text,ink))
+      if(i===draft.y)row.caretX=4+draft.x
+      lines.push(row)
+    }
     line(muted(t('bankPaste')))
   }else if(bank.mode){
     line(title(t(bank.mode==='delete'?'bankDelete':'bankOverwrite',item),red))

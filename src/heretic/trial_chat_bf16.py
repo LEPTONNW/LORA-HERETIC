@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Read-only Qwen4 chat on a merged BF16 checkpoint or the original with live LoRA.
+"""Read-only original BF16 chat, merged Qwen4 trials and live LoRA.
 
 Catalog and routing stay free of Torch. Only the dedicated child imports the
 Qwen4 Transformers overlay and allocates model pages.
@@ -15,6 +15,7 @@ import traceback
 from types import SimpleNamespace
 
 from . import trial_chat as chat
+from .original_chat import check_original, weight_paths
 from .project_paths import MODEL, ROOT, staged_journal
 from .quant_portable_serving import ChatTokenizer, generation
 from .trial_chat_context import ANSWER, CONTEXTS, prepare_chat
@@ -45,8 +46,9 @@ def exports(snapshot):
             if (not isinstance(plan, dict) or not isinstance(plan.get("layers"), list)
                     or len(plan["layers"]) != item["layers"]):
                 continue
+            weight_paths(folder)
             result.setdefault(meta["trial"], []).append((folder, plan))
-        except (OSError, ValueError):
+        except (OSError, ValueError, TypeError, KeyError):
             continue
     return result
 
@@ -84,9 +86,9 @@ def resolve(path, snapshot, number):
 
 
 def validate_options(req):
-    if (req.get("kv") != "BF16" or req.get("activation") != "bf16"
+    if (req.get("kv") not in ("BF16", "Q8", "NVFP4") or req.get("activation") != "bf16"
             or req.get("context") not in CONTEXTS):
-        raise ValueError("BF16 Trial 연결 설정이 바뀌었습니다. 웹 페이지를 새로 고쳐 주세요.")
+        raise ValueError("BF16 연결 설정을 확인하세요. KV 캐시는 BF16, Q8, NVFP4를 지원합니다.")
     return req["context"]
 
 
@@ -165,32 +167,43 @@ class BF16Decoder(chat.Decoder):
         from .qwen4_runtime import activate
 
         self.width = validate_options(req)
-        snapshot, folder, plan = chat.selection(req)
-        if snapshot.precision != "BF16" or str(folder) != req["folder"]:
+        if req.get("original"):
+            info = check_original(req)
+            snapshot, folder, layers = None, MODEL, info["layers"]
+            qwen = info["architecture"] == "qwen4_moe"
+            label = info["name"] + " · 원본"
+        else:
+            snapshot, folder, plan = chat.selection(req)
+            layers, qwen = len(plan["layers"]), True
+            label = f"Trial #{req['trial']}"
+        if (snapshot is not None and snapshot.precision != "BF16") or str(folder) != req["folder"]:
             raise ValueError("BF16 Trial 경로가 변경되었습니다. 다시 연결해 주세요.")
         activate(folder)
         import torch
         from transformers import AutoModelForImageTextToText
         from .config import LayerWeightCacheSettings
         from .layer_stream import LayerStream
-        from .qwen4_stream import load_tokenizer
 
         if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-            raise RuntimeError("Qwen4 BF16에는 BF16 지원 CUDA GPU가 필요합니다.")
+            raise RuntimeError("BF16 지원 CUDA GPU가 필요합니다.")
         self.selected = req["trial"]
-        self.kv, self.activation = "BF16", "bf16"
+        self.kv, self.activation = req["kv"], "bf16"
         self.gpu_layers = self.layer_count = 0  # Layers are paged, never statically assigned.
-        self.tokenizer = QwenTokenizer(load_tokenizer(folder))
+        if qwen:
+            from .qwen4_stream import load_tokenizer
+            self.tokenizer = QwenTokenizer(load_tokenizer(folder))
+        else:
+            self.tokenizer = ChatTokenizer({}, folder)
         self.begin, self.end = self.tokenizer.markers
         self.config = generation(folder)
         with (ROOT / "config.layerwise.toml").open("rb") as f:
             policy = LayerWeightCacheSettings(**tomllib.load(f).get("layer_weight_cache", {}))
         settings = SimpleNamespace(model=str(folder), layer_weight_cache=policy, batch_size=1)
-        chat.emit("status", text=f"Trial #{self.selected} · BF16 · {len(plan['layers'])} layers · CUDA")
+        chat.emit("status", text=f"{label} · BF16 · KV {self.kv} · {layers} layers · CUDA")
         self.runtime = LayerStream(AutoModelForImageTextToText, settings, defer_cache=True)
-        if not self.runtime.qwen4 or len(self.runtime.layers) != len(plan["layers"]):
-            raise ValueError("BF16 모델과 Trial의 구조가 다릅니다.")
-        if folder == MODEL:
+        if self.runtime.qwen4 != qwen or len(self.runtime.layers) != layers:
+            raise ValueError("BF16 모델 구조가 변경되었습니다.")
+        if snapshot is not None and folder == MODEL:
             if self.runtime.store.signature != snapshot.layer_model:
                 raise ValueError("현재 models의 원본 가중치가 선택한 Trial과 다릅니다.")
             self.base_run = snapshot.run_id
@@ -208,13 +221,19 @@ class BF16Decoder(chat.Decoder):
                                use_cache=True, logits_to_keep=1, return_dict=True)
         self.cache = out.cache
         if self.cache is None:
-            raise RuntimeError("Qwen4 BF16 KV 캐시 초기화 실패")
+            raise RuntimeError("BF16 KV 캐시 초기화 실패")
         if output:
             self.logits = out.logits[0, -1].float()
         return pos + len(ids)
 
     def prefill(self, batch, tokens, budget):
+        if not self.runtime.qwen4:
+            from tokenizers.decoders import DecodeStream
+            self.text_stream = DecodeStream(skip_special_tokens=False)
         self.cache = self.logits = None
+        if self.kv != "BF16":
+            from .trial_chat_kv import PackedChatCache
+            self.cache = PackedChatCache(self.runtime.net.config.get_text_config(), self.kv)
         start = time.monotonic()
         pos = 0
         while pos < len(tokens):
@@ -241,6 +260,9 @@ class BF16Decoder(chat.Decoder):
         return token == self.tokenizer.tokenizer.eos_token_id
 
     def piece(self, token, buf):
+        if not self.runtime.qwen4:
+            chunk = self.text_stream.step(self.tokenizer.tokenizer.backend_tokenizer, token)
+            return (chunk or "").encode("utf-8")
         return self.tokenizer.tokenizer.model.decode_single_token_bytes(token)
 
     def block_token(self, blocked):
@@ -265,7 +287,8 @@ class BF16Decoder(chat.Decoder):
             raise ValueError("요청한 Trial과 적재된 가중치가 다릅니다.")
         try:
             with torch.inference_mode():
-                ids, budget = prepare_chat(self.tokenizer, req["messages"], req["thinking"],
+                level = req["thinking"] if self.end is not None else "off"
+                ids, budget = prepare_chat(self.tokenizer, req["messages"], level,
                                            self.width, self.summarize, chat.emit)
                 pos = self.prefill(None, ids, budget)
                 self.stream(None, None, pos, budget, ANSWER, prompt=ids)

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import {createElement as h,createContext,useContext,useEffect,useState} from 'react'
-import {Box, Text} from 'ink'
+import {Box, Text, useCursor} from 'ink'
 import chalk from 'chalk'
 import widthOf from 'string-width'
 import {clock, filters} from './logs.mjs'
@@ -11,6 +11,8 @@ import {bg,panel,raised,ink,soft,faint,line,gold,mint,violet,blue,red,black,clam
 import {scopeHeight,scopeRows,LiveScope,LiveLayers,frameClock} from './instruments.mjs'
 import {layerRows} from './layer-field.mjs'
 import {bankView} from './custom-prompts.mjs'
+import {ANALYSIS,tabs,labels as tabNames} from './tabs.mjs'
+import {analysisView} from './residuals.mjs'
 const number = s=>Number.parseInt(s,10)
 const percent = count=>{
   const [n,total] = String(count).split('/').map(Number)
@@ -251,11 +253,12 @@ function auditRows(ui,w,id,space) {
   const t=ui.t
   const reports=ui.auditOptions(id)
   const report=reports.find(a=>a.role===ui.auditRole) ?? reports[0]
-  const labels={trial:'auditSource',review:'auditReview',saved:'auditSaved',baseline:'auditBase'}
+  const labels={trial:'auditSource',review:'auditReview',merged:'auditMerged',saved:'auditSaved',baseline:'auditBase'}
   const hint=reports.length>1 ? 'D '+t('auditCycle') : ''
   if (!report.groups) return id ? [inset(w,panel,split(w-4,muted(t('auditMissing')),sub(hint)))] : []
   const {groups,quality}=report
-  const name=(report.trial?'#'+report.trial+'  ':'')+t(labels[report.role])+'  ·  '+report.precision
+  const name=(report.trial?'#'+report.trial+'  ':'')+t(labels[report.role])+'  ·  '+report.precision+
+    (Number.isFinite(report.merged_kl)?'  KL '+dec(report.merged_kl):'')
   const compact=w<78
   const labelWidth=Math.max(9,widthOf(t('auditSafe'))+1)
   const rows=[inset(w,raised,split(w-4,title(name,gold),sub(hint)))]
@@ -302,6 +305,12 @@ function history(ui,w,height,score) {
   lines.push(inset(w,panel,resultLine(s,null,w-4,score,'history')))
   for(const [i,entry] of list.slice(start,start+page).entries()) {
     const fill=start+i===focus?raised:panel
+    const ref=entry[3]
+    if(ref){
+      lines.push(inset(w,fill,title('  #'+ref.trial+'   ',gold),title(ref.title,blue),sub('   '+t('trialReference'))))
+      if(rowHeight===2)lines.push(inset(w,fill,sub('       '+ref.notes[0])))
+      continue
+    }
     lines.push(inset(w,fill,resultLine(s,entry,w-4,score,'history')))
     if(rowHeight===2){
       const id=entry[0], d=s.details[id]
@@ -311,7 +320,12 @@ function history(ui,w,height,score) {
   }
   if (!list.length) lines.push(inset(w,panel,muted(t(ui.eligible?'none':'noResults'))))
   const id=list[focus]?.[0]
-  const extra=auditRows(ui,w,id,space)
+  const ref=list[focus]?.[3]
+  const extra=ref ? [inset(w,panel,sub(t(ref.localARA?'trialRefFit':ref.exportHash?'trialRefExport':'trialReferenceOnly')))] : auditRows(ui,w,id,space)
+  if(ref && space>1){
+    const notes=rowHeight===2?ref.notes.slice(1):ref.notes
+    extra.push(...notes.slice(0,space-1).map(s=>inset(w,panel,sub(s))))
+  }
   const detail=s.details[id]
   if (showDetail && detail) extra.unshift(inset(w,bg,
     title('#'+id+'  ',gold),sub(stages(t)[detail.stage-1]||'ARA'),
@@ -493,7 +507,7 @@ function settings(ui,w,height) {
   const example=[
     [title(t('preview'),blue),sub('   /   '+names[index])],
     rule(rightWidth-4),
-    [], [title('1  '+preview('overview'),mint)],
+    [], [title('0  '+preview('overview'),mint)], [sub('1  '+preview('analysis'))],
     [sub('2  '+preview('history'))], [sub('3  '+preview('logs'))], [sub('4  '+preview('settings'))],
     [sub('5  '+preview('quantTab'))], [sub('6  '+preview('serveTab'))],
     [sub('7  '+preview('bankTab'))], [title(preview('resume'),gold)], [sub(preview('start'))], [sub(preview('exit'))],
@@ -554,9 +568,9 @@ function masthead(ui,w,height) {
 // Both the painted tabs and hit regions use terminal cells, including wide glyphs.
 function navigation(ui,w) {
   const t=ui.t
-  let labels=['overview','history','logs','settings','quantTab','serveTab','bankTab'].map((key,i)=>(i+1)+' '+t(key))
+  let labels=tabNames.map((key,i)=>i+' '+t(key))
   const total=()=>labels.reduce((n,label)=>n+widthOf(label)+2,0)
-  if(total()>w-4)labels=t('compact').split('|').map((s,i)=>(i+1)+' '+s)
+  if(total()>w-4)labels=t('compact').split('|').map((s,i)=>i+' '+s)
   if(total()>w-4)labels=labels.map(s=>s.replace(' ',''))
   if(total()>w-4)labels=labels.map(x=>x[0])
   const gaps=labels.length-1
@@ -569,7 +583,7 @@ function navigation(ui,w) {
     const text=pad(extra+1)+label+pad(extra+1)
     const end=x+widthOf(text)
     zones.push({start:x,end})
-    spans.push(ui.tab===i?piece(text,black,true,mint):sub(text))
+    spans.push(ui.tab===tabs[i]?piece(text,black,true,mint):sub(text))
     x=end
   }
   const note=ui.telemetry?.mode===2?'F4 '+t('scopeView'):ui.observer?t('originalWindow'):ui.question?t('waiting'):(process.env.HERETIC_RTX_NAME||'RTX')
@@ -589,7 +603,7 @@ function layout(ui,columns,rows) {
 export function tabAt(ui,columns,rows,x,y) {
   const screen=layout(ui,columns,rows)
   if (!screen || y!==screen.top.length) return -1
-  return screen.zones.findIndex(({start,end})=>x>=start && x<end)
+  return tabs[screen.zones.findIndex(({start,end})=>x>=start && x<end)] ?? -1
 }
 
 // Paint the popup and derive click targets from the same terminal cell widths.
@@ -607,6 +621,41 @@ function exportDialog(ui,w,height){
   edge('╭','╮')
   if(!prompt && ui.trialSave){
     const p=ui.trialSave
+    if(p.reference?.localARA && p.state==='select'){
+      line(title('#'+p.trial+'   '+p.reference.title,gold))
+      line(title(t('trialReference'),blue))
+      if(roomy)line(rule(inner))
+      for(const note of p.reference.notes)line(piece(note))
+      line(title(t('trialRefLocal'),gold))
+      for(const [merged,label] of [[false,t('trialAdapter')],[true,t('trialMerged')]]){
+        const active=p.merged===merged
+        const size=merged && p.bytes?'  ≈ '+(p.bytes/2**30).toFixed(2)+' GiB':''
+        line(piece((active?' › ':'   ')+label+size,active?black:ink,true,active?mint:panel))
+      }
+      if(roomy)line(sub(t('trialNewFolder')))
+      center(title(t('chooseKeys'),mint))
+      edge('╰','╯')
+      return {lines,top:Math.floor((height-lines.length)/2)}
+    }
+    if(p.reference && (p.state==='reference' || p.state==='select')){
+      const ref=p.reference
+      line(title('#'+ref.trial+'   '+ref.title,gold))
+      line(title(t('trialReference'),blue))
+      if(roomy)line(rule(inner))
+      for(const note of ref.notes)line(piece(note))
+      if(p.state==='select'){
+        line(title(t('trialMerged'),mint))
+        line(sub('output\\   '+(p.bytes?'≈ '+(p.bytes/2**30).toFixed(2)+' GiB':'')))
+        line(sub(t('trialRefDownload')))
+        if(roomy)line(sub(t('trialNewFolder')))
+        center(title(t('trialRefConfirm'),gold))
+      }else{
+        line(sub(t('trialReferenceOnly')))
+        center(title(t('trialClose'),mint))
+      }
+      edge('╰','╯')
+      return {lines,top:Math.floor((height-lines.length)/2)}
+    }
     line(split(inner,title(t('trialOutput')+'   #'+p.trial,gold),title(p.precision,blue)))
     line(sub(p.label||'—'))
     line(rule(inner))
@@ -992,12 +1041,15 @@ function toolRows(ui,w,space,leftPane=false){
     const available=tool.servable
     const warning=file || available.find(f=>f.id===status.gguf) || available.find(f=>!f.servingOnly && f.loops>=2)
     if(warning?.loops>=2 && !warning.servingOnly)rows.push(inset(w,raised,title(t('qLoops',warning.loops),gold),sub('  '+warning.name)))
-    const pick=t('chatPick')+(available.length?'  ·  → GGUF × '+available.length:'')
-    line(0,t('chatModel'),'‹ '+(file?file.profile+'  ·  '+file.name:tool.fileId?t('qMissing'):pick)+' ›',blue)
+    const pick=t('chatPick')+(tool.original?'  ·  → '+t('chatOriginal'):'')+(available.length?'  ·  GGUF × '+available.length:'')
+    const target=file?.original?t('chatOriginal')+'  ·  BF16  ·  '+file.name:file?file.profile+'  ·  '+file.name:tool.fileId?t('qMissing'):pick
+    line(0,t('chatModel'),'‹ '+target+' ›',blue)
     line(1,'ON',t('chatStart'),online?faint:mint)
     line(2,'WEB',t('chatOpen'),gold)
     line(3,'OFF',t('chatStop'),online?red:faint)
-    if(file)rows.push(inset(w,bg,sub('GGUF  ·  '+(file.size/2**30).toFixed(2)+' GiB  ·  '+file.name)))
+    if(file?.original)rows.push(inset(w,bg,sub('models  ·  '+t('layerCount',file.layers)+'  ·  KV BF16 / Q8 / NVFP4')))
+    else if(file)rows.push(inset(w,bg,sub('GGUF  ·  '+(file.size/2**30).toFixed(2)+' GiB  ·  '+file.name)))
+    else if(tool.original && rows.length<space-1)rows.push(inset(w,bg,sub('→  BF16  ·  '+tool.original.name)))
     else if(available.length && rows.length<space-1)rows.push(inset(w,bg,sub('→  '+available[0].profile+'  ·  '+available[0].name)))
     if(file?.folder && /^[a-z]:[\\/]/i.test(file.folder) && rows.length<space)
       folderLine(file.folder.slice(0,Math.max(file.folder.lastIndexOf('\\'),file.folder.lastIndexOf('/'),3)))
@@ -1017,7 +1069,10 @@ function frame(ui,{w,height,top},now,scope) {
   const space=height-top.length-1
   const body=[]
   let help
-  if(ui.tab===6){
+  if(ui.tab===ANALYSIS){
+    body.push(...analysisView(ui,w,space))
+    help=t('analysisKeys')
+  } else if(ui.tab===6){
     const result=bankView(ui,w,space)
     body.push(...result.body)
     help=result.help
@@ -1031,7 +1086,9 @@ function frame(ui,{w,height,top},now,scope) {
     help=t('languageKeys')
   } else if (ui.tab===1) {
     body.push(...history(ui,w,space,score))
-    help='Enter '+t('trialOutput')+'   W '+t('webChat')+'   '+t('wheel')+'   '+t('histKeys',t(ui.eligible?'all':'onlyKL'))
+    const ref=ui.historyReference
+    const action=ref?t(ref.exportHash?'trialOutput':'trialReferenceView'):t('trialOutput')+'   W '+t('webChat')
+    help='Enter '+action+'   '+t('wheel')+'   '+t('histKeys',t(ui.eligible?'all':'onlyKL'))
   } else if(ui.tab===2) {
     body.push(...logRows(ui,w,space,true))
     help=t('logKeys')
@@ -1118,6 +1175,13 @@ function Line({data}) {
   return h(Text,{wrap:'truncate'},text)
 }
 
+// A real terminal cursor anchors the Windows IME candidate and composition UI.
+function DraftCursor({x,y}){
+  const {setCursorPosition}=useCursor()
+  setCursorPosition({x,y})
+  return null
+}
+
 export function Screen({ui,columns,rows,now=Date.now()/1000,animated=false,frameTime}) {
   const screen=layout(ui,columns,rows)
   if (!screen) return h(Text,{color:gold},ui.t('small'))
@@ -1134,7 +1198,10 @@ export function Screen({ui,columns,rows,now=Date.now()/1000,animated=false,frame
       .map((data,i)=>h(Line,{key:at+i,data})))
   }
   if(scope && animated)content.splice(top.length,0,h(LiveScope,{key:'scope',ui,w,height:scope,Line}))
-  if(animated && ui.telemetry.mode===0 && !ui.tools.exportPrompt && !ui.trialSave && !ui.tools.confirming &&
+  if(animated && ui.tab===6){
+    const y=lines.findIndex(row=>row.caretX!==undefined)
+    if(y>=0)content.push(h(DraftCursor,{key:'draft-cursor',x:lines[y].caretX,y}))
+  }else if(animated && ui.telemetry.mode===0 && !ui.tools.exportPrompt && !ui.trialSave && !ui.tools.confirming &&
      !ui.question && !ui.stopping && !ui.editing && !ui.tools.editing){
     const pane=content.splice(top.length)
     content.push(h(Incoming,{key:'tab-'+ui.tab},...pane))

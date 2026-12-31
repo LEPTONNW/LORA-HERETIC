@@ -20,6 +20,76 @@ const enter=ui=>ui.input('',{return:true})
 const render=(ui,columns=100,rows=30)=>Screen({ui,columns,rows}).props.children
   .map(line=>line.props.data.spans.map(part=>part.text).join('')).join('\n')
 
+test('manual references are read-only, unscored and absent from the KL filter',()=>{
+  const ui=history()
+  const ref={trial:101,title:'Example v1.8',notes:['BF16','Rank 1','Scale 1.8','Direction','No repair']}
+  const original=structuredClone(ui.study.scores)
+  ui.study.references=[ref]
+  ui.startTrialSave=()=>assert.fail('unexpected export')
+  ui.tools.web=()=>assert.fail('unexpected web request')
+  for(const lang of languages){
+    ui.t=translator(lang)
+    assert.ok(render(ui).includes(ui.t('trialReference')))
+    ui.input('w',{})
+    assert.equal(ui.notice,ui.t('trialReferenceOnly'))
+    enter(ui)
+    const mini=render(ui,59,15)
+    assert.ok(mini.includes('#101') && mini.includes(ref.title))
+    assert.ok(mini.includes(ref.notes.at(-1)) && mini.includes(ui.t('trialClose')))
+    enter(ui)
+    assert.equal(ui.trialSave,null)
+  }
+  ui.input('k',{})
+  assert.deepEqual(ui.historyRows.map(row=>row[0]),[22,46])
+  ui.input('k',{})
+  ui.input('',{upArrow:true})
+  enter(ui)
+  assert.equal(ui.trialSave.trial,46)
+  assert.equal(ui.trialSave.state,'select')
+  assert.deepEqual(ui.study.scores,original)
+})
+
+test('verified reference requires confirmation and only launches its pinned BF16 export',()=>{
+  const ui=history()
+  const ref={trial:101,title:'AtomicChat v1.8',notes:['Qwen4','Rank 1','Scale 1.8','Direction','v6 OFF'],exportHash:'b'.repeat(64)}
+  ui.study.references=[ref]
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()})
+  let calls=0
+  ui.startTrialSave=p=>Session.prototype.startTrialSave.call(ui,p,(python,args)=>{
+    calls++
+    assert.equal(args[args.indexOf('--reference-sha256')+1],ref.exportHash)
+    assert.equal(args[args.indexOf('--kind')+1],'merged')
+    assert.equal(args[args.indexOf('--trial')+1],'101')
+    return child
+  })
+  for(const lang of languages){
+    ui.t=translator(lang)
+    enter(ui)
+    const mini=render(ui,59,15)
+    assert.ok(mini.includes(ui.t('trialRefConfirm')) && mini.includes('102.3 MiB'))
+    assert.ok(mini.includes('v6 OFF') && mini.includes(ui.t('trialMerged')))
+    ui.input('',{escape:true})
+    assert.equal(ui.trialSave,null)
+  }
+  enter(ui)
+  ui.study.references=[{...ref,exportHash:'e'.repeat(64)}]
+  enter(ui)
+  assert.equal(ui.trialSave,null)
+  assert.equal(calls,0)
+  ui.study.references=[ref]
+  enter(ui)
+  ui.input('',{upArrow:true})
+  assert.equal(ui.trialSave.merged,true)
+  enter(ui)
+  enter(ui)
+  assert.equal(calls,1)
+  child.stdout.write('{"event":"download","percent":31}\n')
+  assert.ok(render(ui).includes('31%'))
+  child.stdout.write('{"event":"done","folder":"Trial-101-merged"}\n')
+  child.emit('close',0)
+  assert.ok(render(ui).includes('output\\Trial-101-merged'))
+})
+
 test('select a filtered Trial while search runs, save the displayed ID, not its position',()=>{
   const ui=history()
   ui.worker={}

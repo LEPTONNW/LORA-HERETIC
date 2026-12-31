@@ -54,6 +54,28 @@ test('Qwen4 defaults to the dual export and can switch to GSQ without polling re
   assert.ok(tool.quantRows.includes(3))
 })
 
+test('dual Qwen4 NVFP4 export is selectable on tab 6 without becoming a GSQ repair target',()=>{
+  const ui=session(), tool=ui.tools
+  const file={id:'c'.repeat(32),name:'Qwen4-Trial-062-NVFP4',profile:'NVFP4',size:46025681664,
+    folder:'quantization/NVFP4/Qwen4-Trial-062-NVFP4.gguf',portable:true,servingOnly:true,loops:2}
+  ui.stats.ggufs=[file]
+  tool.sync()
+  assert.ok(!tool.sources.includes(file))
+  ui.input('6',{},()=>assert.fail('exit'))
+  const screen=()=>Screen({ui,columns:142,rows:38}).props.children
+    .map(r=>r.props.data.spans.map(s=>s.text).join('')).join('\n')
+  assert.ok(screen().includes('GGUF × 1'))
+  assert.ok(screen().includes(file.name))
+  tool.webIndex=0
+  tool.input('',{rightArrow:true})
+  assert.equal(tool.file,file)
+  assert.ok(screen().includes('42.86 GiB'))
+  tool.input('r',{})
+  assert.ok(!tool.confirming)
+  tool.input('',{return:true})
+  assert.equal(tool.fileId,'')
+})
+
 test('portable model uses its own parameter estimate and measured layer counters',()=>{
   const ui=session(), tool=ui.tools
   Object.assign(ui.stats.sources[0],{portable:true,layers:40})

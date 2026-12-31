@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
-from heretic import quantization as q, quant_portable_serving as serving, trial_chat as chat
+from heretic import quantization as q, quant_portable_serving as serving, trial_chat as chat, qwen4_nvfp4 as nv
 
 
 class ServingTests(TestCase):
@@ -81,3 +81,52 @@ class ServingTests(TestCase):
             self.assertEqual(chat.catalog()["ggufs"], [{"id":"a"}])
         with (patch.object(q, "resolve_model", return_value=(None, archive)), self.assertRaises(ValueError)):
             chat.Engine().connect({"gguf":"b"})
+
+    def test_qwen4_dual_export_discovery_before_and_after_indexing(self):
+        from heretic import ink_status
+
+        self.enterContext(patch.object(q, "ROOT", self.root))
+        self.enterContext(patch.object(q, "CACHE", self.root/"cache"))
+        self.enterContext(patch.object(chat, "staged_journal", return_value=self.root/"missing"))
+        self.enterContext(patch("heretic.trial_runtime.iq_prefill_available", return_value=False))
+        path = q.destination("Trial-062-NVFP4", "NVFP4")
+        path.parent.mkdir(parents=True)
+        staged = self.root/path.name
+        staged.write_bytes(b"mock GGUF")
+        compat = staged.with_suffix("")/"tokenizer-compat"
+        compat.mkdir(parents=True)
+        (compat/"tokenizer.json").write_text("{}")
+        (compat.parent/"config.json").write_text(json.dumps(self.cfg))
+        size = staged.stat().st_size
+        entry = dict(bytes=size, sha256=nv.digest(staged), tensors=len(self.expected))
+        receipt = dict(model="qwen4-35b-a3b", profile="NVFP4", recipe=nv.RECIPE, exporter="LORA HERETIC",
+                       source="output/Trial-062", gsq_rco=False, safetensors_directory=path.stem,
+                       size=size, files={path.name: entry})
+        inventory = {name: dict(row, elements=100) for name, row in self.expected.items()}
+        with patch.object(nv, "_inventory", return_value=inventory):
+            indexed = nv.serving_record(staged, receipt)
+        staged.rename(path)
+        compat.parent.rename(path.with_suffix(""))
+        self.assertEqual(indexed["id"], q.file_key(path))
+        self.assertFalse(indexed["gsq_rco"])
+        self.assertEqual(indexed["layer_bytes"], [100, 200, 30, 7])
+        self.assertEqual(indexed["lookup"], 115)
+        self.assertNotEqual(indexed["chat_tokenizer"], indexed["tokenizer"])
+        side = path.with_suffix(".gguf.json")
+        projector = path.with_name("mmproj-"+path.name)
+        projector.write_bytes(path.read_bytes())
+        projector.with_suffix(".gguf.json").write_text(json.dumps(receipt))
+        for meta in (receipt, indexed):
+            side.write_text(json.dumps(meta))
+            with patch.object(nv, "_inventory", side_effect=AssertionError("expensive polling")):
+                tui, = ink_status._catalog()
+                web, = chat.catalog()["ggufs"]
+                self.assertEqual(tui["id"], web["id"])
+                self.assertEqual(web["id"], q.file_key(path))
+                self.assertTrue(tui["servingOnly"] and web["portable"])
+                self.assertEqual(q.resolve_model(web["id"])[0], path)
+        for invalid in (dict(receipt, recipe="unrecognized"), dict(receipt, files={}),
+                        dict(receipt, size=size+1), dict(indexed, id="0"*32),
+                        dict(indexed, sha256="0"*64)):
+            side.write_text(json.dumps(invalid))
+            self.assertEqual(list(q.models()), [])

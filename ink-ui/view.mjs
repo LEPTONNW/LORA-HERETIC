@@ -920,13 +920,16 @@ function toolRows(ui,w,space,leftPane=false){
     const suffix=online && !status.legacy && !status.other?'    ·    '+t(status.busy?'toolWorking':status.loaded?'chatLoaded':'chatEmpty'):''
     rows.push(inset(w,bg,title('●  '+t(state)+suffix,online&&!status.other&&!status.legacy?mint:gold)))
     const file=tool.file
-    const warning=file || tool.servable.find(f=>f.id===status.gguf) || tool.servable.find(f=>f.loops>=2)
-    if(warning?.loops>=2)rows.push(inset(w,raised,title(t('qLoops',warning.loops),gold),sub('  '+warning.name)))
-    line(0,t('chatModel'),'‹ '+(file?file.profile+'  ·  '+file.name:tool.fileId?t('qMissing'):t('chatPick'))+' ›',blue)
+    const available=tool.servable
+    const warning=file || available.find(f=>f.id===status.gguf) || available.find(f=>!f.servingOnly && f.loops>=2)
+    if(warning?.loops>=2 && !warning.servingOnly)rows.push(inset(w,raised,title(t('qLoops',warning.loops),gold),sub('  '+warning.name)))
+    const pick=t('chatPick')+(available.length?'  ·  → GGUF × '+available.length:'')
+    line(0,t('chatModel'),'‹ '+(file?file.profile+'  ·  '+file.name:tool.fileId?t('qMissing'):pick)+' ›',blue)
     line(1,'ON',t('chatStart'),online?faint:mint)
     line(2,'WEB',t('chatOpen'),gold)
     line(3,'OFF',t('chatStop'),online?red:faint)
     if(file)rows.push(inset(w,bg,sub('GGUF  ·  '+(file.size/2**30).toFixed(2)+' GiB  ·  '+file.name)))
+    else if(available.length && rows.length<space-1)rows.push(inset(w,bg,sub('→  '+available[0].profile+'  ·  '+available[0].name)))
     if(rows.length<space-1)rows.push(inset(w,bg,sub(t('chatHint'))))
   }
   if(tool.confirming)rows.push(inset(w,raised,title(t(q?'qCancel':'chatShutdown'),gold)))

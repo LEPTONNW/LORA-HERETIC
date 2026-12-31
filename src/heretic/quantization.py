@@ -141,8 +141,10 @@ def refine_target(name, profile):
     return target
 
 
-def file_key(path):
-    info = path.stat()
+def file_key(path, *, info=None):
+    # Staged exports are renamed without changing their size or timestamp.
+    if info is None:
+        info = path.stat()
     identity = f"{path.relative_to(QUANTIZATION).as_posix()}|{info.st_size}|{info.st_mtime_ns}"
     return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
@@ -174,6 +176,8 @@ def record_loop(key, activation):
 
 def models():
     """Only offer finalized files emitted by this project. Do not accept paths over HTTP."""
+    from . import qwen4_nvfp4
+
     if not QUANTIZATION.is_dir() or not plain(QUANTIZATION):
         return
     for profile, sub in (*PROFILES.items(), ("IQ2_M", OLD_IQ2_M)):
@@ -190,6 +194,9 @@ def models():
                 raw = sidecar.read_bytes()
                 meta = json.loads(raw)
                 meta["profile"] = canonical(meta["profile"])
+                dual = meta.get("recipe") == qwen4_nvfp4.RECIPE
+                if dual:
+                    meta = qwen4_nvfp4.catalog_record(path, meta)
                 if (meta["profile"] != profile or meta["size"] != path.stat().st_size
                         or meta["id"] != file_key(path) or (meta["model"] != "gemma4-31b"
                         and meta.get("pipeline") != "portable-gsq-v1")):
@@ -197,6 +204,7 @@ def models():
                 yield dict(id=meta["id"], name=path.stem, profile=profile, size=meta["size"],
                            bpw=meta.get("actual_bpw"), source=meta.get("source"),
                            portable=meta.get("pipeline") == "portable-gsq-v1",
+                           servingOnly=dual,
                            hereticArchive=meta.get("container") == "heretic",
                            quality_mode=meta.get("quality_mode") or "legacy",
                            loops=loop_count(meta["id"]), receipt=hashlib.sha256(raw).hexdigest(),

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 from collections import Counter
 
@@ -85,6 +86,83 @@ def configs(cfg):
 
 def _json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2)+"\n", encoding="utf-8")
+
+
+def catalog_record(path, record):
+    """Recognize sealed dual exports, including those predating the serving index."""
+    from .quantization import file_key
+
+    files = record.get("files")
+    entry = files.get(path.name) if isinstance(files, dict) else None
+    if (record.get("recipe") != RECIPE or record.get("model") != "qwen4-35b-a3b"
+            or record.get("profile") != "NVFP4" or record.get("exporter") != "LORA HERETIC"
+            or record.get("gsq_rco") is not False or record.get("safetensors_directory") != path.stem
+            or not isinstance(entry, dict) or entry.get("bytes") != record["size"]
+            or not re.fullmatch("[0-9a-f]{64}", entry.get("sha256", ""))
+            or not isinstance(entry.get("tensors"), int) or entry["tensors"] < 1):
+        raise ValueError("Invalid Qwen4 NVFP4 export receipt")
+    if "id" in record:
+        if (record.get("sha256") != entry["sha256"] or record.get("container") != "gguf"
+                or record.get("architecture") != "qwen4exp"):
+            raise ValueError("Qwen4 NVFP4 serving index differs from receipt")
+        return record
+    # The catalog is polled every second. Defer reading the GGUF and retaining
+    # tokenizer files until the first connection to a legacy result.
+    if any(key in record for key in ("pipeline", "tokenizer", "layer_bytes", "container")):
+        raise ValueError("Incomplete Qwen4 NVFP4 serving index")
+    return dict(record, id=file_key(path), pipeline="portable-gsq-v1", container="gguf",
+                architecture="qwen4exp", quality_mode="fast", sha256=entry["sha256"],
+                legacy_nvfp4=True)
+
+
+def _inventory(path):
+    import sys
+    from .project_paths import QUANT_TOOLS
+
+    library = str(QUANT_TOOLS / "llama.cpp-b12977" / "gguf-py")
+    if library not in sys.path:
+        sys.path.insert(0, library)
+    import gguf
+
+    reader = gguf.GGUFReader(str(path))
+    if reader.fields["general.architecture"].contents() != "qwen4exp":
+        raise ValueError("Expected a Qwen4 text GGUF")
+    return {t.name: dict(bytes=int(t.n_bytes), elements=int(t.n_elements)) for t in reader.tensors}
+
+
+def serving_record(path, record):
+    """Index the text GGUF at its final path, never the separate vision projector."""
+    from . import quantization as q
+    from .quant_portable_serving import metadata
+
+    folder = path.with_suffix("")
+    target = q.destination(path.stem, "NVFP4")
+    stat = path.stat()
+    entry = record["files"][path.name]
+    if (record["safetensors_directory"] != folder.name or record["size"] != stat.st_size
+            or stat.st_size != entry["bytes"] or path.resolve() != path or folder.resolve() != folder):
+        raise ValueError("Invalid Qwen4 NVFP4 bundle")
+    for asset in (*(folder/k for k in q.TOKEN_FILES), *(folder/"tokenizer-compat"/k for k in COMPAT)):
+        if asset.resolve() != asset:
+            raise ValueError("Linked Qwen4 tokenizer asset")
+    if not (folder/"tokenizer-compat"/"tokenizer.json").is_file():
+        raise FileNotFoundError(folder/"tokenizer-compat"/"tokenizer.json")
+    cfg = json.loads((folder/"config.json").read_bytes())
+    expected = _inventory(path)
+    if (len(expected) != entry["tensors"] or "per_layer_token_embd.weight" not in expected
+            or "output.weight" not in expected or cfg.get("model_type") != "qwen4_moe"):
+        raise ValueError("Invalid Qwen4 NVFP4 tensor inventory")
+    layout = metadata(expected, folder, cfg)
+    if len(layout["layer_bytes"]) != cfg["text_config"]["num_hidden_layers"] + 2:
+        raise ValueError("Expected Qwen4 decoder, NextN and output layers")
+    bpw = 8 * sum(row["bytes"] for row in expected.values()) / sum(row["elements"] for row in expected.values())
+    # Use the native GGUF catalog/decoder contract. The actual quantizer stays
+    # identified by recipe and gsq_rco=False, independently of the serving format.
+    result = dict(record, id=q.file_key(target, info=stat), pipeline="portable-gsq-v1",
+                  container="gguf", architecture="qwen4exp", quality_mode="fast",
+                  sha256=entry["sha256"], tokenizer=q.retain_tokenizer(folder), actual_bpw=bpw, **layout)
+    result.pop("legacy_nvfp4", None)
+    return result
 
 
 def _verified(job, path):
@@ -204,7 +282,8 @@ def _bundle(store, cfg, job, compat, name, device, ids):
             _seal(job, path, tensors=tensors)
         quant_resume.progress(phase="Verify", done=len(inputs)*3+1+vision, total=len(inputs)*3+2)
     side = job.path(name+".gguf.json")
-    _json(side, dict(**record, size=paths[0].stat().st_size, files=job.state["completed_files"]))
+    receipt = dict(**record, size=paths[0].stat().st_size, files=job.state["completed_files"])
+    _json(side, serving_record(paths[0], receipt))
     manifest = {}
     for path in folder.rglob("*"):
         if path.is_file():

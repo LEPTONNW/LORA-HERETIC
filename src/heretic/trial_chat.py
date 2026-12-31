@@ -516,6 +516,11 @@ class Engine:
             return
         self.close()
         self.width, self.kv, self.activation = width, kv, activation
+        if meta.get("legacy_nvfp4"):
+            from .qwen4_nvfp4 import digest, serving_record
+            if digest(path) != meta["sha256"]:
+                raise ValueError("Qwen4 NVFP4 GGUF가 양자화 완료 기록과 다릅니다.")
+            meta = serving_record(path, meta)
         config = tokenizer_folder(meta["tokenizer"])
         if tokenizer_hash(config) != meta["tokenizer"]:
             raise ValueError("저장 시점과 토크나이저 설정이 달라졌습니다.")

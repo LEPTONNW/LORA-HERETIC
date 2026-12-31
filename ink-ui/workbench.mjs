@@ -199,7 +199,7 @@ export class Workbench {
       this.ui.stats.sources?.some(s=>s.folder===f.source))
   }
   get sources(){
-    return this.refining?this.refinable:[...(this.ui.stats.sources || []),...this.files.filter(f=>f.folder)]
+    return this.refining?this.refinable:[...(this.ui.stats.sources || []),...this.files.filter(f=>f.folder && !f.servingOnly)]
   }
   get sourceInfo(){
     const path=this.files.find(f=>f.folder===this.sourcePath)?.source || this.sourcePath
@@ -644,8 +644,8 @@ export class Workbench {
     if(ui.tab===4 && this.job && value.toLowerCase()==='c'){this.confirming='cancel';return true}
     if(ui.tab===5 && value.toLowerCase()==='r' && !key.ctrl && !key.meta){
       const target=this.file || this.servable.find(f=>f.id===this.server.gguf) ||
-        this.servable.find(f=>f.loops>=2)
-      if(target?.loops>=2)this.confirmRepair(target)
+        this.servable.find(f=>!f.servingOnly && f.loops>=2)
+      if(target?.loops>=2 && !target.servingOnly)this.confirmRepair(target)
       return true
     }
     const q=ui.tab===4

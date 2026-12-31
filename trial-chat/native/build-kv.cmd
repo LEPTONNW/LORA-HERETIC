@@ -3,6 +3,8 @@ setlocal
 cd /d "%~dp0..\.."
 set "PATCH="
 if /i "%~1"=="iq-fp4" set "PATCH=--iq-fp4"
+if /i "%~1"=="nvfp4-modes" set "PATCH=--nvfp4-modes"
+if /i "%~1"=="nvfp4-modes-legacy" set "PATCH=--nvfp4-modes"
 ".venv\Scripts\python.exe" "trial-chat\native\prepare_kv.py" %PATCH% || exit /b 1
 set "VSROOT="
 for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
@@ -15,6 +17,12 @@ set "OUT=out"
 set "ARCH=120a-real"
 set "MODULE=ggml-cuda-kv.dll"
 if /i "%~1"=="iq-fp4" set "MODULE=ggml-cuda-iq-fp4.dll"
+if /i "%~1"=="nvfp4-modes" set "MODULE=ggml-cuda-nvfp4.dll"
+if /i "%~1"=="nvfp4-modes-legacy" (
+  set "OUT=out-legacy"
+  set "ARCH=75-virtual;80-virtual;89-virtual"
+  set "MODULE=ggml-cuda-nvfp4-legacy.dll"
+)
 if /i "%~1"=="legacy" (
   set "OUT=out-legacy"
   set "ARCH=75-virtual;80-virtual;89-virtual"

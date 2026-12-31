@@ -83,6 +83,41 @@ class PortableJobs(unittest.TestCase):
                     "model.layers.1.experts.weight"]).square().mean()),.6)
                 self.assertIsNone(meta["quality"])
 
+    def test_nvfp4_activation_modes_in_gguf_and_catalog(self):
+        payloads = []
+        for mode in ("W4A4", "W4A8", "W4A16"):
+            args = ["--quality", "fast", "--nvfp4-mode", mode,
+                    "models", "NVFP4", "Fixture-NVFP4-" + mode]
+            with quant_resume.session(args):
+                q._dispatch(args)
+            item, path, meta = next(row for row in q.models() if row[0]["nvfp4_mode"] == mode)
+            self.assertEqual(meta["nvfp4_mode"], mode)
+            self.assertIn(mode, item["name"])
+            reader = layout.converter()[0].GGUFReader(str(path))
+            self.assertEqual(reader.fields["heretic.nvfp4_mode"].contents(), mode)
+            packed = {t.name: t.data.tobytes() for t in reader.tensors if t.tensor_type.name == "NVFP4"}
+            self.assertTrue(packed)
+            flags = reader.fields.get("general.tensor_extra.prec_a4")
+            self.assertEqual(flags.contents() if flags else None,
+                             None if mode == "W4A4" else [False] * len(packed))
+            payloads.append(packed)
+            del reader, flags
+        self.assertEqual(payloads[0], payloads[1])
+        self.assertEqual(payloads[0], payloads[2])
+
+    def test_low_space_uses_selected_folder_for_both_temp_and_final(self):
+        from heretic import disk_guard, quant_storage
+        target = self.root/"다른 폴더"
+        with (patch.object(quant_storage, "_space", side_effect=[1, 12*2**30]),
+              disk_guard.watch(self.fail, lambda data: disk_guard.reply(str(target)))):
+            result = self.job("Q8_0")
+        path, receipt = q.resolve_model(result["id"])
+        self.assertEqual(path, target/"Fixture-Fast.gguf")
+        self.assertEqual(receipt["id"], result["id"])
+        self.assertTrue(layout.verify(path, receipt["tensors"]))
+        self.assertFalse((q.QUANTIZATION/"Q8"/path.name).exists())
+        self.assertEqual(quant_resume.pending(), [])
+
     def test_measurement_covers_every_dynamic_format(self):
         from types import SimpleNamespace
         for name in ("token_embd.weight","output.weight","blk.0.attn_k.weight",

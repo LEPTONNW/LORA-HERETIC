@@ -41,6 +41,17 @@ SHA = {
 }
 NATIVE = PROJECT / "trial-chat" / "native" / "bin"
 IQ_PREFILL_DLL = "ggml-cuda-iq-fp4.dll"
+NVFP4_DLL = "ggml-cuda-nvfp4.dll"
+NVFP4_LEGACY_DLL = "ggml-cuda-nvfp4-legacy.dll"
+
+
+def nvfp4_plugin(cc):
+    return NVFP4_DLL if cc == "12.0" else NVFP4_LEGACY_DLL
+
+
+def nvfp4_available(gpu):
+    return (gpu.get("driver", 0) >= 12080 and
+            (NATIVE / nvfp4_plugin(gpu.get("cc"))).is_file())
 
 
 def iq_prefill_available(gpu):
@@ -237,8 +248,13 @@ def cuda12(emit):
 
 
 @lru_cache(maxsize=4)
-def provision(cc, driver, kv, emit, iq_prefill=False):
+def provision(cc, driver, kv, emit, iq_prefill=False, nvfp4_inputs=False):
     version, plugin = plan(cc, driver, kv)
+    if nvfp4_inputs:
+        if iq_prefill or driver < 12080:
+            raise RuntimeError("NVFP4 연산 입력 전용 CUDA 모듈에는 CUDA 12.8 이상이 필요합니다.")
+        plugin = True
+        version = "13.5"
     cuda = TOOLS / "cuda-b12977"
     core = ("llama.dll", "ggml-base.dll", "ggml.dll", "ggml-cuda.dll", "libomp.dll",
             "ggml-cpu-alderlake.dll", "ggml-cpu-haswell.dll")
@@ -253,6 +269,8 @@ def provision(cc, driver, kv, emit, iq_prefill=False):
     if plugin or iq_prefill:
         module = IQ_PREFILL_DLL if iq_prefill else (
             "ggml-cuda-kv.dll" if cc == "12.0" else "ggml-cuda-kv-legacy.dll")
+        if nvfp4_inputs:
+            module = nvfp4_plugin(cc)
         if not (NATIVE / module).is_file():
             raise RuntimeError(f"채팅용 GPU 모듈이 없습니다. {module}")
         runtime = cuda12(emit)
@@ -281,13 +299,13 @@ def provision(cc, driver, kv, emit, iq_prefill=False):
     return cuda, runtime, source, module
 
 
-def configure(kv, emit, *, iq_prefill=False):
+def configure(kv, emit, *, iq_prefill=False, nvfp4_inputs=False):
     gpu = json.loads(os.environ["HERETIC_CHAT_GPU"]) if "HERETIC_CHAT_GPU" in os.environ else device()
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu["uuid"]
     emit("status", text=f"{gpu['name']} · CUDA 런타임 확인 중")
     if iq_prefill and not iq_prefill_available(gpu):
         raise RuntimeError("IQ FP4 프리필 모듈이나 SM 12.0 GPU를 사용할 수 없습니다. Q8을 선택하세요.")
-    cuda, runtime, source, plugin = provision(gpu["cc"], gpu["driver"], kv, emit, iq_prefill)
+    cuda, runtime, source, plugin = provision(gpu["cc"], gpu["driver"], kv, emit, iq_prefill, nvfp4_inputs)
     os.environ.update(HERETIC_CHAT_CUDA=str(cuda), HERETIC_CHAT_RUNTIME=str(runtime),
                       HERETIC_CHAT_SOURCE=str(source), HERETIC_CHAT_PLUGIN=plugin)
     # The parent may already have imported these paths for another KV choice.

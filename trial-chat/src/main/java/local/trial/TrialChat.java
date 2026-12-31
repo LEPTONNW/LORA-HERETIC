@@ -96,7 +96,8 @@ public class TrialChat {
             String line = query.inputReader(StandardCharsets.UTF_8).readLine();
             if (!query.waitFor(10,TimeUnit.SECONDS) || line == null || query.exitValue()!=0)
                 throw new IOException("Checkpoint unavailable");
-            return json.readTree(line);
+            return ((com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(line))
+                .put("bf16Requests",true);
         } finally {
             if (query.isAlive()) query.destroyForcibly();
         }
@@ -108,7 +109,7 @@ public class TrialChat {
             if (gguf==null) gguf="";
             if (context==null) context=16384;
             if (kv==null) kv="Q8";
-            if (activation==null) activation="fp4";
+            if (activation==null) activation=gguf.isEmpty()?"fp4":"auto";
         }
     }
 
@@ -131,7 +132,7 @@ public class TrialChat {
             req.thinking()==null || !List.of("off","low","medium","high","xhigh","max").contains(req.thinking()) ||
             !List.of(16384,32768,65536,131072,163840,262144).contains(req.context()) ||
             !List.of("Q4","NVFP4","Q8","FP16").contains(req.kv()) ||
-            !List.of("fp4","q8").contains(req.activation()) ||
+            !(req.gguf().isEmpty()?List.of("fp4","q8"):List.of("auto","fp4","q8","bf16")).contains(req.activation()) ||
             req.messages()==null || req.messages().size()>65535 ||
             (load ? !req.messages().isEmpty() : req.messages().size()%2!=1))
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST);

@@ -518,14 +518,21 @@ def choose(tmp, profile, name, work, *, prior=None, repair=None, baseline=None, 
             # Pin the storage decision before RCO. Resuming must never reinterpret
             # a single rolling extent as a complete set of teacher distributions.
             full = info["tokens"] // 16 * int(d.hdr[d.pre+"embed_tokens.weight"]["shape"][0]) * 2
-            enough = shutil.disk_usage(work).free + extra >= slots*size + streams + full + 2*2**30
+            enough = shutil.disk_usage(job.folder).free + extra >= slots*size + streams + full + 2*2**30
             job.save(full_joint_teacher=enough)
             if enough:
                 teacher_bytes = full
             print(f"GGUF · BF16 teacher · {'full cache' if enough else 'rebuild per chunk'}", flush=True)
         print(f"GGUF · scale KL · {teacher_bytes/2**30:.2f} GiB temporary teacher cache", flush=True)
     needed = slots*size + streams + teacher_bytes + (2*2**30 if job else 256*2**20)
-    if shutil.disk_usage(work).free + extra < needed:
+    if job:
+        from .quant_storage import reserve
+        reserve(job, name, profile, needed-extra)
+        if job.state.get("output_dir"):
+            tmp = job.path("publish.part")
+            if repair:
+                repair["save_mode"] = "separate"
+    elif shutil.disk_usage(work).free + extra < needed:
         raise OSError(f"GGUF 후보와 체크포인트 저장에 {(needed-extra)/2**30:.2f} GiB의 여유 공간이 필요합니다.")
 
     search = None

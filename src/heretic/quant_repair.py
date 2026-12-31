@@ -36,7 +36,7 @@ def _approved_pair(key, receipt):
     side = path.with_suffix(".gguf.json")
     stored_profile = (q.OLD_IQ2_M if meta["profile"] == "IQ2_M" and path.parent.name == q.OLD_IQ2_M
                       else meta["profile"])
-    if (q.destination(path.stem, stored_profile) != path or
+    if ((path.is_relative_to(q.QUANTIZATION) and q.destination(path.stem, stored_profile, local=True) != path) or
             any(p.resolve() != p or not q.plain(p) or p.stat().st_nlink != 1 for p in (path, side)) or
             hashlib.sha256(side.read_bytes()).hexdigest() != receipt):
         raise ValueError("승인한 GGUF나 JSON이 변경되었거나 일반 파일이 아닙니다.")
@@ -108,6 +108,9 @@ def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, qual
     if save_mode not in ("replace", "separate"):
         raise ValueError("재양자화 저장 방식을 확인하세요.")
     path, side, meta = _approved_pair(key, receipt)
+    if save_mode == "replace" and not path.is_relative_to(q.QUANTIZATION):
+        print("HERETIC-SAVED-SEPARATE", flush=True)
+        save_mode = "separate"
     # Cross-preset jobs never get authority to retire their input. This also
     # covers legacy files without a recorded preset and old resume arguments.
     if save_mode == "replace" and meta.get("quality_mode") != quality_mode:
@@ -132,6 +135,9 @@ def rebuild(key, receipt, name, *, fresh=False, save_mode, target_bpw=None, qual
                    save_mode=save_mode)
     if result is None:
         return False
+    target = q.destination(name, meta["profile"])
+    if not target.is_relative_to(q.QUANTIZATION):
+        save_mode = "separate"
     if result.get("save_decision", {}).get("mode") == "separate":
         save_mode = "separate"
     if save_mode == "replace":

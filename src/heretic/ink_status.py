@@ -81,7 +81,16 @@ def _catalog():
         if item.get("portable"):
             kl = metrics.get("kl_divergence")
             item["noKL"] = not (type(kl) in (int, float) and math.isfinite(kl) and kl >= 0)
-        if item["profile"] in RCO and str(item.get("source", "")).split("/")[0] == "output":
+        if item.get("nvfp4Refinable"):
+            alpaca = quality.get("harmless_alpaca")
+            if (isinstance(alpaca, dict) and alpaca.get("dataset") == "mlabonne/harmless_alpaca"
+                    and alpaca.get("split") == "test[:100]" and alpaca.get("positions") == 100
+                    and type(alpaca.get("top1_matches")) is int and 0 <= alpaca["top1_matches"] <= 100
+                    and type(alpaca.get("kl_divergence")) in (int, float)
+                    and math.isfinite(alpaca["kl_divergence"]) and alpaca["kl_divergence"] >= 0):
+                item["lastAlpaca"] = dict(kl=alpaca["kl_divergence"], matches=alpaca["top1_matches"])
+        if item.get("nvfp4Refinable") or (
+                item["profile"] in RCO and str(item.get("source", "")).split("/")[0] == "output"):
             layers = quality.get("layers", [])
             if (isinstance(layers, list) and layers
                     and all(isinstance(row, dict) and isinstance(row.get("hidden_state_nmse"), (float,int))

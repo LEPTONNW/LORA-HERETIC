@@ -10,8 +10,14 @@ const preferredFile = new URLSearchParams(location.search).get('gguf')
 const modelId = event => event.gguf || event.trial
 const fileById = id => data?.ggufs?.find(file=>file.id===id)
 const iqProfile = row => ['IQ2_S','IQ2_M','IQ3_S'].includes(row?.profile)
+const canBF16 = row => row?.profile==='NVFP4' && !!data?.nvfp4Inputs && !!data?.bf16Requests
 const canFP4 = row => iqProfile(row) ? !!data?.iqFp4 :
-  row?.profile ? data?.nativeFp4 && row.profile==='NVFP4' : data?.blackwell
+  row?.profile ? data?.nativeFp4 && row.profile==='NVFP4' && (!row.nvfp4_mode || data?.nvfp4Inputs) : data?.blackwell
+function defaultActivation(row){
+  if(row?.nvfp4_mode==='W4A16' && canBF16(row))return 'bf16'
+  if(row?.nvfp4_mode==='W4A8' || row?.nvfp4_mode==='W4A16')return 'q8'
+  return canFP4(row) && !iqProfile(row)?'fp4':'q8'
+}
 let data, selected, connected, filter = false, running = false, closed = false
 let history = [], controller, stopping = false
 let waiting = [], generating = false
@@ -124,8 +130,12 @@ function controls() {
     $(id).title=t(ready?'changeAfterUnload':'beforeConnect')
   }
   $('gguf').disabled=blocked
-  $('activation').options[0].textContent=iqProfile(selected)?t('iqPrefill'):'Blackwell FP4'
-  if(!canFP4(selected)) {
+  const nv=selected?.profile==='NVFP4'
+  const inputs=$('activation').options
+  inputs[0].textContent=iqProfile(selected)?t('iqPrefill'):nv?'W4A4 · Blackwell FP4':'Blackwell FP4'
+  inputs[1].textContent=nv?'W4A8 · Q8':'Q8'
+  inputs[2].hidden=inputs[2].disabled=!canBF16(selected)
+  if(!canFP4(selected) && !canBF16(selected)) {
     $('activation').disabled=true
     $('activation').title=t('nativeFP4')
   } else if(iqProfile(selected) && !ready) $('activation').title=t('iqHelp')
@@ -203,6 +213,11 @@ function intro() {
     : t(data?.ggufs?.length?'chooseFile':'chooseHint')
   $('gguf').value=selected?.profile ? selected.id : ''
   if(data)$('precision').textContent=selected?.profile || data.precision || '—'
+  if(selected?.nvfp4_mode && !ready && (
+      (selected.nvfp4_mode==='W4A16' && !canBF16(selected)) ||
+      (selected.nvfp4_mode==='W4A4' && !canFP4(selected)))){
+    $('description').textContent+=' '+t('missingActivation',selected.nvfp4_mode)
+  }
   controls()
 }
 function choose(row) {
@@ -213,7 +228,7 @@ function choose(row) {
     selected=row
     $('activation').options[0].disabled=!canFP4(row)
     if (connected!==row.id) {
-      $('activation').value=canFP4(row) && !iqProfile(row)?'fp4':'q8'
+      $('activation').value=defaultActivation(row)
     }
     state(connected===row.id?'connected':'ready')
     intro()

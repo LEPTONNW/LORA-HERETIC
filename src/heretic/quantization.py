@@ -17,6 +17,7 @@ from .project_paths import MODEL, OUTPUT, QUANTIZATION, QUANT_TOOLS, ROOT
 from .quant_budget import (IQ2_TARGET, IQ2_M_TARGET, MATRIXSIZE, MODELSIZE, OLD_IQ2_M,
                            UNIFIED, canonical, legacy_m, parse_bpw)
 from .quant_refine_mix import MODES as REFINE_MODES
+from . import nvfp4_modes
 
 TOOLS = QUANT_TOOLS / "gsq31"
 CACHE = ROOT / "cache" / "gsq31"
@@ -119,8 +120,12 @@ def output_name(name, quality_mode, *, repair_stem=None):
     return base_name(stem) + suffix
 
 
-def destination(name, profile):
+def destination(name, profile, *, local=False):
+    from .quant_resume import active
     _validate_name(name)
+    if not local and active and active.state.get("output_dir"):
+        from .quant_locations import validate_folder
+        return validate_folder(Path(active.state["output_dir"])) / (name + ".gguf")
     folder = QUANTIZATION / (OLD_IQ2_M if profile == OLD_IQ2_M else PROFILES[profile])
     for path in (QUANTIZATION, folder):
         if path.resolve() != path or (path.exists() and (not plain(path) or not path.is_dir())):
@@ -145,7 +150,9 @@ def file_key(path, *, info=None):
     # Staged exports are renamed without changing their size or timestamp.
     if info is None:
         info = path.stat()
-    identity = f"{path.relative_to(QUANTIZATION).as_posix()}|{info.st_size}|{info.st_mtime_ns}"
+    location = (path.relative_to(QUANTIZATION).as_posix() if path.is_relative_to(QUANTIZATION)
+                else path.as_posix().casefold())
+    identity = f"{location}|{info.st_size}|{info.st_mtime_ns}"
     return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
 
@@ -170,13 +177,16 @@ def record_loop(key, activation):
     path = _loop_file(key)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("ab") as out:
-        out.write(b'4' if activation == 'fp4' else b'8')
+        out.write({"fp4": b"4", "bf16": b"B"}.get(activation, b"8"))
     return loop_count(key)
 
 
-def models():
-    """Only offer finalized files emitted by this project. Do not accept paths over HTTP."""
-    from . import qwen4_nvfp4
+def display_path(path):
+    return path.relative_to(ROOT).as_posix() if path.is_relative_to(QUANTIZATION) else str(path)
+
+
+def _model_paths():
+    from .quant_locations import entries
 
     if not QUANTIZATION.is_dir() or not plain(QUANTIZATION):
         return
@@ -185,32 +195,44 @@ def models():
         if not directory.is_dir() or not plain(directory):
             continue
         for path in sorted(directory.glob("*.gguf")):
-            sidecar = path.with_suffix(".gguf.json")
-            try:
-                if not path.is_file() or not plain(path) or not sidecar.is_file() or not plain(sidecar):
-                    continue
-                if sidecar.stat().st_size > 64*1024**2:
-                    continue
-                raw = sidecar.read_bytes()
-                meta = json.loads(raw)
-                meta["profile"] = canonical(meta["profile"])
-                dual = meta.get("recipe") == qwen4_nvfp4.RECIPE
-                if dual:
-                    meta = qwen4_nvfp4.catalog_record(path, meta)
-                if (meta["profile"] != profile or meta["size"] != path.stat().st_size
-                        or meta["id"] != file_key(path) or (meta["model"] != "gemma4-31b"
-                        and meta.get("pipeline") != "portable-gsq-v1")):
-                    continue
-                yield dict(id=meta["id"], name=path.stem, profile=profile, size=meta["size"],
-                           bpw=meta.get("actual_bpw"), source=meta.get("source"),
-                           portable=meta.get("pipeline") == "portable-gsq-v1",
-                           servingOnly=dual,
-                           hereticArchive=meta.get("container") == "heretic",
-                           quality_mode=meta.get("quality_mode") or "legacy",
-                           loops=loop_count(meta["id"]), receipt=hashlib.sha256(raw).hexdigest(),
-                           folder=path.relative_to(ROOT).as_posix()), path, meta
-            except (OSError, ValueError, TypeError, KeyError):
+            yield profile, path
+    yield from entries()
+
+
+def models():
+    """Only offer finalized files emitted by this project. Do not accept paths over HTTP."""
+    from . import qwen4_nvfp4
+    for profile, path in _model_paths():
+        sidecar = path.with_suffix(".gguf.json")
+        try:
+            if not path.is_file() or not plain(path) or not sidecar.is_file() or not plain(sidecar):
                 continue
+            if sidecar.stat().st_size > 64*1024**2:
+                continue
+            raw = sidecar.read_bytes()
+            meta = json.loads(raw)
+            meta["profile"] = canonical(meta["profile"])
+            dual = qwen4_nvfp4.is_recipe(meta.get("recipe"))
+            if dual:
+                meta = qwen4_nvfp4.catalog_record(path, meta)
+            mode = nvfp4_modes.validate(profile, meta.get("nvfp4_mode"))
+            if (meta["profile"] != profile or meta["size"] != path.stat().st_size
+                    or meta["id"] != file_key(path) or (meta["model"] != "gemma4-31b"
+                    and meta.get("pipeline") != "portable-gsq-v1")):
+                continue
+            yield dict(id=meta["id"], name=path.stem, profile=profile, size=meta["size"],
+                       bpw=meta.get("actual_bpw"), source=meta.get("source"),
+                       portable=meta.get("pipeline") == "portable-gsq-v1",
+                       servingOnly=dual,
+                       nvfp4Refinable=dual and mode == "W4A16" and
+                           (path.with_suffix("") / "model.safetensors.index.json").is_file(),
+                       nvfp4_mode=mode,
+                       hereticArchive=meta.get("container") == "heretic",
+                       quality_mode=meta.get("quality_mode") or "legacy",
+                       loops=loop_count(meta["id"]), receipt=hashlib.sha256(raw).hexdigest(),
+                       folder=display_path(path)), path, meta
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
 
 
 def resolve_model(key):
@@ -521,8 +543,16 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None, target_bpw=No
 
 
 def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save_mode=None,
-        quality_mode="fast", gsq_percent=None, protect_ara=False):
+        quality_mode="fast", gsq_percent=None, protect_ara=False, nvfp4_mode=None):
     from time import monotonic
+    from .quant_resume import active as job
+    if prior and profile == "NVFP4":
+        if nvfp4_mode is not None and nvfp4_mode != prior.get("nvfp4_mode"):
+            raise ValueError("NVFP4 재양자화는 기존 연산 입력 설정을 유지합니다.")
+        nvfp4_mode = prior.get("nvfp4_mode")
+    nvfp4_modes.validate(profile, nvfp4_mode)
+    if nvfp4_mode:
+        print(f"NVFP4 · {nvfp4_mode} · GPU input {nvfp4_modes.ACTIVATIONS[nvfp4_mode].upper()}", flush=True)
     started = monotonic()
     if quality_mode == "high_plus":
         from .quant_plus import parse_percent
@@ -533,6 +563,12 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     refining = quality_mode in REFINE_MODES
     if protect_ara and not refining:
         raise ValueError("--protect-ara requires a refinement preset")
+    if refining and profile == "NVFP4":
+        if (nvfp4_mode != "W4A16" or not prior or save_mode != "separate"
+                or fresh or target_bpw is not None or gsq_percent is not None):
+            raise ValueError("Qwen4 W4A16 반복 품질개선은 기존 이중 저장본에서 별도 이름으로 진행합니다.")
+        from .qwen4_refine import refine
+        return refine(source, prior, name, quality_mode)
     if quality_mode not in ("fast", "balanced", "high", *REFINE_MODES) or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
         raise ValueError("Choose Fast for fixed formats.")
     if fresh and not prior and profile != "GSQ":
@@ -547,7 +583,11 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
             raise RuntimeError("진행 중인 Trial 작업을 먼저 마쳐 주세요.")
         _validate_name(name)
         from .qwen4_nvfp4 import export
+        if nvfp4_mode is not None:
+            return export(source, name, nvfp4_mode=nvfp4_mode)
         return export(source, name)
+    if profile == "NVFP4":
+        nvfp4_modes.bind_mode(job, nvfp4_mode)
     if selected and selected.get("portable"):
         from .tui_status import in_use
         if in_use():
@@ -580,7 +620,6 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     if not selected:
         raise ValueError("선택한 입력 모델을 찾을 수 없습니다.")
     folder = ROOT / source
-    from .quant_resume import active as job
     target = None
     recover = bool(job and job.state.get("publication"))
     if profile != "GSQ":
@@ -615,6 +654,13 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     if (len(text) != 832 or any(e.dtype != "BF16" for e in text)
             or cfg.get("model_type") != "gemma4" or cfg["text_config"]["num_hidden_layers"] != 60):
         raise ValueError("Gemma 4 31B Dense의 병합된 BF16 safetensors가 필요합니다.")
+    if job and target and not recover and (refining or (profile not in RCO and not prior)):
+        from .quant_storage import reserve
+        # Fixed exports write a single GGUF. Refine also keeps two working copies.
+        estimate = (3 * prior["size"] + 4 * 2**30 if refining else
+                    math.ceil(MODELSIZE * TARGETS.get(profile, 5.5) / 8))
+        reserve(job, name, profile, estimate + 2 * 2**30 - job.free_slots())
+        target = destination(name, profile)
     work, legacy_window = _capture_work(store.signature, job, fresh=fresh)
     if work.resolve() != work:
         raise ValueError("Invalid calibration cache directory")
@@ -796,6 +842,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                             group_source=(folder, pair_info) if quality_mode in ("balanced", "high") and not legacy else None,
                             quality_mode=quality_mode, started=started, reference=reference, plus=plus,
                             target_bpw=target_bpw)
+            if job and job.state.get("output_dir"):
+                target, tmp = destination(name, profile), job.path("publish.part")
             if result is None:
                 return None
         else:
@@ -824,6 +872,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
         if plus is not None:
             result["gsq_plus"] = plus.metadata
             quality_mode = "high_plus"
+        if nvfp4_mode is not None:
+            result["nvfp4_mode"] = nvfp4_mode
         result.update(quality_mode=quality_mode, elapsed_seconds=round(monotonic()-started,3),
                       model="gemma4-31b", profile=profile, source=source,
                       manual_bpw=prior.get("manual_bpw", False) if refining else target_bpw is not None,
@@ -847,6 +897,9 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
 
 
 def _publish_manifest(target, manifest, result, *, recovering=False):
+    if not target.is_relative_to(QUANTIZATION):
+        from .quant_locations import register
+        register(target, result["profile"])
     result["id"] = file_key(target)
     side = target.with_suffix(".gguf.json")
     if recovering and side.is_file():
@@ -929,8 +982,12 @@ def main():
     def request(data):
         print("HERETIC-DISK-PATH", json.dumps(data), flush=True)
     picker = request if os.environ.get("HERETIC_INK_DISK") == "1" else None
-    with lease(), watch(lambda drive: print("HERETIC-DISK-LOW", drive, flush=True), picker), session(sys.argv[1:]) as args:
+    with lease(), watch(lambda drive: print("HERETIC-DISK-LOW", drive, flush=True), picker,
+                        choosing_output="GSQ" not in sys.argv[1:]), session(sys.argv[1:]) as args:
         from .quant_resume import active
+        if "GSQ" in args:
+            from .disk_guard import check
+            check(ROOT)
         if active and active.state.get("save_declined"):
             raise SystemExit(3)
         if active and active.state.get("save_offer"):
@@ -985,6 +1042,11 @@ def _dispatch(args):
         if len(args) < 5:
             raise ValueError("Missing manual bpw or quantization arguments.")
         target_bpw, args = args[1], args[2:]
+    if args[:1] == ["--nvfp4-mode"]:
+        if len(args) != 5 or args[3] != "NVFP4":
+            raise ValueError("Expected --nvfp4-mode W4A4|W4A8|W4A16 SOURCE NVFP4 NAME")
+        options["nvfp4_mode"] = nvfp4_modes.validate(args[3], args[1])
+        args = args[2:]
     modes = {"--replace-approved": "replace", "--save-separate": "separate"}
     if args and args[0] in modes:
         from .quant_repair import rebuild

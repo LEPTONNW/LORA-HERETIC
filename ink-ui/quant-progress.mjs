@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+export const refineSteps={refine:8,refine16:16,refine24:24,refine32:32}
 // The moving cursor always trails or matches an observed position. An optimizer
 // step and the live layer inside that step are independent counters.
 export function layerAt(motion,now){
@@ -8,7 +9,8 @@ export function layerAt(motion,now){
 }
 
 // Track work units. A layer, candidate, or optimizer step is not a time estimate.
-function stages({mixed,measure,quality,repair,second,scale,portable}){
+function stages({mixed,measure,quality,repair,second,scale,portable,nvfp4Refine}){
+  if(nvfp4Refine)return ['Prep','Cal','Verify','Refine','Save']
   if(portable){
     if(quality?.startsWith('refine'))return ['Cal','Verify','Refine','Save']
     const steps=mixed || measure?['Cal','Scan']:repair?['Cal']:['Prep']
@@ -68,6 +70,30 @@ export class QuantProgress {
   units(phase,done,total){
     if(total>0 && done>=0 && done<=total)this.move(phase,done/total,done+'/'+total)
   }
+  // W4A16 logs the same positions that it saves for restart. A pending
+  // forward/backward pass names its target token count, not completed work.
+  nvfp4Status(text,onEvent){
+    const total=refineSteps[this.config.quality]
+    const s=text.replaceAll(',','')
+    let m
+    if((m=s.match(/^Refine · KL (\d+)\/(\d+)(.*)$/))){
+      const n=+m[1], rest=m[3]
+      if(+m[2]!==total || n<1 || n>total)return
+      const step=n+'/'+total
+      const h=rest.match(/^ · Local-Hessian (\d+\/\d+)/)
+      const tokens=rest.match(/^ · (\d+)\/(\d+)(.*)$/)
+      if(h)this.move('Refine',n/total,step+' · Hessian · '+h[1])
+      else if(tokens && +tokens[2]>0 && +tokens[1]<=+tokens[2]){
+        const kl=tokens[3].match(/^ · calibration KLD ([\d.eE+-]+)/)
+        const ratio=kl || !tokens[3]?tokens[1]/tokens[2]:0
+        this.move('Refine',(n-1+ratio)/total,step+' · KL '+Math.floor(ratio*100)+'%')
+        if(kl)onEvent?.({calibration:{step:n,loss:+kl[1]}})
+      }else if(!rest)this.units('Refine',n,total)
+    }else if((m=s.match(/^Refine · round-(\d+)-(scale|hessian-kl) · retained /))){
+      this.units('Refine',8*+m[1]-(m[2]==='scale'?4:0),total)
+    }else if(s.startsWith('Refine · baseline · retained '))this.move('Verify',1)
+    else if(s==='NVFP4 publish')this.move('Save')
+  }
   restore(card){
     const saved=card.progress
     if(saved){
@@ -80,6 +106,7 @@ export class QuantProgress {
       }
     }
     const s=card.status||''
+    if(this.config.nvfp4Refine)this.nvfp4Status(s)
     let m
     if((m=s.match(/^refine (\d+)\/(\d+)/)))this.units('Refine',+m[1],+m[2])
     else if((m=s.match(/^(joint|KL|scale KL) (\d+)\/(\d+)/))){
@@ -132,7 +159,11 @@ export class QuantProgress {
     })
     const changed=this.phase!==phase || this.count!==count || this.fraction!==fraction
     let m
-    if((m=text.match(/^([^ ]+) KL · layer (\d+)\/(\d+)/))){
+    if(this.config.nvfp4Refine && (m=text.match(/^Refine · (.+) · Verify (\d+) · layer (\d+)\/(\d+)/))){
+      this.track('KL',+m[3],+m[4],m[1]+'-'+m[2],at)
+    }else if(this.config.nvfp4Refine && (m=text.match(/^Refine · KL (\d+\/\d+) · Local-Hessian (\d+)\/(\d+)/))){
+      this.track('KL',+m[2],+m[3],'hessian-'+m[1],at)
+    }else if((m=text.match(/^([^ ]+) KL · layer (\d+)\/(\d+)/))){
       this.track('KL',+m[2],+m[3],m[1],at)
     }else if(changed){
       if(['Scale','Refine'].includes(this.phase) && (m=this.count.match(/^(.* · (BF16|FWD|BWD) .*?) · (\d+)\/(\d+)$/))){
@@ -140,7 +171,7 @@ export class QuantProgress {
       }else if(this.phase==='Joint' && (m=this.count.match(/^(\d+)\/(\d+)/))){
         this.track('GSQ',+m[1],+m[2],this.phase,at)
       }else this.motion=null
-    }else if(/^Bench · .* · logits |^Refine · .* · (selection|report) KL |^GGUF · scale KL /.test(text)){
+    }else if(/^Bench · .* · logits |^Refine · .* · (selection|report) KLD? |^GGUF · scale KL /.test(text)){
       this.motion=null
     }
     if(changed || this.motion?.at===at){
@@ -169,7 +200,9 @@ export class QuantProgress {
       if(data.calibration || data.report || data.layer || data.checkpoint)return true
       if(data.phase==='Capture')this.units('Scan',data.done,data.total)
       else if(data.phase==='KL')this.units('Kl',data.done,data.total)
-      else if(data.phase==='Save' && data.total>1)
+      else if(this.config.nvfp4Refine && this.phase==='Refine' && data.phase==='Verify' && data.total>0)
+        this.move('Refine',this.fraction,this.count.split(' · ')[0]+' · KL '+Math.round(100*data.done/data.total)+'%')
+      else if(data.phase==='Save' && data.total>1 && !this.config.nvfp4Refine)
         this.move('Save',data.done/data.total,data.done>data.total/2?'SHA-256':'GGUF')
       else if(['Scale','Refine'].includes(data.phase) && data.detail && data.total>0)
         this.move(data.phase,data.done/data.total,data.done+'/'+data.total+' · '+data.detail)
@@ -179,6 +212,7 @@ export class QuantProgress {
     }
     // Only the held-out benchmark carries the "report" label. Keep calibration
     // loss and selection metrics out of the benchmark display.
+    if(this.config.nvfp4Refine && text.startsWith('Refine · '))this.nvfp4Status(text,onEvent)
     if(onEvent && text.includes('report KL ') &&
       (m=text.match(/^Refine · ([a-z0-9-]+) · report KL ([\d.eE+-]+) nats .*? Top-1 ([\d.]+)% .*?mean layer NMSE ([\d.eE+-]+)/)))
       onEvent({fromLog:true,report:{tag:m[1],kl:+m[2],top1:+m[3],nmse:+m[4]}})

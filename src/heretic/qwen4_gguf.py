@@ -7,7 +7,7 @@ import sys
 import numpy as np
 from safetensors import safe_open
 
-from . import disk_guard, quant_resume
+from . import disk_guard, nvfp4_modes, quant_resume
 from .project_paths import QUANT_TOOLS
 from .qwen4_pack import PROJS, experts
 
@@ -25,7 +25,7 @@ def converter():
     return gguf, Qwen4ExpTextModel, Qwen4ExpVisionModel
 
 
-def _expert_tensors(model, gguf, folder, text):
+def _expert_tensors(model, gguf, folder, text, mode):
     # Keep only scalar metadata and loaders until GGUFWriter requests the bytes.
     # The standard converter otherwise retains all 120 packed expert stacks.
     index = json.loads((folder/"model.safetensors.index.json").read_bytes())["weight_map"]
@@ -62,7 +62,10 @@ def _expert_tensors(model, gguf, folder, text):
             stack = gguf.LazyChunkedTensor([loader(file, keys, i*3+p+1)],
                                            shape=(n, rows, half//32*36), dtype=np.uint8)
             model.gguf_writer.add_tensor(ggname, stack, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
-            model._tag_prec_a4(model._source_tensor_names[keys[0]+".weight"], ggname)
+            if mode != "W4A4":
+                # b12977 maps false to Q8. The separate mode key preserves the
+                # requested 16-bit policy for runtimes that implement it.
+                model._prec_a4[ggname] = False
             for suffix, values in scales.items():
                 if not np.all(np.isfinite(values) & (values > 0)):
                     raise ValueError(f"Invalid scales {ggname} {suffix}")
@@ -73,6 +76,7 @@ def _expert_tensors(model, gguf, folder, text):
 def convert(folder, path, name, vision):
     gguf, Text, Vision = converter()
     cfg = json.loads((folder/"config.json").read_bytes())
+    mode = nvfp4_modes.validate("NVFP4", cfg.get("nvfp4_mode"))
     text = cfg["text_config"]
     if vision:
         model = Vision(folder, gguf.LlamaFileType.MOSTLY_BF16, path, hparams=cfg, model_name=name)
@@ -81,7 +85,7 @@ def convert(folder, path, name, vision):
             model_arch = Text.model_arch
 
             def _generate_nvfp4_tensors(self):
-                _expert_tensors(self, gguf, folder, text)
+                _expert_tensors(self, gguf, folder, text, mode or "W4A4")
 
         model = StreamText(folder, gguf.LlamaFileType.GUESSED, path, hparams=cfg, model_name=name)
         model.ftype = gguf.LlamaFileType.MOSTLY_BF16
@@ -94,6 +98,8 @@ def convert(folder, path, name, vision):
     try:
         model.prepare_tensors()
         model.prepare_metadata(vocab_only=False)
+        if not vision:
+            nvfp4_modes.write_mode(writer, mode)
         writer.write_header_to_file(path=path)
         writer.write_kv_data_to_file()
         writer.write_tensors_to_file(progress=False)
@@ -101,10 +107,10 @@ def convert(folder, path, name, vision):
         writer.close()
     del model, writer
     gc.collect()
-    return verify(path, text, vision)
+    return verify(path, text, vision, mode)
 
 
-def verify(path, text, vision):
+def verify(path, text, vision, mode=None):
     gguf, _, _ = converter()
     reader = gguf.GGUFReader(str(path))
     info = {t.name: (t.tensor_type.name, t.n_elements) for t in reader.tensors}
@@ -117,6 +123,14 @@ def verify(path, text, vision):
         layers = text["num_hidden_layers"]
         expected = {f"blk.{i}.ffn_{proj}_exps.weight" for i in range(layers)
                     for proj in ("gate", "up", "down")}
+        tag = reader.fields.get(nvfp4_modes.GGUF_MODE_KEY)
+        if (tag.contents() if tag else None) != mode:
+            raise ValueError("Invalid Qwen4 NVFP4 activation mode")
+        if mode and mode != "W4A4":
+            names = reader.fields[gguf.Keys.General.TENSOR_EXTRA_NAME].contents()
+            flags = reader.fields[gguf.Keys.General.TENSOR_EXTRA_PREC_A4].contents()
+            if names != sorted(expected) or flags != [False] * len(expected):
+                raise ValueError("Expected A4 disabled on every NVFP4 expert")
         packed = {k for k, (dtype, _) in info.items() if dtype == "NVFP4"}
         ple = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD]
         if (packed != expected or info[ple+".weight"][0] != "F8_E4M3"

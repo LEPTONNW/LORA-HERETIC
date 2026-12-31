@@ -69,7 +69,8 @@ def _bind(dll, symbol, result, *args):
 
 
 @lru_cache(maxsize=1)
-def libraries(*, require_cuda=False, nvfp4_kv=False, chat_fp4=False, tied_nvfp4=False):
+def libraries(*, require_cuda=False, nvfp4_kv=False, chat_fp4=False, tied_nvfp4=False,
+              chat_bf16=False):
     if not require_cuda and os.environ.get("HERETIC_AUTO_CUDA") == "1":
         from .trial_runtime import configure, trial_status
 
@@ -77,6 +78,19 @@ def libraries(*, require_cuda=False, nvfp4_kv=False, chat_fp4=False, tied_nvfp4=
         configure("Q8", trial_status)
     cuda = trial_gguf.CUDA
     runtime = trial_gguf.RUNTIME
+    from .trial_runtime import IQ_PREFILL_DLL, NVFP4_DLL, NVFP4_LEGACY_DLL
+    custom = os.environ.get("HERETIC_CHAT_PLUGIN")
+    explicit_inputs = custom in (NVFP4_DLL, NVFP4_LEGACY_DLL)
+    if chat_bf16 and (not require_cuda or chat_fp4 or not explicit_inputs):
+        raise RuntimeError("W4A16에는 전용 NVFP4 CUDA 모듈이 필요합니다.")
+    if explicit_inputs:
+        if not require_cuda or (chat_fp4 and custom != NVFP4_DLL):
+            raise RuntimeError("선택한 GPU와 NVFP4 연산 입력이 호환되지 않습니다.")
+        # This environment belongs to the dedicated decoder child. The plugin
+        # intercepts NVFP4 before MMQ/MMVQ, including routed single-token decode.
+        bits = 16 if chat_bf16 else 4 if chat_fp4 else 8
+        os.environ["HERETIC_NVFP4_MODE"] = f"W4A{bits}"
+        os.environ["GGML_CUDA_DISABLE_FUSION"] = "1"
     # b12977 reads this on first use. Keep activation precision consistent
     # across prefill, single-token decode and different evaluation batches.
     os.environ["GGML_CUDA_MMQ_PREC"] = "q4" if require_cuda and chat_fp4 else "q8"
@@ -95,19 +109,23 @@ def libraries(*, require_cuda=False, nvfp4_kv=False, chat_fp4=False, tied_nvfp4=
         base = C.CDLL(str(cuda / "ggml-base.dll"))
         backend = C.CDLL(str(cuda / "ggml.dll"))
         lib = C.CDLL(str(path))
-        custom = os.environ.get("HERETIC_CHAT_PLUGIN")
         if nvfp4_kv or custom:
             # Register exactly one CUDA backend. Keep the base ABI and existing
             # optimized CPU implementation used by the standard b12977 build.
             name = custom or "ggml-cuda-kv.dll"
-            from .trial_runtime import IQ_PREFILL_DLL
-            if name not in {"ggml-cuda-kv.dll", "ggml-cuda-kv-legacy.dll", IQ_PREFILL_DLL}:
+            if name not in {"ggml-cuda-kv.dll", "ggml-cuda-kv-legacy.dll", IQ_PREFILL_DLL,
+                            NVFP4_DLL, NVFP4_LEGACY_DLL}:
                 raise RuntimeError("알 수 없는 CUDA 모듈")
             plugin = trial_gguf.PROJECT / "trial-chat" / "native" / "bin" / name
             if not plugin.is_file():
                 raise RuntimeError("NVFP4 KV용 CUDA 엔진이 없습니다. trial-chat/native/build-kv.cmd를 확인하세요.")
             with os.add_dll_directory(str(runtime) if custom else r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8\bin"):
                 lib.cuda_backend = C.CDLL(str(plugin))
+                if explicit_inputs:
+                    actual = _bind(lib.cuda_backend, "heretic_nvfp4_mode", I)()
+                    if actual != bits:
+                        raise RuntimeError(f"NVFP4 CUDA 연산 입력 불일치 · W4A{bits} 요청, A{actual} 확인")
+                    print(f"[chat] NVFP4 CUDA W4A{actual} · {name}", flush=True)
                 if name == IQ_PREFILL_DLL:
                     threshold = _bind(lib.cuda_backend, "heretic_iq_prefill_min_tokens", I)()
                     if not chat_fp4 or threshold != 128:
@@ -143,7 +161,8 @@ def libraries(*, require_cuda=False, nvfp4_kv=False, chat_fp4=False, tied_nvfp4=
             if b"CUDA0" not in devices:
                 raise RuntimeError("선택한 GPU가 llama.cpp 장치 목록에 없습니다. CUDA 런타임을 확인하세요.")
             system = _bind(lib, "llama_print_system_info", C.c_char_p)().decode("utf-8", "replace")
-            print(f"[chat] MMQ={os.environ['GGML_CUDA_MMQ_PREC']} GRAPH_OPT=1 {system}", flush=True)
+            mode = os.environ["HERETIC_NVFP4_MODE"] if explicit_inputs else os.environ["GGML_CUDA_MMQ_PREC"]
+            print(f"[chat] GPU input={mode} GRAPH_OPT=1 {system}", flush=True)
             if chat_fp4 and "BLACKWELL_NATIVE_FP4 = 1" not in system:
                 raise RuntimeError("Blackwell FP4 연산을 지원하는 CUDA 모듈을 확인하세요.")
 

@@ -58,6 +58,10 @@ def _header(model, gguf, profile, inventory, plan, job):
                 raise ValueError(f"Unexpected existing quantization scale {scale}")
             writer.add_tensor(scale,np.ones(count,dtype=np.float32))
     model.prepare_metadata(vocab_only=False)
+    if profile=="NVFP4":
+        from .nvfp4_modes import write_mode
+        write_mode(writer, job.state.get("nvfp4_mode"),
+                   [key for key, kind in plan.items() if kind == "NVFP4"])
     out = job.path("header.bin")
     try:
         writer.write_header_to_file(path=out)
@@ -201,6 +205,12 @@ def _run_job(folder, store, cfg, model, gguf, work, source, profile, name, job, 
         quant_resume.progress(phase="Alloc",done=1,total=1)
     if not any(plan[k]!=v.dtype.name for k,v in inventory.items()):
         raise ValueError("No floating-point matrix with a GGML-compatible row width was found")
+    from .quant_storage import reserve
+    size = sum(layout.size(gguf, inventory[k], kind) for k, kind in plan.items())
+    reserve(job, name, profile, size * (1 if mode == "fast" else 2) + 2 * 2**30 - job.free_slots())
+    target = q.destination(name, profile)
+    if prior and job.state.get("output_dir"):
+        save_mode = "separate"
     tmp = job.path("publish.part")
     if refining:
         # Refinement starts at the selected GGUF bytes, not a new first-pass encoding.
@@ -237,6 +247,8 @@ def _run_job(folder, store, cfg, model, gguf, work, source, profile, name, job, 
     if source_fingerprint(folder)!=job.state["source_assets"]:
         raise ValueError("Tokenizer assets changed during conversion")
     result["source_assets"]=job.state["source_assets"]
+    if profile=="NVFP4" and job.state.get("nvfp4_mode"):
+        result["nvfp4_mode"]=job.state["nvfp4_mode"]
     if not archive:
         from .quant_portable_serving import metadata
         if q.retain_tokenizer(folder)!=token_id:

@@ -6,7 +6,9 @@ import os
 import re
 import shutil
 from collections import Counter
+from pathlib import Path
 
+from . import nvfp4_modes
 from .project_paths import MODEL, ROOT
 
 COMPAT = ("tokenizer.json", "merges.txt", "vocab.json", "chat_template.jinja", "tokenizer_config.json")
@@ -14,7 +16,32 @@ ASSETS = ("tiktoken.model", "tokenizer_config.json", "tokenization_qwen4.py", "e
           "processing_qwen4.py", "qwen4_detector.py", "generation_config.json", "processor_config.json",
           "preprocessor_config.json", "video_preprocessor_config.json", "configuration.json",
           "chat_template.jinja", "LICENSE", "NOTICE", "layerwise-ara.json")
-RECIPE = "qwen4-35b-a3b-w4a4-ple8-v1"
+RECIPES = {mode: f"qwen4-35b-a3b-{mode.lower()}-ple8-v1" for mode in nvfp4_modes.ACTIVATIONS}
+RECIPE = RECIPES["W4A4"]
+RUNTIME = {
+    "W4A4": "Calibrated NVFP4 expert inputs on supported hardware.",
+    "W4A8": "GGML Q8 (INT8) expert inputs. Other loaders must select Q8 at runtime.",
+    "W4A16": "16-bit expert inputs require a compatible runtime. Stock b12977 uses Q8 when A4 is disabled.",
+}
+
+
+def is_recipe(recipe):
+    return recipe in RECIPES.values()
+
+
+def _mode(value):
+    return nvfp4_modes.validate("NVFP4", value) or "W4A4"
+
+
+def _output_name(name, nvfp4_mode):
+    if nvfp4_mode is not None:
+        match = re.search(r"-NVFP4-(W4A4|W4A8|W4A16)$", name, re.IGNORECASE)
+        if match:
+            if match[1].upper() != nvfp4_mode:
+                raise ValueError("결과물 이름과 NVFP4 모드가 다릅니다.")
+            name = name[:match.start()]
+    name = name[:-6] if name.upper().endswith("-NVFP4") else name
+    return name+"-NVFP4"+("-"+nvfp4_mode if nvfp4_mode else "")
 
 
 def supported(cfg):
@@ -56,14 +83,18 @@ def compat_root(folder):
     raise FileNotFoundError("GGUF 변환에는 입력 토크나이저와 일치하는 tokenizer-compat 폴더가 필요합니다.")
 
 
-def configs(cfg):
+def configs(cfg, nvfp4_mode=None):
     from .qwen4_pack import BASE, PLE, experts
 
+    mode = _mode(nvfp4_mode)
+    # The b12977 ModelOpt reader knows NVFP4 and weight-only W4A16_NVFP4.
+    # GGML's Q8 activation policy is separate from the Safetensors weight format.
+    algo = "NVFP4" if mode == "W4A4" else "W4A16_NVFP4"
     text = cfg["text_config"]
     excluded = ["lm_head", BASE+".embed_tokens", BASE+".hyper_connection_mixer*", "model.visual*", "mtp*"]
     layers = {}
     for i in range(text["num_hidden_layers"]):
-        layers[experts(i)] = {"quant_algo": "NVFP4", "group_size": 16}
+        layers[experts(i)] = {"quant_algo": algo, "group_size": 16}
         prefix = f"{BASE}.layers.{i}."
         names = ["attn_hyper_connection*", "mlp.gate", "mlp.shared_expert*", "mlp.shared_expert_gate",
                  "mlp_hyper_connection*", "linear_attn*" if text["layer_types"][i] == "linear_attention"
@@ -73,15 +104,17 @@ def configs(cfg):
         excluded.extend(prefix+k for k in names)
     fp4 = dict(dynamic=False, num_bits=4, type="float", group_size=16)
     fp8 = dict(dynamic=False, num_bits=8, type="float")
-    groups = {"group_0": dict(input_activations=fp4, weights=fp4, targets=sorted(layers)),
+    groups = {"group_0": dict(input_activations=fp4 if mode == "W4A4" else None, weights=fp4, targets=sorted(layers)),
               "group_1": dict(input_activations=fp8, weights=fp8, targets=[PLE])}
     layers[PLE] = {"quant_algo": "FP8"}
     # Reader compatibility. The actual implementation and calibration are recorded separately.
     producer = dict(name="modelopt", version="0.0.0")
     common = dict(quant_algo="MIXED_PRECISION", quantized_layers=layers)
     qc = dict(**common, config_groups=groups, ignore=sorted(excluded), quant_method="modelopt", producer=producer)
-    hf = dict(producer=producer, quantization=dict(**common, kv_cache_quant_algo=None, exclude_modules=sorted(excluded)))
-    return dict(cfg, quantization_config=qc), hf
+    selection = {} if nvfp4_mode is None else {"nvfp4_mode": mode}
+    hf = dict(producer=producer, **selection,
+              quantization=dict(**common, kv_cache_quant_algo=None, exclude_modules=sorted(excluded)))
+    return dict(cfg, quantization_config=qc, **selection), hf
 
 
 def _json(path, data):
@@ -94,7 +127,9 @@ def catalog_record(path, record):
 
     files = record.get("files")
     entry = files.get(path.name) if isinstance(files, dict) else None
-    if (record.get("recipe") != RECIPE or record.get("model") != "qwen4-35b-a3b"
+    mode = record.get("nvfp4_mode", "W4A4")
+    if (not isinstance(mode, str) or mode not in RECIPES or record.get("recipe") != RECIPES[mode]
+            or record.get("model") != "qwen4-35b-a3b"
             or record.get("profile") != "NVFP4" or record.get("exporter") != "LORA HERETIC"
             or record.get("gsq_rco") is not False or record.get("safetensors_directory") != path.stem
             or not isinstance(entry, dict) or entry.get("bytes") != record["size"]
@@ -115,7 +150,7 @@ def catalog_record(path, record):
                 legacy_nvfp4=True)
 
 
-def _inventory(path):
+def _inventory(path, mode):
     import sys
     from .project_paths import QUANT_TOOLS
 
@@ -127,16 +162,20 @@ def _inventory(path):
     reader = gguf.GGUFReader(str(path))
     if reader.fields["general.architecture"].contents() != "qwen4exp":
         raise ValueError("Expected a Qwen4 text GGUF")
+    tag = reader.fields.get(nvfp4_modes.GGUF_MODE_KEY)
+    if (tag.contents() if tag else "W4A4") != mode:
+        raise ValueError("GGUF and receipt NVFP4 modes differ")
     return {t.name: dict(bytes=int(t.n_bytes), elements=int(t.n_elements)) for t in reader.tensors}
 
 
-def serving_record(path, record):
+def serving_record(path, record, *, target=None):
     """Index the text GGUF at its final path, never the separate vision projector."""
     from . import quantization as q
     from .quant_portable_serving import metadata
 
     folder = path.with_suffix("")
-    target = q.destination(path.stem, "NVFP4")
+    if target is None:
+        target = q.destination(path.stem, "NVFP4")
     stat = path.stat()
     entry = record["files"][path.name]
     if (record["safetensors_directory"] != folder.name or record["size"] != stat.st_size
@@ -148,7 +187,10 @@ def serving_record(path, record):
     if not (folder/"tokenizer-compat"/"tokenizer.json").is_file():
         raise FileNotFoundError(folder/"tokenizer-compat"/"tokenizer.json")
     cfg = json.loads((folder/"config.json").read_bytes())
-    expected = _inventory(path)
+    mode = record.get("nvfp4_mode", "W4A4")
+    if cfg.get("nvfp4_mode", "W4A4") != mode or RECIPES.get(mode) != record["recipe"]:
+        raise ValueError("Safetensors and receipt NVFP4 modes differ")
+    expected = _inventory(path, mode)
     if (len(expected) != entry["tensors"] or "per_layer_token_embd.weight" not in expected
             or "output.weight" not in expected or cfg.get("model_type") != "qwen4_moe"):
         raise ValueError("Invalid Qwen4 NVFP4 tensor inventory")
@@ -159,7 +201,7 @@ def serving_record(path, record):
     # Use the native GGUF catalog/decoder contract. The actual quantizer stays
     # identified by recipe and gsq_rco=False, independently of the serving format.
     result = dict(record, id=q.file_key(target, info=stat), pipeline="portable-gsq-v1",
-                  container="gguf", architecture="qwen4exp", quality_mode="fast",
+                  container="gguf", architecture="qwen4exp", quality_mode=record.get("quality_mode", "fast"),
                   sha256=entry["sha256"], tokenizer=q.retain_tokenizer(folder), actual_bpw=bpw, **layout)
     result.pop("legacy_nvfp4", None)
     return result
@@ -183,9 +225,14 @@ def _seal(job, path, **values):
 def _publish(job, target):
     # On Windows rename fails when the destination exists. Only recognize a
     # previous rename of this exact job after verifying its recorded digests.
-    from . import quant_resume
+    from . import quant_resume, quant_locations
 
     items = job.state["publish_nvfp4"]
+    if job.state.get("output_dir"):
+        if target != Path(job.state["output_dir"]):
+            raise ValueError("NVFP4 저장 위치가 작업 기록과 다릅니다.")
+        quant_locations.register(target / (job.state["identity"]["name"] + ".gguf"), "NVFP4")
+        target = target.resolve(strict=True)
     for i, (name, files) in enumerate(items.items(), 1):
         if name != os.path.basename(name) or name in (".", ".."):
             raise ValueError(name)
@@ -203,11 +250,9 @@ def _publish(job, target):
     return True
 
 
-def _bundle(store, cfg, job, compat, name, device, ids):
-    import torch
-    from . import disk_guard, quant_resume, qwen4_gguf
-    from .qwen4_calibration import calibrate
-    from .qwen4_pack import CHUNK, header, plan, raw, table_scale, write_shard
+def _layout(store, cfg, job, name, *, extra_bytes=0):
+    from .qwen4_pack import header, plan
+    from .quant_storage import reserve
 
     groups = plan(store.entries, cfg["text_config"])
     layouts = [header(group) for group in groups]
@@ -220,10 +265,26 @@ def _bundle(store, cfg, job, compat, name, device, ids):
     paths = [job.path(name+".gguf"), job.path("mmproj-"+name+".gguf")]
     shards = [folder/f"model-{i:05d}-of-{len(groups):05d}.safetensors" for i in range(1, len(groups)+1)]
     existing = sum(p.stat().st_size for p in paths+shards if p.is_file() and p.resolve() == p)
-    needed = 2*size + 3*1024**3 - existing
-    if shutil.disk_usage(job.folder).free < needed:
-        raise OSError(f"NVFP4 두 형식 저장에 약 {needed/1024**3:.1f} GiB 여유 공간이 필요합니다.")
-    print(f"NVFP4 · {size/1024**3:.2f} GiB Safetensors + GGUF · {ids.numel():,} calibration tokens", flush=True)
+    needed = 2*size + 3*1024**3 - existing + extra_bytes
+    reserve(job, name, "NVFP4", needed, companions=(name, "mmproj-"+name+".gguf"))
+    return groups, layouts, size
+
+
+def _bundle(store, cfg, job, compat, name, device, ids, *, layout_info=None, refined=None):
+    import torch
+    from . import disk_guard, quant_resume, qwen4_gguf
+    from .qwen4_pack import CHUNK, raw, table_scale, write_shard
+
+    selected = job.state.get("nvfp4_mode")
+    mode = _mode(selected)
+    allocator = RECIPES[mode] if refined is None else refined.allocator
+    if job.state["identity"]["allocator"] != allocator:
+        raise ValueError("NVFP4 체크포인트 모드와 저장 형식이 다릅니다.")
+    groups, layouts, size = layout_info or _layout(store, cfg, job, name)
+    folder = job.folder/name
+    paths = [job.path(name+".gguf"), job.path("mmproj-"+name+".gguf")]
+    shards = [folder/f"model-{i:05d}-of-{len(groups):05d}.safetensors" for i in range(1, len(groups)+1)]
+    print(f"NVFP4 · {mode} · {size/1024**3:.2f} GiB Safetensors + GGUF · {RUNTIME[mode]}", flush=True)
     folder.mkdir(exist_ok=True)
     for path in folder.rglob("*"):
         if path.resolve() != path or (path.is_file() and path.stat().st_nlink != 1):
@@ -232,10 +293,22 @@ def _bundle(store, cfg, job, compat, name, device, ids):
     for asset in ASSETS:
         if (store.root/asset).is_file():
             shutil.copyfile(store.root/asset, folder/asset)
-    config, hf = configs(cfg)
+    config, hf = configs(cfg, selected)
     _json(folder/"config.json", config)
     _json(folder/"hf_quant_config.json", hf)
-    inputs = calibrate(store, job, ids, device)
+    if mode == "W4A4":
+        from .qwen4_calibration import calibrate
+
+        inputs = calibrate(store, job, ids, device)
+        calibration = dict(dataset="mlabonne/harmless_alpaca", split="train", tokens=ids.numel(),
+                           shape=list(ids.shape), sha256=hashlib.sha256(raw(ids)).hexdigest(),
+                           method="BF16 layer amax / 2688, shared gate/up and independent down",
+                           activation_scales=inputs)
+    else:
+        # Keep the packed shard layout with the same neutral input_scale that
+        # b12977 supplies for weight-only checkpoints. Only A4 uses static scales.
+        inputs = [(1., 1.)] * cfg["text_config"]["num_hidden_layers"]
+        calibration = dict(tokens=0, method="No static input quantization", input_scale=1.)
     if device.type == "cuda":
         torch.cuda.empty_cache()
     count = len(groups[0])
@@ -260,17 +333,23 @@ def _bundle(store, cfg, job, compat, name, device, ids):
             count += sum(op != "copy" for _, _, op, _ in group)
             continue
         print(f"NVFP4 · Safetensors {i}/{len(groups)}", flush=True)
-        write_shard(file, group, layout, device, inputs, scale, progress)
+        if refined is None:
+            write_shard(file, group, layout, device, inputs, scale, progress)
+        else:
+            refined.write_shard(file, group, layout, progress)
         _seal(job, file)
     _json(folder/"model.safetensors.index.json", dict(metadata={"total_size": size}, weight_map=index))
-    record = dict(model="qwen4-35b-a3b", profile="NVFP4", recipe=RECIPE, exporter="LORA HERETIC",
+    record = dict(model="qwen4-35b-a3b", profile="NVFP4", recipe=RECIPES[mode], exporter="LORA HERETIC",
                   source=job.state["identity"]["source"], signature=store.signature, gsq_rco=False,
-                  calibration=dict(dataset="mlabonne/harmless_alpaca", split="train", tokens=ids.numel(),
-                                   shape=list(ids.shape), sha256=hashlib.sha256(raw(ids)).hexdigest(),
-                                   method="BF16 layer amax / 2688, shared gate/up and independent down",
-                                   activation_scales=inputs),
+                  calibration=calibration,
                   ple_scale=scale, dtypes=dict(dtypes), safetensors_bytes=size, safetensors_directory=name,
                   weights="NVFP4 E2M1 group 16 + E4M3 scales, PLE E4M3, remaining source tensors unchanged")
+    # Older jobs predate an explicit activation policy. Preserve auto selection
+    # on resume, including when a legacy GGUF was already sealed.
+    if selected is not None:
+        record.update(nvfp4_mode=mode, nvfp4_runtime=RUNTIME[mode])
+    if refined is not None:
+        record.update(refined.metadata)
     _json(folder/"heretic-nvfp4.json", record)
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -283,7 +362,8 @@ def _bundle(store, cfg, job, compat, name, device, ids):
         quant_resume.progress(phase="Verify", done=len(inputs)*3+1+vision, total=len(inputs)*3+2)
     side = job.path(name+".gguf.json")
     receipt = dict(**record, size=paths[0].stat().st_size, files=job.state["completed_files"])
-    _json(side, serving_record(paths[0], receipt))
+    target = Path(job.state["output_dir"])/paths[0].name if job.state.get("output_dir") else None
+    _json(side, serving_record(paths[0], receipt, target=target))
     manifest = {}
     for path in folder.rglob("*"):
         if path.is_file():
@@ -296,23 +376,27 @@ def _bundle(store, cfg, job, compat, name, device, ids):
     job.save("NVFP4 publish", publish_nvfp4=publish)
 
 
-def export(source, name):
+def export(source, name, *, nvfp4_mode=None):
     from . import quant_resume, qwen4_runtime
     from .quantization import destination
 
+    mode = _mode(nvfp4_mode)
+    name = _output_name(name, nvfp4_mode)
     job = quant_resume.active
     if job is None:
         raise RuntimeError("NVFP4 requires a quantization session")
+    nvfp4_modes.bind_mode(job, nvfp4_mode)
+    # Interrupted publication bypasses bind(), so check the identity up front.
+    if "identity" in job.state or job.state.get("publish_nvfp4"):
+        saved = job.state.get("identity", {})
+        if (saved.get("allocator") != RECIPES[mode] or saved.get("name") != name
+                or saved.get("source") != source or saved.get("profile") != "NVFP4"):
+            raise ValueError("저장된 NVFP4 작업과 원본·이름·모드가 다릅니다.")
     folder = ROOT / source
-    name = name[:-6] if name.upper().endswith("-NVFP4") else name
-    name = name+"-NVFP4"
     target = destination(name, "NVFP4").parent
-    target.mkdir(parents=True, exist_ok=True)
     if job.state.get("publish_nvfp4"):
+        target.mkdir(parents=True, exist_ok=True)
         return _publish(job, target)
-    for item in (name, name+".gguf", name+".gguf.json", "mmproj-"+name+".gguf"):
-        if os.path.lexists(target/item):
-            raise FileExistsError(f"같은 이름의 결과물이 있습니다. 다른 이름을 입력하세요. {target/item}")
     cfg = json.loads((folder/"config.json").read_bytes())
     if not supported(cfg):
         raise ValueError("Expected Qwen4-35B-A3B BF16")
@@ -324,17 +408,27 @@ def export(source, name):
     import torch
     from . import qwen4_gguf
     from .layer_stream import Checkpoint
-    from .qwen4_calibration import tokens
-    from .qwen4_pack import raw
 
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-        raise RuntimeError("Qwen4 NVFP4 보정에는 BF16 지원 CUDA GPU가 필요합니다.")
-    qwen4_gguf.converter()
     store = Checkpoint(folder)
-    ids = tokens(folder)
-    fingerprint = hashlib.sha256(raw(ids))
+    layout_info = _layout(store, cfg, job, name)
+    target = destination(name, "NVFP4").parent
+    for item in (name, name+".gguf", name+".gguf.json", "mmproj-"+name+".gguf"):
+        if os.path.lexists(target/item):
+            raise FileExistsError(f"같은 이름의 결과물이 있습니다. 다른 이름을 입력하세요. {target/item}")
+    target.mkdir(parents=True, exist_ok=True)
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("Qwen4 NVFP4 변환에는 BF16 지원 CUDA GPU가 필요합니다.")
+    qwen4_gguf.converter()
+    ids = None
+    fingerprint = hashlib.sha256()
+    if mode == "W4A4":
+        from .qwen4_calibration import tokens
+        from .qwen4_pack import raw
+
+        ids = tokens(folder)
+        fingerprint.update(raw(ids))
     for key in COMPAT:
         fingerprint.update(digest(compat/"tokenizer-compat"/key).encode())
-    job.bind(source, "NVFP4", name, store.signature, fingerprint.hexdigest(), job.folder, RECIPE, None)
-    _bundle(store, cfg, job, compat, name, torch.device("cuda:0"), ids)
+    job.bind(source, "NVFP4", name, store.signature, fingerprint.hexdigest(), job.folder, RECIPES[mode], None)
+    _bundle(store, cfg, job, compat, name, torch.device("cuda:0"), ids, layout_info=layout_info)
     return _publish(job, target)

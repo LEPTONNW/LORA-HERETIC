@@ -313,6 +313,10 @@ def write_base(stream, gg, file, precision, *, progress=None, export_name=None, 
         if len(scale_keys) != 411 or scale_keys.get(head + ".weight") != head + ".scale":
             raise ValueError("Incomplete Gemma 4 NVFP4 weight scale map.")
         if tied:
+            from .nvfp4_modes import write_mode
+            from .quant_resume import active
+            if active is not None:
+                write_mode(writer, active.state.get("nvfp4_mode"), scale_keys)
             writer.add_bool("heretic.nvfp4.tied_unit_scale", True)
         else:
             output = tensors["output.weight"]

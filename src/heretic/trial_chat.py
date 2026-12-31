@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from .project_paths import MODEL, PROJECT_ID, ROOT, STAGED, checkpoint_model, staged_journal
 from .study_lock import marker_busy
 from .tui_status import Hardware, Snapshot
+from .nvfp4_modes import ACTIVATIONS, MODES
 from .trial_chat_context import (
     ANSWER, BUDGET, CACHES, CONTEXT, CONTEXTS, kv_sizes, options, prepare_chat,
 )
@@ -64,7 +65,7 @@ def answer_loop(tokens, pieces):
 def catalog():
     from .quantization import models
     from .quant_portable_serving import servable
-    from .trial_runtime import iq_prefill_available
+    from .trial_runtime import iq_prefill_available, nvfp4_available
 
     path = staged_journal()
     s = Snapshot.read(path) if path.exists() else Snapshot()
@@ -73,9 +74,38 @@ def catalog():
                 gpu=gpu.get("name"), blackwell=gpu.get("cc") == "12.0" and s.precision == "NVFP4",
                 ggufs=[item for item, _, meta in models() if servable(meta)], nativeFp4=gpu.get("cc") == "12.0",
                 iqFp4=iq_prefill_available(gpu),
+                nvfp4Inputs=nvfp4_available(gpu),
                 preferred=s.preferred, limit=s.kl_limit, baseline=s.baseline,
                 levels=BUDGET, context=CONTEXT, contexts=CONTEXTS, caches=list(CACHES), answer=ANSWER,
                 trials=[dict(id=i, refused=n, kl=k, **s.details[i]) for i, n, k in s.scores])
+
+
+def gguf_activation(meta, requested, gpu):
+    """Use the export's GPU input default. A manual web choice only affects this load."""
+    from .trial_runtime import nvfp4_available
+    profile = meta["profile"]
+    blackwell = gpu.get("cc") == "12.0"
+    if profile != "NVFP4":
+        if requested == "bf16":
+            raise ValueError("W4A16 requires NVFP4 GGUF.")
+        if requested == "fp4" and profile in IQ_PROFILES and blackwell:
+            return "fp4", False
+        return "q8", False
+    mode = meta.get("nvfp4_mode")
+    if requested is None or requested == "auto":
+        requested = ACTIVATIONS[mode] if mode else ("fp4" if blackwell else "q8")
+    if requested not in MODES:
+        raise ValueError("Unsupported NVFP4 activation")
+    if requested == "fp4" and not blackwell and mode:
+        raise ValueError("W4A4에는 Blackwell GPU가 필요합니다. W4A8 또는 W4A16을 선택하세요.")
+    if requested == "fp4" and gpu.get("cc") and not blackwell:
+        return "q8", False
+    # Q8 is already supported by stock b12977. Keep handling older files
+    # without the plugin if the user has not installed the new DLL yet.
+    dedicated = nvfp4_available(gpu) and requested != "q8"
+    if not dedicated and (requested == "bf16" or (mode and requested == "fp4")):
+        raise RuntimeError("NVFP4 전용 CUDA 모듈을 확인하세요. W4A8은 기존 엔진으로도 사용할 수 있습니다.")
+    return requested, dedicated
 
 
 def selection(req):
@@ -505,10 +535,8 @@ class Engine:
         if not servable(meta):
             raise ValueError("Heretic 전용 GGUF입니다. 복원 로더로 safetensors를 먼저 복원하세요.")
         profile = meta["profile"]
-        activation = (req.get("activation", "q8") if profile in IQ_PROFILES else
-                      req.get("activation", "fp4") if profile == "NVFP4" else "q8")
-        if activation not in ("q8", "fp4"):
-            raise ValueError("Unsupported activation")
+        gpu = json.loads(os.environ.get("HERETIC_CHAT_GPU", "{}"))
+        activation, dedicated = gguf_activation(meta, req.get("activation"), gpu)
         width, kv = options(req)
         identity = ("gguf", req["gguf"])
         if (ceiling is None and self.identity == identity and self.decoder is not None
@@ -526,7 +554,7 @@ class Engine:
             raise ValueError("저장 시점과 토크나이저 설정이 달라졌습니다.")
         ensure_torch(emit, training=False)
         iq_prefill = profile in IQ_PROFILES and activation == "fp4"
-        configure(kv, emit, iq_prefill=iq_prefill)
+        configure(kv, emit, iq_prefill=iq_prefill, nvfp4_inputs=dedicated)
         self.portable = meta.get("pipeline") == "portable-gsq-v1"
         if self.portable:
             self.tokenizer = ChatTokenizer(meta, config)
@@ -545,6 +573,12 @@ class Engine:
                 raise RuntimeError("FP4 프리필을 위한 GPU 레이어가 없습니다. Q8을 선택하세요.")
             label = (f"{profile} GGUF · GPU {self.gpu_layers} · CPU {self.layer_count-self.gpu_layers} · "
                      f"{width//1024}K KV {kv}")
+            if profile == "NVFP4":
+                if self.gpu_layers <= 1 and dedicated:
+                    raise RuntimeError("NVFP4 연산 입력을 적용할 GPU 디코더 레이어가 없습니다.")
+                label += f" · GPU {MODES[activation]}"
+                if self.gpu_layers < self.layer_count:
+                    label += " · CPU offload uses the CPU backend"
             emit("status", text=label)
             try:
                 # Keep a Windows read handle even when llama.cpp copies every layer to VRAM.
@@ -654,6 +688,7 @@ class Decoder:
         self.activation = req["activation"]
         self.lib, _ = ll.libraries(require_cuda=True, nvfp4_kv=self.kv == "NVFP4",
                                    chat_fp4=self.activation == "fp4",
+                                   chat_bf16=self.activation == "bf16",
                                    tied_nvfp4=req.get("standalone") == "NVFP4" and not req.get("portable"))
         self.gpu_layers = req["gpu_layers"]
         bind_chat(self.lib)
@@ -890,12 +925,13 @@ def worker():
     open_pipe()
     from .trial_runtime import device
     gpu = json.loads(os.environ["HERETIC_CHAT_GPU"]) if "HERETIC_CHAT_GPU" in os.environ else device()
+    os.environ["HERETIC_CHAT_GPU"] = json.dumps(gpu)
     engine = Engine()
     try:
         for line in sys.stdin:
             try:
                 request = json.loads(line)
-                if gpu["cc"] != "12.0":
+                if gpu["cc"] != "12.0" and not request.get("gguf"):
                     request["activation"] = "q8"
                 engine.connect(request)
                 if request["messages"]:

@@ -283,6 +283,12 @@ def evaluate(folder, tokenizer_hash, runtime, transform, lookup, job):
         raise ValueError("Missing benchmark positions")
     values = (*[torch.cat(v) for v in zip(*scores)], vocab)
     nmse = torch.cat(drift, dim=1)
+    return summarize_scores(runtime, sets, hashes, layout, layer_ids, values, nmse)
+
+
+def summarize_scores(runtime, sets, hashes, layout, layer_ids, values, nmse):
+    """Identical selection/report metrics for microbatch and layer-major scoring."""
+    n = len(layout.ids)
     if not torch.isfinite(nmse).all() or nmse.shape[1] != n:
         raise ValueError("Invalid hidden-state drift")
 

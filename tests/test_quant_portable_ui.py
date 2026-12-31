@@ -36,6 +36,29 @@ class PortableCatalogTests(TestCase):
         self.assertFalse(scored["noKL"])
         self.assertAlmostEqual(scored["lastScores"]["nmse"], .15)
 
+    def test_nvfp4_catalog_separates_report_and_alpaca_first_token_metrics(self):
+        item = dict(profile="NVFP4", source="models", portable=True, servingOnly=True,
+                    nvfp4Refinable=True, nvfp4_mode="W4A16")
+        alpaca = dict(dataset="mlabonne/harmless_alpaca", split="test[:100]", positions=100,
+                      top1_matches=85, kl_divergence=.11)
+        quality = dict(metrics={"kl_divergence":.22, "top1_agreement_pct":78},
+                       layers=[{"hidden_state_nmse":.1},{"hidden_state_nmse":.2}],
+                       harmless_alpaca=alpaca)
+        with patch.object(ink_status, "models", return_value=[
+            (item.copy(), None, {}),
+            (item.copy(), None, dict(quality=quality)),
+            (item.copy(), None, dict(quality=dict(quality, harmless_alpaca=dict(alpaca, positions=80)))),
+        ]):
+            initial, scored, partial = ink_status._catalog()
+        self.assertNotIn("lastScores", initial)
+        self.assertNotIn("lastAlpaca", initial)
+        self.assertEqual(scored["lastAlpaca"], {"kl":.11, "matches":85})
+        self.assertEqual(scored["layerNmse"], [.1,.2])
+        self.assertAlmostEqual(scored["lastScores"]["nmse"], .15)
+        self.assertEqual(scored["lastScores"]["kl"], .22)
+        self.assertEqual(scored["lastScores"]["top1"], 78)
+        self.assertNotIn("lastAlpaca", partial)
+
     def test_unscored_repair_only_publishes_separate_portable_file(self):
         old, side, new = MagicMock(), MagicMock(), MagicMock()
         old.stem = "input"

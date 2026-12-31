@@ -150,7 +150,8 @@ def write_mix(file, profile, name, *, plan=None, reuse=None, target_bpw=None, tu
     from heretic.quant_resume import encoder_progress
     progress = encoder_progress(file, plan, tuning)
     existing = progress[0]["offset"] if progress else 0
-    if shutil.disk_usage(work).free + existing < plan['bytes'] + 64*2**20:
+    output_dir = os.path.dirname(file.name) if isinstance(file.name, (str, os.PathLike)) else work
+    if shutil.disk_usage(output_dir or work).free + existing < plan['bytes'] + 64*2**20:
         raise OSError("Not enough free space for GGUF.")
     _attach(writer,file,WriterState)
     writer.write_ti_data_to_file()

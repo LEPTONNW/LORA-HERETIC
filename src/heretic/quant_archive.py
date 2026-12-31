@@ -107,7 +107,7 @@ def publish(job, stage):
     # Round-trip integer map keys exactly as the resume JSON reader will.
     result = json.loads(json.dumps(result, allow_nan=False))
     q._publish_manifest(target, job.path("archive.partial.json"), result, recovering=True)
-    record = dict(marker, path=target.relative_to(q.ROOT).as_posix(), size=size, sha256=digest,
+    record = dict(marker, path=q.display_path(target), size=size, sha256=digest,
                   selection=result["quality"]["selection"]["metrics"], report=result["quality"]["metrics"])
     job.save(archives={**archives, stage:record}, archive_pending=None, stage_best=None)
     if stage == "RCO":

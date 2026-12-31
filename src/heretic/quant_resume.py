@@ -49,7 +49,8 @@ def _resumable(args):
         from .quant_refine_mix import MODES
         return args[1] in ("fast", "balanced", "high", "high_plus", *MODES)
     return not args[0].startswith("--") or args[0] in (
-        "--measure-quality", "--bpw", "--fresh-measurements", "--replace-approved", "--save-separate")
+        "--measure-quality", "--bpw", "--fresh-measurements", "--replace-approved", "--save-separate",
+        "--nvfp4-mode")
 
 
 def _quality(args):
@@ -156,10 +157,14 @@ class Job:
             _read_legacy_profile(self.state)
             if self.state["version"] != VERSION or self.state["stage"] == "done":
                 raise ValueError("Incompatible or finished checkpoint")
+            if self.state.get("output_dir"):
+                from .quant_storage import restore
+                restore(self)
             if os.environ.get("HERETIC_INK_PROGRESS") == "1":
                 current = self.state.get("post_state") or self.state
                 report_point("baseline", current.get("refine_initial"))
-                rows = current.get("refine_history") or current.get("records") or []
+                rows = (current.get("w4a16", {}).get("comparisons") or
+                        current.get("refine_history") or current.get("records") or [])
                 if isinstance(rows, list):
                     for entry in rows[-64:]:
                         if isinstance(entry, dict) and entry.get("report_metrics"):
@@ -172,7 +177,9 @@ class Job:
         self.start = time.monotonic() - self.state["elapsed"]
 
     def path(self, name):
-        return _path(self.folder, name)
+        # Keep the small resume index on the project disk. All other slots
+        # belong on the same volume as the final GGUF for atomic publication.
+        return _path(HOME / self.key if name in ("state.json", "card.json") else self.folder, name)
 
     def save(self, stage=None, **values):
         from . import disk_guard
@@ -199,6 +206,8 @@ class Job:
             _json(self.path("card.json"), dict(id=self.key, updated=time.time(),
                   quality=_quality(args), gsq_percent=int(args[3]) if plus else None,
                   name=title["name"], profile=title["profile"], source=title["source"],
+                  nvfp4_mode=self.state.get("nvfp4_mode"),
+                  output_dir=self.state.get("output_dir"),
                   prior=title["prior"], protect_ara=bool(self.state.get("ara_protection")),
                   save_only=bool((self.state.get("save_offer") or {}).get("terminal")),
                   replace="--replace-approved" in self.state["args"], status=self.state["stage"],
@@ -213,7 +222,7 @@ class Job:
         if self.state.get("identity", identity) != identity:
             raise ValueError("원본·토크나이저·배정기 또는 기준 GGUF가 변경되어 재개할 수 없습니다.")
         if "identity" not in self.state:
-            self.folder.mkdir(parents=True, exist_ok=False)
+            (HOME / self.key).mkdir(parents=True, exist_ok=False)
         self.save(identity=identity)
         progress(status=self.state["stage"], progress=dict(
             scale=bool(self.state.get("post_recipe") or self.state.get("scale_kl_recipe")),

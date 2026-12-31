@@ -5,7 +5,7 @@ import chalk from 'chalk'
 import widthOf from 'string-width'
 import {clock, filters} from './logs.mjs'
 import {languages, names, stages, phaseText, translator} from './i18n.mjs'
-import {formatBpw} from './workbench.mjs'
+import {formatBpw,nvfp4Modes} from './workbench.mjs'
 
 import {bg,panel,raised,ink,soft,faint,line,gold,mint,violet,blue,red,black,clamp,pad,piece,parts,size,sub,muted,title,chip,rule,time,trim,fileTail,fit,split,row,inset,meter} from './cells.mjs'
 import {scopeHeight,scopeRows,LiveScope,LiveLayers,frameClock} from './instruments.mjs'
@@ -17,6 +17,8 @@ const percent = count=>{
 }
 const rate = count => percent(count)==null ? '—' : percent(count).toFixed(2)+'%'
 const dec = n => Number.isFinite(n) ? n.toFixed(6) : '—'
+const folderText=(value,w)=>/^[a-z]:[\\/]/i.test(value) && widthOf(value)>w && w>4
+  ? value.slice(0,3)+fileTail(value.slice(3),w-3):fileTail(value,w)
 function scoreData(s,limit=s.kl_limit ?? 0.1) {
   const valid=s.scores.filter(r=>r[2]<=limit)
   const best=valid.reduce((b,r)=>!b || number(r[1])<number(b[1]) ||
@@ -361,7 +363,8 @@ function quantLogRows(ui,w,height,menu=false){
     const done=i<index || complete
     const here=i===index && !complete && status!=='ready'
     const mark=done?'✓':!here?'·':status==='failed'?'!':status==='paused'?'Ⅱ':'›'
-    const label=t(status==='kept' && i===index?'qpKept':'qp'+steps[i])
+    const label=t(status==='kept' && i===index?'qpKept':
+      p.config.nvfp4Refine && steps[i]==='Refine'?'qpNvfp4Refine':'qp'+steps[i])
     const number=String(i+1).padStart(2,'0')
     const pct=here && spare<1 && !layer?' '+percent(p.fraction*100):''
     const lead=inside>=widthOf(label+pct)+5?[muted(number+' ')]:[]
@@ -647,6 +650,23 @@ function exportDialog(ui,w,height){
     line(piece(t('qSaveProtect'),soft))
     line(piece(t(d.terminal?'qSaveNoFinal':'qSaveNoStage'),soft))
     if(roomy)line()
+  }else if(prompt.disk?.kind==='output'){
+    const d=prompt.disk
+    const errors={absolute:'qDiskAbsolute',drive:'qDiskDrive',space:'qDiskSpace',
+      write:'qDiskWrite',exists:'qDiskExists',path:'qDiskFolderError'}
+    // The output preflight includes the safety margin in its required bytes.
+    const gib=(bytes,round)=>(round(bytes/2**30*100)/100).toFixed(2)+' GiB'
+    line(split(inner,title('!  '+t('qDiskChoose')+'  '+d.drive,gold),title(d.profile || '',blue)))
+    line(piece(t('qDiskUse'),soft))
+    line(piece(t('qDiskSeparate'),soft))
+    if(roomy)line()
+    line(split(inner,sub(t('qDiskSize')),title(gib(d.bytes,Math.ceil),ink)))
+    line(split(inner,sub(t('qDiskFree')),title(Number.isFinite(d.free)?gib(d.free,Math.floor):'—',gold)))
+    if(roomy)line()
+    line(title(t('qDiskPath'),mint))
+    line(piece(folderText(prompt.draft+'▏',inner),ink,true,raised))
+    if(prompt.error)line(title(t(errors[prompt.error] || 'qDiskFolderError'),red))
+    else line()
   }else if(prompt.disk){
     const d=prompt.disk
     const needed=(Math.ceil((1+d.bytes/2**30)*100)/100).toFixed(2)
@@ -694,13 +714,14 @@ function exportDialog(ui,w,height){
 
   const button=(label,active)=>piece(' '+(active?'› ':'  ')+label+'  ',active?black:ink,true,active?mint:raised)
   const yesNo=prompt.decision || prompt.ara
-  const start=button(t(yesNo?'qSaveYes':prompt.disk?'qDiskSave':prompt.start?'qUltraConfirm':'qExport'),proceed)
+  const outputPath=prompt.disk?.kind==='output'
+  const start=button(t(yesNo?'qSaveYes':outputPath?'qUltraConfirm':prompt.disk?'qDiskSave':prompt.start?'qUltraConfirm':'qExport'),proceed)
   const later=button(t(yesNo?'qSaveNo':prompt.start || prompt.disk?'qUltraCancel':'qLater'),proceed===false)
   const gap=3, a=widthOf(start.text), b=widthOf(later.text)
   const offset=Math.floor((inner-a-b-gap)/2)
   const buttonRow=lines.length
   line(pad(offset),start,pad(gap),later)
-  center(sub(t(prompt.decision?'qSaveGateKeys':prompt.disk?'qDiskKeys':prompt.start || prompt.ara?'qUltraKeys':'qNextKeys')))
+  center(sub(t(prompt.decision?'qSaveGateKeys':outputPath?'qDiskChooseKeys':prompt.disk?'qDiskKeys':prompt.start || prompt.ara?'qUltraKeys':'qNextKeys')))
   edge('╰','╯')
   const top=Math.floor((height-lines.length)/2)
   const x=left+3+offset+1
@@ -716,6 +737,8 @@ export function exportActionAt(ui,columns,rows,x,y){
   return null
 }
 
+const storedProfile=file=>file.profile==='NVFP4' && file.nvfp4_mode?'NVFP4 '+file.nvfp4_mode:file.profile
+
 function toolRows(ui,w,space,leftPane=false){
   const q=ui.tab===4, t=ui.t, tool=ui.tools, status=tool.server
   if(q && !leftPane && !tool.job && !tool.editing && !tool.confirming && !tool.exportPrompt &&
@@ -727,9 +750,14 @@ function toolRows(ui,w,space,leftPane=false){
     const selected=i===index,fill=selected?raised:panel
     const lw=w>88?26:Math.min(21,Math.floor(w*.31))
     rows.push(inset(w,fill,title(selected?'›  ':'   ',mint),
-      fit(lw,piece(label,selected?mint:soft,selected)),piece(q && i===2?fileTail(content,w-lw-7):content,color,selected)))
+      fit(lw,piece(label,selected?mint:soft,selected)),
+      Array.isArray(content)?content:piece(q && i===2?fileTail(content,w-lw-7):content,color,selected)))
   }
   const banner=(left,right,color=mint)=>rows.push(inset(w,bg,split(w-4,title(left,color),sub(right))))
+  const folderLine=folder=>{
+    const label=t('qDiskDestination')+'  '
+    rows.push(inset(w,bg,sub(label),title(folderText(folder,w-4-widthOf(label)),mint)))
+  }
   if(q && tool.editing==='bpw'){
     const p=tool.profile, value=tool.enteredBpw
     const limits=p?.bpwRange?.map(formatBpw).join(' – ') || '—'
@@ -783,7 +811,8 @@ function toolRows(ui,w,space,leftPane=false){
   if(q && tool.confirming==='resume'){
     const c=tool.resumeChoice
     banner(t('qResume'),t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')+' · '+c.status)
-    rows.push(inset(w,panel,title(c.source+' · '+c.profile+' · '+c.name,blue)))
+    rows.push(inset(w,panel,title(c.source+' · '+storedProfile(c)+' · '+c.name,blue)))
+    if(c.output_dir)folderLine(c.output_dir)
     if(c.quality?.startsWith('refine'))rows.push(inset(w,panel,title(t(c.protect_ara?'qAraOn':'qAraOff'),mint)))
     if(c.status==='save decision')rows.push(inset(w,raised,title(t('qSaveDeferred'),gold)))
     else if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
@@ -792,12 +821,17 @@ function toolRows(ui,w,space,leftPane=false){
   }
   if(q && tool.confirming==='refine'){
     const file=tool.approval
-    banner(t('qMode_'+tool.quality),file.profile+' · '+formatBpw(file.bpw)+' bpw')
+    const dual=tool.nvfp4Refining
+    banner(t('qMode_'+tool.quality),storedProfile(file)+(Number.isFinite(file.bpw)?' · '+formatBpw(file.bpw)+' bpw':''))
     rows.push(inset(w,panel,title(t(file.protectAra?'qAraOn':'qAraOff'),mint)))
-    rows.push(inset(w,panel,sub(fileTail(file.folder,w-6))))
+    if(dual && space>=11)rows.push(inset(w,panel,sub('BF16  '+folderText(file.source,w-12))))
+    rows.push(inset(w,panel,sub(folderText(file.folder,w-6))))
     rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-9),blue)))
     rows.push(inset(w,panel,piece(tool.refineHint,mint)))
-    for(const key of (file.portable?['qPortableInfo','qRefineSafe']:['qRefineInfo','qRefineDisk','qRefineSafe']))
+    if(dual)rows.push(inset(w,panel,piece(t('qNvfp4Tokens').replace('{tokens}',tool.refineTokens),blue)))
+    const hints=dual?['qNvfp4Scope','qNvfp4Eval','qNvfp4Save']:
+      file.portable?['qPortableInfo','qRefineSafe']:['qRefineInfo','qRefineDisk','qRefineSafe']
+    for(const key of hints)
       rows.push(inset(w,panel,piece(t(key),key==='qRefineDisk'?gold:ink)))
     rows.push(inset(w,raised,title(t('qRefineConfirm'),mint)))
     return rows
@@ -808,7 +842,7 @@ function toolRows(ui,w,space,leftPane=false){
     const target=file.targetBpw ?? tool.formats.find(x=>x.profile===file.profile)?.bpw
     const change=Number.isFinite(file.bpw) && target && Math.abs(file.bpw-target)>=.001
       ? '  '+formatBpw(file.bpw)+' → '+formatBpw(target)+' bpw' : target?'  '+formatBpw(target)+' bpw':''
-    banner(t('qApproval'),file.profile+change+' · '+t('qMode_'+file.quality)+(file.percent?' '+file.percent+'%':''))
+    banner(t('qApproval'),storedProfile(file)+change+' · '+t('qMode_'+file.quality)+(file.percent?' '+file.percent+'%':''))
     rows.push(inset(w,panel,sub('   '+fileTail(file.folder,w-7))))
     rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-7),blue)))
     if(space>=10)rows.push(row(w,bg))
@@ -835,6 +869,7 @@ function toolRows(ui,w,space,leftPane=false){
       banner(t('qMode_'+tool.quality)+'  ·  '+description,units?units+'  '+elapsed:elapsed)
     if(tool.downloadStatus && !(tight && tool.confirming))rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
     if(tool.confirming)rows.push(inset(w,raised,title(t('qCancel'),gold)))
+    if(tool.jobDirectory && space-rows.length>=4)folderLine(tool.jobDirectory)
     if(space-rows.length>=12 && tool.detail)rows.push(inset(w,bg,title(tool.detail,blue)))
     return rows.concat(quantLogRows(ui,w,space-rows.length))
   }
@@ -846,25 +881,37 @@ function toolRows(ui,w,space,leftPane=false){
     const controls=tool.quantRows.length
     if(tool.downloadStatus)rows.push(inset(w,raised,title('↓ '+tool.downloadStatus,gold)))
     const bpw=tool.refining?tool.repair?.bpw:tool.job && tool.jobBpw!=null?tool.jobBpw:p?.bpw
-    const target=tool.qwenNvfp4?'W4A4 · PLE FP8 · BF16':bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : tool.sourceInfo?.architecture || 'llama.cpp b12977'
-    const filename=(tool.job && tool.jobOutput || tool.outputName())+'.gguf'
+    const dual=tool.qwenNvfp4 || tool.nvfp4Refining
+    const target=dual?'W4 · PLE FP8 · BF16':bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : tool.sourceInfo?.architecture || 'llama.cpp b12977'
+    const output=tool.job && tool.jobOutput || tool.outputName()
+    const filename=output+'.gguf'
     if(room>controls+rows.length){
       const source=tool.source?.folder==='models'?ui.stats.modelLabel:tool.source?.name
-      banner(tool.qwenNvfp4?'NVFP4   /   Safetensors + GGUF':tool.refining?(tool.repair?.portable?'GGUF   /   BF16':'GGUF   /   ARA BF16'):p?.rco?'GGUF   /   GSQ & RCO inspired':tool.sourceInfo?.portable?'GGUF':'GGUF   /   llama.cpp',
+      banner(dual?'NVFP4   /   Safetensors + GGUF':tool.refining?(tool.repair?.portable?'GGUF   /   BF16':'GGUF   /   ARA BF16'):p?.rco?'GGUF   /   GSQ & RCO inspired':tool.sourceInfo?.portable?'GGUF':'GGUF   /   llama.cpp',
         tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):trim(source || '—',Math.min(26,w-36)))
     }
     if(tool.checkpoint && !tool.job){
       const c=tool.checkpoint
       const mode=t('qMode_'+(c.quality||'high'))+(c.gsq_percent?' '+c.gsq_percent+'%':'')
-      line(7,t('qResume'),'‹ '+mode+' · '+c.profile+' · '+(c.status==='save decision'?t('qDecisionPending'):c.status)+' · '+c.name+' ›',mint)
+      const drive=c.output_dir?c.output_dir.slice(0,2)+' · ':''
+      line(7,t('qResume'),'‹ '+drive+mode+' · '+storedProfile(c)+' · '+(c.status==='save decision'?t('qDecisionPending'):c.status)+' · '+c.name+' ›',mint)
     }
     if(tool.refining){
-      const list=tool.refinable, selected=tool.repair
-      const prefix=(list.findIndex(f=>f.id===selected?.id)+1)+'/'+list.length+'  '
-      line(0,t('modelSource'),selected?prefix+'‹ '+fileTail(selected.folder,w-(w>88?46:38))+' ›':tool.refineMissing,blue)
+      const list=tool.sourcePicker, selected=tool.repair
+      const prefix=(list.indexOf(selected)+1)+'/'+list.length+'  '
+      line(0,t('modelSource'),selected?prefix+'‹ '+folderText(selected.folder,w-(w>88?46:38))+' ›':tool.refineMissing,blue)
     }else line(0,t('modelSource'),tool.source?'‹ '+tool.source.folder+' ›'+(tool.repair?'':'   '+tool.source.name):t('qMissing'),blue)
-    line(1,t('qFormat'),p?(tool.repair?p.profile:'‹ '+p.profile+' ›')+'   '+target:'—',gold)
-    if(p?.rco){
+    line(1,t('qFormat'),p?(tool.repair?storedProfile(tool.repair):'‹ '+p.profile+' ›')+'   '+target:'—',gold)
+    const inputMode=tool.job?tool.jobNvfp4Mode:tool.nvfp4Mode
+    if(tool.choosingNvfp4){
+      const choices=tool.job?[title((inputMode || '—')+' ',mint)]:
+        nvfp4Modes.map(m=>m===inputMode?title('‹ '+m+' › ',mint):sub(m+' '))
+      const detail=inputMode==='W4A4'?'Blackwell FP4':inputMode?t('qNvfp4_'+inputMode):''
+      line(tool.nvfp4Row,t('qNvfp4Mode'),[choices,' ',sub(detail)])
+    }
+    if(tool.hasNvfp4Quality && !tool.refining){
+      line(tool.qualityRow,t('qQuality'),'‹ '+t('qNvfp4New')+' ›   '+t('qNvfp4Choose'),mint)
+    }else if(p?.rco || tool.nvfp4Refining){
       const mode=tool.quality
       const goal={fast:t('qFastTime'),balanced:t('qBalanceTime'),high:t('qHighTime')}[mode]
       line(tool.qualityRow,t('qQuality'),'‹ '+t('qMode_'+mode)+' ›   '+(tool.refining?tool.refineHint:mode==='high_plus'?(tool.job?tool.plusPercent+'%':t('qPlusEdit')):t('qQualityTarget')+' '+goal),mint)
@@ -884,18 +931,21 @@ function toolRows(ui,w,space,leftPane=false){
     }
     if(tool.refining){
       const m=tool.repair?.lastScores
-      if(m && [m.kl,m.top1,m.nmse].every(Number.isFinite))
-        rows.push(inset(w,panel,sub(t('qRefineLast')+'   '),title('KL '+m.kl.toFixed(5)+'   Top-1 '+m.top1.toFixed(2)+'%   NMSE '+m.nmse.toFixed(5),violet)))
+      if(m && [m.kl,m.top1,m.nmse].every(Number.isFinite) && space-rows.length>2)
+        rows.push(inset(w,panel,sub(t('qRefineLast')+(dual?' 128k   ':'   ')),title('KL '+m.kl.toFixed(5)+'   Top-1 '+m.top1.toFixed(2)+'%   NMSE '+m.nmse.toFixed(5),violet)))
+      const alpaca=tool.repair?.lastAlpaca
+      if(dual && alpaca && space-rows.length>2)
+        rows.push(inset(w,panel,sub('harmless_alpaca   '),title('KL '+alpaca.kl.toFixed(6)+'   Top-1 '+alpaca.matches+'/100',blue)))
       line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.repair?filename:'—',tool.editing?gold:ink)
-      line(4,'GGUF',tool.repair?t('qRefineStart')+'   →   '+p.sub:tool.refineMissing,tool.repair?mint:faint)
-      if(room>rows.length)rows.push(inset(w,bg,sub(t('qRefineSafe'))))
-      if(room>rows.length)rows.push(inset(w,bg,sub(t(tool.repair?.hereticArchive?'qHereticArchive':tool.repair?.portable?'qPortableInfo':'qRefineInfo'))))
+      line(4,dual?'NVFP4':'GGUF',tool.repair?t('qRefineStart')+'   →   '+(dual?'Safetensors + GGUF':p.sub):tool.refineMissing,tool.repair?mint:faint)
+      if(room>rows.length)rows.push(inset(w,bg,sub(t(dual?'qNvfp4Save':'qRefineSafe'))))
+      if(room>rows.length)rows.push(inset(w,bg,sub(t(dual?'qNvfp4Scope':tool.repair?.hereticArchive?'qHereticArchive':tool.repair?.portable?'qPortableInfo':'qRefineInfo'))))
       if(leftPane && space-rows.length>=3)rows.push(...logRows(ui,w,space-rows.length,true))
       else if(tool.progress?.config.quality?.startsWith('refine') && space-rows.length>=3)
         rows.push(...quantLogRows(ui,w,space-rows.length))
       return rows
     }
-    line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.qwenNvfp4?tool.outputName():filename,tool.editing?gold:ink)
+    line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.qwenNvfp4?output:filename,tool.editing?gold:ink)
     if(tool.qwenNvfp4){
       line(4,'NVFP4',t('qDual')+'   →   NVFP4',mint)
     }else{
@@ -904,15 +954,21 @@ function toolRows(ui,w,space,leftPane=false){
       line(4,'GGUF',t(tool.repair?'qApproval':'qExport')+'   →   '+(p?.sub||'—'),mint)
       line(5,t('qManual'),p?.bpwRange?p.bpwRange.map(formatBpw).join(' – ')+' bpw':t('qBpwFixed'),p?.bpwRange?gold:faint)
     }
-    const directory='quantization\\'+(p?.sub||'—')+'\\'
-    if(rows.length<room)rows.push(inset(w,bg,sub(directory),title(fileTail(filename,w-4-widthOf(directory)),soft)))
+    const directory=tool.job && tool.jobDirectory
+    if(directory)folderLine(directory)
+    else if(rows.length<room){
+      const local='quantization\\'+(p?.sub||'—')+'\\'
+      rows.push(inset(w,bg,sub(local),title(fileTail(filename,w-4-widthOf(local)),soft)))
+    }
     if(rows.length<room && (tool.job || tool.detail))rows.push(inset(w,bg,title(tool.detail,blue)))
     if(rows.length<room){
       const tokens={balanced:'2,048,000',high:'4,096,000'}[tool.quality]
-      const hint=tool.qwenNvfp4?t('qDualHint'):tool.repair?.hereticArchive?t('qHereticArchive'):tool.repair?t('qRepairHint'):tool.sourceInfo?.portable?t('qPortableInfo'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
+      const hint=tool.qwenNvfp4?t(inputMode && inputMode!=='W4A4'?'qDualRuntimeHint':'qDualHint'):
+        tool.repair?.hereticArchive?t('qHereticArchive'):tool.repair?t('qRepairHint'):tool.sourceInfo?.portable?t('qPortableInfo'):!p?.rco?t('qFixed'):tool.job?t('qCapture'):
         tokens?t('qMix')+' '+tokens+' tokens':tool.quality==='high_plus'?t('qPlusSource'):t('qCal')
       rows.push(inset(w,bg,sub(hint)))
     }
+    if(tool.choosingNvfp4 && rows.length<room)rows.push(inset(w,bg,sub(t('qNvfp4Hint'))))
   }else{
     const online=status.online
     banner('Spring Boot   ·   '+t('webChat'),'127.0.0.1:18761')
@@ -930,6 +986,8 @@ function toolRows(ui,w,space,leftPane=false){
     line(3,'OFF',t('chatStop'),online?red:faint)
     if(file)rows.push(inset(w,bg,sub('GGUF  ·  '+(file.size/2**30).toFixed(2)+' GiB  ·  '+file.name)))
     else if(available.length && rows.length<space-1)rows.push(inset(w,bg,sub('→  '+available[0].profile+'  ·  '+available[0].name)))
+    if(file?.folder && /^[a-z]:[\\/]/i.test(file.folder) && rows.length<space)
+      folderLine(file.folder.slice(0,Math.max(file.folder.lastIndexOf('\\'),file.folder.lastIndexOf('/'),3)))
     if(rows.length<space-1)rows.push(inset(w,bg,sub(t('chatHint'))))
   }
   if(tool.confirming)rows.push(inset(w,raised,title(t(q?'qCancel':'chatShutdown'),gold)))

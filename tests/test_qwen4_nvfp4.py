@@ -2,15 +2,16 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-from heretic import quant_resume, quantization, qwen4_nvfp4 as nv
+from heretic import nvfp4_modes, quant_resume, quantization, qwen4_gguf, qwen4_nvfp4 as nv
 from heretic.layer_stream import Checkpoint
+from heretic.project_paths import QUANT_TOOLS
 from heretic.qwen4_pack import BASE, CHUNK, PLE, experts, header, pack, plan, table_scale, write_shard
 
 
@@ -48,6 +49,10 @@ class Qwen4Nvfp4Tests(TestCase):
                 export.assert_not_called()
                 quantization._dispatch([item["folder"], "NVFP4", item["name"]])
                 export.assert_called_once_with("output/trial", item["name"])
+                for mode in ("W4A4", "W4A8", "W4A16"):
+                    name = item["name"]+"-NVFP4-"+mode
+                    quantization._dispatch(["--nvfp4-mode", mode, item["folder"], "NVFP4", name])
+                    export.assert_called_with("output/trial", name, nvfp4_mode=mode)
                 (data/"config.json").write_text(json.dumps(dict(config(), quantization_config={"bits":4})))
                 self.assertEqual(quantization.sources(), [])
 
@@ -63,6 +68,135 @@ class Qwen4Nvfp4Tests(TestCase):
         self.assertIn(BASE+".layers.1.mlp.shared_expert*", q["ignore"])
         self.assertIn("mtp*", q["ignore"])
         self.assertIn("model.visual*", q["ignore"])
+
+    def test_mode_names_recipes_and_weight_only_configs(self):
+        self.assertEqual(nv.RECIPE, "qwen4-35b-a3b-w4a4-ple8-v1")
+        self.assertEqual(nv._output_name("Trial-NVFP4", None), "Trial-NVFP4")
+        self.assertFalse(nv.is_recipe("other-nvfp4"))
+        for mode in ("W4A4", "W4A8", "W4A16"):
+            with self.subTest(mode=mode):
+                recipe = f"qwen4-35b-a3b-{mode.lower()}-ple8-v1"
+                self.assertTrue(nv.is_recipe(recipe))
+                name = "Trial-NVFP4-"+mode
+                for supplied in ("Trial", "Trial-NVFP4", name):
+                    self.assertEqual(nv._output_name(supplied, mode), name)
+                cfg, hf = nv.configs(config(), mode)
+                self.assertEqual(cfg["nvfp4_mode"], mode)
+                self.assertEqual(hf["nvfp4_mode"], mode)
+                q = cfg["quantization_config"]
+                self.assertEqual(hf["quantization"]["quantized_layers"], q["quantized_layers"])
+                group = q["config_groups"]["group_0"]
+                self.assertEqual(group["weights"]["num_bits"], 4)
+                algo = "NVFP4" if mode == "W4A4" else "W4A16_NVFP4"
+                self.assertEqual(q["quantized_layers"][experts(39)]["quant_algo"], algo)
+                self.assertEqual(group["input_activations"], group["weights"] if mode == "W4A4" else None)
+        for invalid in ("w4a8", "W4A6", "", False):
+            with self.assertRaises(ValueError):
+                nv.export("unused", "Trial", nvfp4_mode=invalid)
+        with self.assertRaises(ValueError):
+            nv._output_name("Trial-NVFP4-W4A4", "W4A8")
+
+    @skipUnless((QUANT_TOOLS/"llama.cpp-b12977"/"conversion"/"qwen4exp.py").is_file(),
+                "Bundled Qwen4 GGUF converter required")
+    def test_cpu_dual_export_mode_metadata_weights_and_publication_resume(self):
+        self._cpu_bundle(False)
+
+    @skipUnless((QUANT_TOOLS/"llama.cpp-b12977"/"conversion"/"qwen4exp.py").is_file(),
+                "Bundled Qwen4 GGUF converter required")
+    def test_external_dual_export_and_resume(self):
+        self._cpu_bundle(True)
+
+    def _cpu_bundle(self, redirect):
+        from heretic import disk_guard, quant_storage
+        # Tiny synthetic experts, PLE, MTP and vision. Exercise the real shard
+        # writer, b12977 repacker and GGUF reader without a model or tokenizer.
+        gguf, text, vision = qwen4_gguf.converter()
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        src = root/"input"
+        (src/"tokenizer-compat").mkdir(parents=True)
+        (src/"tokenizer-compat"/"tokenizer.json").write_text("{}")
+        cfg = dict(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"],
+                   text_config=dict(num_hidden_layers=2, hidden_size=64, moe_intermediate_size=64,
+                                    num_experts=2, split_ngram_parts=2, mtp_num_hidden_layers=1,
+                                    layer_types=["linear_attention", "full_attention"]),
+                   vision_config=dict(num_heads=2, depth=1, hidden_size=64))
+        nv._json(src/"config.json", cfg)
+
+        def fake(*shape):
+            return torch.randn(*shape, dtype=torch.bfloat16)
+
+        weights = {name+".weight": fake(64,64) for name in
+                   ("mtp.fc_embedding", "mtp.fc_hidden", "lm_head", "model.visual.pos_embed")}
+        for i in range(2):
+            weights[f"{PLE}.shard_{i}.weight"] = fake(4,16)
+        for prefix in (experts(0), experts(1), "mtp.layers.0.mlp.experts"):
+            weights[prefix+".gate_up_proj"] = fake(2,128,64)
+            weights[prefix+".down_proj"] = fake(2,64,64)
+        save_file(weights, src/"model.safetensors")
+        store = Checkpoint(src)
+        self.enterContext(patch.object(quant_resume, "HOME", root/"jobs"))
+        self.enterContext(patch.multiple(quantization, ROOT=root, QUANTIZATION=root/"exports", CACHE=root/"cache"))
+        self.enterContext(patch.object(nv, "ROOT", root))
+        self.enterContext(patch.object(text, "set_gguf_parameters"))
+        self.enterContext(patch.object(text, "set_vocab"))
+        self.enterContext(patch.object(vision, "set_gguf_parameters"))
+        calibrated = self.enterContext(patch("heretic.qwen4_calibration.calibrate",
+                                             return_value=[[.125,.25], [.5,.75]]))
+        payloads = []
+        external = root/"저장 폴더"/"NVFP4"
+        asked = []
+        if redirect:
+            def request(payload):
+                asked.append(payload)
+                disk_guard.reply(str(external))
+
+            self.enterContext(disk_guard.watch(self.fail, request))
+            self.enterContext(patch.object(quant_storage, "_space", side_effect=lambda p:
+                                          32 * 2**30 if p.is_relative_to(external) else 2 * 2**30))
+        for i, mode in enumerate((None, "W4A4", "W4A8", "W4A16")):
+            name = nv._output_name("Trial", mode)
+            flags = ["--nvfp4-mode", mode] if mode else []
+            job = quant_resume.Job(str(i)*32, [*flags, "input", "NVFP4", name])
+            nvfp4_modes.bind_mode(job, mode)
+            job.bind("input", "NVFP4", name, store.signature, "tok", job.folder, nv.RECIPES[mode or "W4A4"], None)
+            ids = torch.arange(4) if mode in (None, "W4A4") else None
+            nv._bundle(store, cfg, job, src, name, torch.device("cpu"), ids)
+            if redirect:
+                self.assertEqual(job.folder.parent.parent, external)
+                self.assertEqual(job.path("state.json").parent, root/"jobs"/job.key)
+                self.assertEqual(quant_resume.pending()[0]["output_dir"], str(external))
+                self.assertEqual(asked[-1]["kind"], "output")
+                self.assertEqual(asked[-1]["profile"], "NVFP4")
+                self.assertEqual(len(list(quantization.models())), i)
+            other = "W4A8" if mode != "W4A8" else "W4A16"
+            with patch.object(quant_resume, "active", quant_resume.Job(job.key)):
+                with self.assertRaises(ValueError):
+                    nv.export("input", "Trial", nvfp4_mode=other)
+                self.assertTrue(nv.export("input", name, nvfp4_mode=mode))
+            path = (external/(name+".gguf") if redirect else quantization.destination(name, "NVFP4"))
+            record = json.loads(path.with_suffix(".gguf.json").read_bytes())
+            self.assertEqual(quantization.resolve_model(record["id"])[0], path)
+            self.assertEqual(nv.catalog_record(path, record).get("nvfp4_mode"), mode)
+            with self.assertRaises(ValueError):
+                nv.catalog_record(path, dict(record, nvfp4_mode=other))
+            self.assertEqual(record["calibration"]["tokens"], 4 if ids is not None else 0)
+            self.assertTrue(path.with_name("mmproj-"+path.name).is_file())
+            for asset in ("heretic-nvfp4.json", "config.json", "hf_quant_config.json"):
+                self.assertEqual(json.loads((path.with_suffix("")/asset).read_bytes()).get("nvfp4_mode"), mode)
+            reader = gguf.GGUFReader(str(path))
+            tag = reader.fields.get("heretic.nvfp4_mode")
+            self.assertEqual(tag.contents() if tag else None, mode)
+            if ids is not None:
+                self.assertNotIn("general.tensor_extra.prec_a4", reader.fields)
+            else:
+                self.assertEqual(reader.fields["general.tensor_extra.prec_a4"].contents(), [False]*6)
+                self.assertTrue(all((t.data == 1).all() for t in reader.tensors if t.name.endswith(".input_scale")))
+            payloads.append({t.name:t.data.tobytes() for t in reader.tensors if not t.name.endswith(".input_scale")})
+            self.assertEqual(payloads[0], payloads[-1])
+            del reader, tag
+        self.assertEqual(calibrated.call_count, 2)
+        self.assertEqual(len(asked), 4 if redirect else 0)
+        self.assertEqual({item["nvfp4_mode"] for item, _, _ in quantization.models()}, {None, *nv.RECIPES})
 
     def test_fp4_levels_nibble_order_ties_and_zero_blocks(self):
         x = torch.tensor([0,.5,1,1.5,2,3,4,6,0,-.5,-1,-1.5,-2,-3,-4,-6])

@@ -31,19 +31,20 @@ test('Qwen4 defaults to the dual export and can switch to GSQ without polling re
   assert.equal(tool.format,'NVFP4')
   assert.equal(tool.quality,'fast')
   assert.deepEqual(tool.formats.map(p=>p.profile),['Q4_K_M','NVFP4'])
-  assert.deepEqual(tool.quantRows,[0,1,2,4])
+  assert.deepEqual(tool.quantRows,[0,1,tool.nvfp4Row,2,4])
   await tool.quant(true)
   await tool.quant(false,null,4.5)
   await tool.quant(false)
-  assert.deepEqual(calls,[['models','NVFP4','Qwen4-35B-A3B-NVFP4']])
+  assert.deepEqual(calls,[['--nvfp4-mode','W4A4','models','NVFP4','Qwen4-35B-A3B-NVFP4-W4A4']])
   tool.filename='Trial-062-NVFP4'
-  assert.equal(tool.outputName(),'Trial-062-NVFP4')
+  assert.equal(tool.outputName(),'Trial-062-NVFP4-W4A4')
   tool.filename=''
   tool.qIndex=1
   tool.input('',{leftArrow:true})
   tool.sync()
   assert.equal(tool.format,'Q4_K_M')
   assert.ok(tool.quantRows.includes(3))
+  assert.ok(!tool.quantRows.includes(tool.nvfp4Row))
   await tool.quant(true)
   await tool.quant(false)
   assert.deepEqual(calls.slice(1),[['models','GSQ','Qwen4-35B-A3B'],['models','Q4_K_M','Qwen4-35B-A3B-Fast']])
@@ -52,6 +53,146 @@ test('Qwen4 defaults to the dual export and can switch to GSQ without polling re
   assert.equal(tool.sourcePath,'output')
   assert.equal(tool.formats.length,2)
   assert.ok(tool.quantRows.includes(3))
+})
+
+test('tab 5 selects all NVFP4 input precisions for Gemma, portable GGUF and dual Qwen4',async()=>{
+  for(const source of [{name:'Gemma4'},{name:'Portable',portable:true},{name:'Qwen4',portable:true,qwenNvfp4:true}]){
+    const ui=session(), tool=ui.tools, calls=[]
+    Object.assign(ui.stats.sources[1],source)
+    tool.launchQuant=args=>{calls.push(args);return launcher()}
+    ui.setTab(4)
+    const press=key=>tool.input('',{[key]:true})
+    press('rightArrow')
+    press('downArrow')
+    if(!source.qwenNvfp4)press('rightArrow')
+    press('downArrow')
+    assert.equal(tool.qIndex,tool.nvfp4Row)
+    assert.equal(tool.nvfp4Mode,'W4A4')
+    const tags=['W4A4','W4A8','W4A16']
+    for(const [key,mode] of [['leftArrow','W4A16'],['rightArrow','W4A4'],['return','W4A8']]){
+      press(key)
+      tool.sync()
+      assert.equal(tool.nvfp4Mode,mode)
+      const output=source.name+'-NVFP4-'+mode+(source.qwenNvfp4?'':'-Fast')
+      assert.equal(tool.outputName(),output)
+      for(const lang of languages){
+        ui.t=translator(lang)
+        for(const [columns,rows] of [[59,15],[120,32]]){
+          const lines=Screen({ui,columns,rows}).props.children
+            .map(row=>row.props.data.spans.map(s=>s.text).join(''))
+          assert.equal(lines.length,rows-1)
+          const row=lines.find(line=>line.includes(ui.t('qNvfp4Mode')))
+          assert.ok(row && tags.every(tag=>row.includes(tag)),lang+' '+columns+' '+row)
+          assert.ok(row.includes('‹ '+mode+' ›'))
+          assert.ok(row.includes(mode==='W4A4'?'Blackwell FP4':ui.t('qNvfp4_'+mode)),row)
+          if(mode==='W4A8')assert.match(row,/Q8/)
+          if(mode==='W4A16')assert.match(row,/BF16/)
+          assert.ok(lines.some(line=>line.includes(output)))
+          assert.ok(lines.some(line=>line.includes(ui.t(source.qwenNvfp4?'qDual':'qExport'))))
+          if(columns===120){
+            assert.ok(lines.some(line=>line.includes(ui.t('qNvfp4Hint'))))
+            if(source.qwenNvfp4)assert.ok(lines.some(line=>line.includes(ui.t(mode==='W4A4'?'qDualHint':'qDualRuntimeHint'))))
+          }
+        }
+      }
+      await tool.quant(false)
+      assert.deepEqual(calls.at(-1),['--nvfp4-mode',mode,'models','NVFP4',output])
+      assert.equal(tool.jobOutput,output)
+      press('rightArrow')
+      assert.equal(tool.nvfp4Mode,mode)
+      tool.job.emit('close',0)
+    }
+    assert.equal(calls.length,3)
+    press('upArrow')
+    press('leftArrow')
+    tool.sync()
+    assert.equal(tool.format,'Q4_K_M')
+    assert.equal(tool.outputName(),source.name+'-Fast')
+    assert.ok(!tool.quantRows.includes(tool.nvfp4Row))
+    press('rightArrow')
+    assert.equal(tool.nvfp4Mode,'W4A8')
+  }
+})
+
+test('NVFP4 filenames replace earlier mode tags, keep the quality suffix and fit 128 characters',()=>{
+  for(const dual of [false,true]){
+    const ui=session(), tool=ui.tools
+    ui.setTab(4)
+    ui.stats.sources[0].qwenNvfp4=dual
+    tool.format='NVFP4'
+    tool.qIndex=2
+    tool.input('',{return:true})
+    assert.equal(tool.draft,'Trial-096')
+    tool.input('u',{ctrl:true})
+    tool.input('모델-nvfp4-w4A8-Fast.gguf',{})
+    tool.input('',{return:true})
+    assert.equal(tool.outputName(),'모델-NVFP4-W4A4'+(dual?'':'-Fast'))
+    tool.input('',{return:true})
+    assert.equal(tool.draft,'모델')
+    tool.input('',{return:true})
+    tool.input('',{upArrow:true})
+    for(const mode of ['W4A8','W4A16','W4A4']){
+      tool.input('',{rightArrow:true})
+      const suffix='-NVFP4-'+mode+(dual?'':'-Fast')
+      tool.filename='테스트-NVFP4-W4A4-NVFP4'
+      assert.equal(tool.outputName(),'테스트'+suffix)
+      tool.filename='가'.repeat(128)
+      assert.equal(tool.outputName(),'가'.repeat(128-suffix.length)+suffix)
+    }
+  }
+})
+
+test('NVFP4 mode applies to the export after measurement and invalidates stale approvals',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.setTab(4)
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  tool.format='NVFP4'
+  tool.nvfp4Mode='W4A8'
+  await tool.quant(true)
+  assert.deepEqual(calls,[['output','GSQ','Trial-096']])
+  tool.job.emit('close',0)
+  await tool.answerExport(true)
+  assert.deepEqual(calls[1],['--nvfp4-mode','W4A8','output','NVFP4','Trial-096-NVFP4-W4A8-Fast'])
+  tool.job.emit('close',0)
+  await tool.quant(true)
+  tool.job.emit('close',0)
+  tool.nvfp4Mode='W4A16'
+  await tool.answerExport(true)
+  assert.equal(ui.notice,ui.t('qSelectionChanged'))
+  assert.equal(calls.length,3)
+})
+
+test('NVFP4 resume and repair respect the saved mode and do not pass new export flags',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.setTab(4)
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  const card={id:'b'.repeat(32),name:'stored-NVFP4-W4A16-Fast',profile:'NVFP4',nvfp4_mode:'W4A16',
+    source:'models',quality:'fast',status:'encoding'}
+  ui.stats.quantResume=[card]
+  tool.qIndex=7
+  tool.input('',{return:true})
+  const screen=()=>Screen({ui,columns:120,rows:30}).props.children
+    .map(row=>row.props.data.spans.map(s=>s.text).join('')).join('\n')
+  assert.ok(screen().includes('NVFP4 W4A16'))
+  tool.input('',{return:true})
+  await Promise.resolve()
+  assert.deepEqual(calls,[['--resume',card.id]])
+  assert.equal(tool.nvfp4Mode,'W4A16')
+  assert.equal(tool.jobOutput,card.name)
+  tool.job.emit('close',0)
+  await tool.resume({...card,nvfp4_mode:'W4A8'})
+  assert.equal(calls.length,1)
+  ui.stats.quantResume=[]
+  const file=Object.assign(ui.stats.ggufs[0],{folder:'quantization/NVFP4/Test-NVFP4-W4A8-Fast.gguf',
+    name:'Test-NVFP4-W4A8-Fast',source:'models',profile:'NVFP4',nvfp4_mode:'W4A8',receipt:'receipt',quality_mode:'fast'})
+  tool.confirmRepair(file)
+  assert.ok(!tool.quantRows.includes(tool.nvfp4Row))
+  assert.ok(screen().includes('NVFP4 W4A8'))
+  tool.input('s',{})
+  await Promise.resolve()
+  assert.deepEqual(calls.at(-1),['--save-separate',file.id,file.receipt,tool.outputName()])
+  assert.equal(tool.jobNvfp4Mode,'W4A8')
+  tool.job.emit('close',0)
 })
 
 test('dual Qwen4 NVFP4 export is selectable on tab 6 without becoming a GSQ repair target',()=>{
@@ -74,6 +215,186 @@ test('dual Qwen4 NVFP4 export is selectable on tab 6 without becoming a GSQ repa
   assert.ok(!tool.confirming)
   tool.input('',{return:true})
   assert.equal(tool.fileId,'')
+})
+
+function w4Inputs(){
+  const ui=session(), tool=ui.tools
+  const source='output/Qwen4-35B-A3B-Heretic-Trial-062-BF16-Merged'
+  const stem='Qwen4-35B-A3B-Heretic-Trial-062-NVFP4'
+  ui.stats.sources=[{name:stem,folder:source,qwenNvfp4:true,portable:true,ara:true,layers:40},
+    {name:'Qwen4',folder:'models',qwenNvfp4:true,portable:true,ara:false,layers:40}]
+  ui.stats.ggufs=['W4A4','W4A8','W4A16'].map((mode,i)=>({
+    profile:'NVFP4',source,name:stem+'-'+mode,folder:'M:/모델양자화/W4A16/'+stem+'-'+mode+'.gguf',
+    id:String(i+1).repeat(32),receipt:String(i+1).repeat(64),quality_mode:'fast',portable:true,
+    servingOnly:true,nvfp4_mode:mode,nvfp4Refinable:mode==='W4A16',loops:2}))
+  const file=ui.stats.ggufs[2], calls=[]
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  tool.sourcePath=''
+  tool.sync()
+  ui.setTab(4)
+  const press=key=>tool.input('',{[key]:true})
+  const screen=(columns=134,rows=35)=>Screen({ui,columns,rows}).props.children
+    .map(line=>line.props.data.spans.map(s=>s.text).join('')).join('\n')
+  return {ui,tool,file,press,screen,calls}
+}
+
+test('W4A16 external parent supports all four expert-only refinements and separate dual outputs',async()=>{
+  for(const [mode,steps,suffix] of [['refine',8,'Refine'],['refine16',16,'Refine16'],
+    ['refine24',24,'Refine24'],['refine32',32,'Refine32']]){
+    const {ui,tool,file,press,screen,calls}=w4Inputs()
+    assert.deepEqual(tool.refinable,[file])
+    assert.equal(tool.format,'NVFP4')
+    assert.equal(tool.nvfp4Mode,'W4A4')
+    assert.ok(screen().includes(ui.t('qNvfp4Choose')))
+    press('downArrow');press('downArrow')
+    if(steps===16)press('rightArrow')
+    press('downArrow')
+    assert.equal(tool.qIndex,tool.qualityRow)
+    for(let i=0;i<steps/8;i++)press('rightArrow')
+    tool.sync()
+    assert.equal(tool.quality,mode)
+    assert.equal(tool.nvfp4Mode,'W4A16')
+    assert.equal(tool.source,file)
+    assert.deepEqual(tool.quantRows,[0,1,6,2,4])
+    const output=file.name+'-33333333-'+suffix
+    assert.equal(tool.outputName(),output)
+    press('downArrow');press('downArrow')
+    for(const language of languages){
+      ui.t=translator(language)
+      assert.ok(screen().includes(ui.t('qMode_'+mode)))
+      assert.ok(screen().includes('M:/'))
+      assert.ok(screen().includes('NVFP4 W4A16'))
+      press('return')
+      assert.equal(tool.confirming,'refine')
+      assert.ok(!tool.exportPrompt)
+      assert.equal(tool.approval.protectAra,true)
+      const text=screen()
+      assert.ok(text.includes(ui.t('qAraOn')))
+      assert.ok(text.includes(ui.t('qNvfp4Save')))
+      assert.ok(text.includes(ui.t('qNvfp4Scope')))
+      assert.ok(text.includes(ui.t('qNvfp4Eval')))
+      assert.ok(text.includes((512000*steps).toLocaleString('en-US')))
+      assert.ok(text.includes('Local-Hessian'))
+      assert.ok(screen(59,15).includes(ui.t('qRefineConfirm')))
+      press('escape')
+    }
+    assert.deepEqual(calls,[])
+    press('return');press('return')
+    await Promise.resolve()
+    assert.deepEqual(calls,[['--quality',mode,'--protect-ara',file.id,file.receipt,output]])
+    assert.equal(tool.jobNvfp4Mode,'W4A16')
+    assert.deepEqual(tool.progress.steps,['Prep','Cal','Verify','Refine','Save'])
+    tool.job.stdout.write('HERETIC-QUANT '+JSON.stringify({phase:'Refine',done:4,total:steps})+'\n')
+    assert.equal(tool.progress.count,'4/'+steps)
+    const fraction=tool.progress.fraction
+    tool.job.stdout.write('Refine · candidate-4 · Verify 2 · layer 12/40\n')
+    assert.equal(tool.progress.motion.target,12)
+    tool.job.stdout.write('HERETIC-QUANT {"phase":"Verify","done":64000,"total":256000}\n')
+    assert.equal(tool.progress.fraction,fraction)
+    assert.equal(tool.progress.count,'4/'+steps+' · KL 25%')
+    assert.ok(screen().includes(ui.t('qpNvfp4Refine')))
+    tool.job.emit('close',0)
+    assert.equal(tool.jobStatus,'qSavedSeparate')
+    assert.equal(tool.source,file)
+  }
+})
+
+test('W4A16 inputs support direct browsing, safe return to BF16, and stale receipt rejection',async()=>{
+  const {ui,tool,file,press,calls,screen}=w4Inputs()
+  file.lastScores={kl:.22,top1:78,nmse:.15}
+  file.lastAlpaca={kl:.11,matches:85}
+  assert.equal(tool.sources.length,3)
+  press('leftArrow')
+  assert.equal(tool.source,file)
+  assert.equal(tool.quality,'refine')
+  assert.match(screen(),/128k.*0\.22000.*78\.00%/)
+  assert.match(screen(),/harmless_alpaca.*0\.110000.*85\/100/)
+  press('rightArrow')
+  assert.equal(tool.sourcePath,file.source)
+  assert.equal(tool.quality,'fast')
+  press('rightArrow')
+  assert.equal(tool.sourcePath,'models')
+  tool.qIndex=tool.qualityRow
+  press('leftArrow')
+  assert.equal(tool.quality,'refine32')
+  assert.equal(tool.source,file)
+  press('rightArrow')
+  assert.equal(tool.sourcePath,file.source)
+  assert.equal(tool.quality,'fast')
+  press('rightArrow')
+  tool.qIndex=4
+  press('return')
+  file.receipt='f'.repeat(64)
+  press('return')
+  await Promise.resolve()
+  assert.equal(ui.notice,ui.t('qSelectionChanged'))
+  press('return')
+  await tool.startRefine({...tool.approval,protectAra:false})
+  assert.equal(calls.length,0)
+  file.nvfp4Refinable=false
+  assert.equal(tool.refinable.length,0)
+  file.nvfp4Refinable=true
+  ui.stats.sources.shift()
+  assert.equal(tool.refinable.length,0)
+  assert.equal(tool.servable.length,3)
+})
+
+test('W4A16 checkpoint resumes the stored mode, external source, output folder and protection',async()=>{
+  const {ui,tool,file,press,screen,calls}=w4Inputs()
+  const saved={id:'a'.repeat(32),quality:'refine24',prior:file.id,source:file.source,
+    name:'saved-W4A16-Refine24',status:'Refine · KL 12/24',profile:'NVFP4',replace:false,
+    nvfp4_mode:'W4A16',protect_ara:true,output_dir:'M:/모델양자화/W4A16'}
+  ui.stats.quantResume=[saved]
+  tool.qIndex=7
+  press('return')
+  assert.ok(screen().includes('NVFP4 W4A16'))
+  assert.ok(screen().includes(saved.output_dir))
+  assert.ok(screen().includes(ui.t('qAraOn')))
+  press('return')
+  await Promise.resolve()
+  assert.deepEqual(calls,[['--resume',saved.id]])
+  assert.equal(tool.source,file)
+  assert.equal(tool.progress.count,'12/24')
+  assert.equal(tool.jobDirectory,saved.output_dir)
+  assert.equal(tool.jobNvfp4Mode,'W4A16')
+  assert.equal(tool.jobOutput,saved.name)
+  assert.ok(screen().includes(ui.t('qpNvfp4Refine')))
+  tool.job.emit('close',0)
+  assert.equal(tool.jobStatus,'qSavedSeparate')
+  for(const override of [{protect_ara:false},{replace:true},{nvfp4_mode:'W4A4'},{prior:'a'.repeat(32)}]){
+    const stale={...saved,...override}
+    ui.stats.quantResume=[stale]
+    await tool.resume(stale)
+    assert.equal(ui.notice,ui.t('qSelectionChanged'))
+    assert.equal(calls.length,1)
+  }
+})
+
+test('W4A16 progress counts completed KL tokens, restores partial steps and tracks Hessian layers',()=>{
+  const config={quality:'refine16',nvfp4Refine:true,portable:true}
+  const p=new QuantProgress(config)
+  const label='Refine · KL 2/16 · 128,000/512,000'
+  p.observe(label+' · BF16 → W4A16 FWD/BWD')
+  assert.equal(p.fraction,1/16)
+  const events=[]
+  p.observe(label+' · calibration KLD 0.1123456',e=>events.push(e))
+  assert.deepEqual(events,[{calibration:{step:2,loss:.1123456}}])
+  assert.equal(p.fraction,1.25/16)
+  assert.equal(p.count,'2/16 · KL 25%')
+  assert.equal(new QuantProgress(config,{status:label}).fraction,p.fraction)
+  p.observe('Refine · KL 2/16 · 256,000/512,000 · BF16 → W4A16 FWD/BWD')
+  assert.equal(p.fraction,1.25/16)
+  p.observe('Refine · round-1-scale · retained baseline')
+  assert.equal(p.fraction,4/16)
+  const status='Refine · KL 12/16 · Local-Hessian 15/40'
+  p.observe(status+' · codes 1024 · FP8 scales 64')
+  assert.equal(p.motion.target,15)
+  assert.equal(p.count,'12/16 · Hessian · 15/40')
+  assert.equal(new QuantProgress(config,{status}).fraction,12/16)
+  p.observe('Refine · round-2-hessian-kl · retained round-1-scale')
+  assert.equal(p.fraction,1)
+  p.observe('HERETIC-QUANT {"phase":"Save","done":0,"total":1}')
+  assert.equal(p.phase,'Save')
 })
 
 test('portable model uses its own parameter estimate and measured layer counters',()=>{
@@ -682,6 +1003,8 @@ test('keyboard selection, name editing and stop confirmation never launch a job 
   press('rightArrow')
   assert.equal(ui.tools.format,'NVFP4')
   press('downArrow')
+  assert.equal(ui.tools.qIndex,ui.tools.nvfp4Row)
+  press('downArrow')
   press('return')
   key('u',{ctrl:true})
   key('Trial 56')
@@ -749,7 +1072,7 @@ test('quality suffixes match the preview and the actual export for all four mode
   assert.ok(screen(59).includes('-Balance.gguf'))
   tool.filename='custom'
   tool.format='NVFP4'
-  assert.equal(tool.outputName(),'custom-Fast')
+  assert.equal(tool.outputName(),'custom-NVFP4-W4A4-Fast')
 })
 
 test('tab 5 quality preset is localized and reaches export only for mixed profiles',async()=>{
@@ -1409,6 +1732,94 @@ test('active downloads remain visible while other log lines arrive and clear on 
   assert.equal(tool.downloadStatus,ui.t('qDownloading')+'  ·  Python')
   tool.job.emit('close',1)
   assert.equal(tool.downloadStatus,'')
+})
+
+test('low export space selects a folder for the entire bundle, distinct from checkpoint backup',async()=>{
+  const ui=session(), tool=ui.tools
+  ui.stats.sources[0].qwenNvfp4=true
+  tool.format='NVFP4'
+  ui.setTab(4)
+  tool.launchQuant=()=>launcher()
+  await tool.quant(false)
+  const job=tool.job, replies=[]
+  job.stdin.on('data',line=>replies.push(String(line)))
+  const request={kind:'output',bytes:90.3125*2**30,free:15.875*2**30,drive:'D:\\',profile:'NVFP4'}
+  const ask=(error='')=>job.stdout.write('HERETIC-DISK-PATH '+JSON.stringify({...request,error})+'\n')
+  const screen=(columns=59,rows=15)=>Screen({ui,columns,rows}).props.children
+    .map(row=>row.props.data.spans.map(s=>s.text).join(''))
+  ask()
+  for(const language of languages){
+    ui.t=translator(language)
+    const lines=screen(), text=lines.join('\n')
+    for(const key of ['qDiskChoose','qDiskUse','qDiskSeparate','qDiskSize','qDiskFree','qDiskPath','qDiskChooseKeys'])
+      assert.ok(text.includes(ui.t(key)),language+' '+key)
+    for(const key of ['qNoSpace','qDiskStep','qDiskLast'])assert.ok(!text.includes(ui.t(key)))
+    assert.ok(text.includes('90.32 GiB') && text.includes('15.87 GiB'))
+    assert.ok(text.includes('NVFP4') && text.includes('D:\\'))
+    const y=lines.findIndex(s=>s.includes(ui.t('qUltraConfirm')) && s.includes(ui.t('qUltraCancel')))
+    assert.ok(y>=0)
+    for(const [key,action] of [['qUltraConfirm','export'],['qUltraCancel','later']]){
+      const x=widthOf(lines[y].slice(0,lines[y].indexOf(ui.t(key))))+1
+      assert.equal(exportActionAt(ui,59,15,x,y+1),action)
+    }
+  }
+  ui.input('relative\\folder',{})
+  ui.input('',{return:true})
+  assert.ok(screen().join('\n').includes(ui.t('qDiskAbsolute')))
+  assert.equal(replies.length,0)
+  const path='M:\\모델 보관\\테스트'
+  ui.input('"'+path+'"\r\n',{})
+  ui.input('',{return:true})
+  assert.equal(replies[0],'checkpoint '+JSON.stringify(path)+'\n')
+  for(const [error,key] of Object.entries({drive:'qDiskDrive',space:'qDiskSpace',write:'qDiskWrite',
+        exists:'qDiskExists',absolute:'qDiskAbsolute',path:'qDiskFolderError'})){
+    ask(error)
+    assert.ok(screen().join('\n').includes(ui.t(key)),key)
+    assert.equal(tool.exportPrompt.draft,path)
+    tool.input(path,{})
+    tool.answerExport(true)
+    assert.equal(replies.at(-1),replies[0])
+  }
+  job.stdout.write('HERETIC-OUTPUT-PATH '+JSON.stringify(path)+'\n')
+  assert.equal(tool.jobDirectory,path)
+  assert.ok(!tool.exportPrompt)
+  for(const [w,h] of [[80,20],[125,40]])assert.ok(screen(w,h).join('\n').includes(path))
+  job.emit('close',0)
+  await tool.quant(false)
+  assert.equal(tool.jobDirectory,'')
+  tool.job.stdin.on('data',line=>replies.push(String(line)))
+  tool.job.stdout.write('HERETIC-DISK-PATH '+JSON.stringify(request)+'\n')
+  ui.input('',{escape:true})
+  assert.equal(replies.at(-1),'checkpoint null\n')
+  tool.job.emit('close',130)
+  assert.equal(ui.notice,ui.t('qStop'))
+})
+
+test('a redirected output folder survives resume and is visible in the serving list',async()=>{
+  const ui=session(), tool=ui.tools, calls=[]
+  ui.setTab(4)
+  tool.launchQuant=args=>{calls.push(args);return launcher()}
+  const card={id:'d'.repeat(32),name:'Trial-062-NVFP4-W4A16',profile:'NVFP4',nvfp4_mode:'W4A16',
+    source:'models',quality:'fast',status:'encoding',output_dir:'X:\\모델 보관'}
+  ui.stats.quantResume=[card]
+  const screen=()=>Screen({ui,columns:120,rows:30}).props.children
+    .map(row=>row.props.data.spans.map(s=>s.text).join('')).join('\n')
+  tool.qIndex=7
+  assert.ok(screen().includes('X:'))
+  tool.input('',{return:true})
+  assert.ok(screen().includes(card.output_dir))
+  tool.input('',{return:true})
+  await Promise.resolve()
+  assert.deepEqual(calls,[['--resume',card.id]])
+  assert.ok(screen().includes(card.output_dir))
+  tool.job.emit('close',0)
+  await tool.resume({...card,output_dir:'F:\\models'})
+  assert.equal(calls.length,1)
+  ui.setTab(5)
+  const file=ui.stats.ggufs[0]
+  file.folder=card.output_dir+'\\model.gguf'
+  tool.fileId=file.id
+  assert.ok(screen().includes(card.output_dir))
 })
 
 test('low disk path supports localized prompts, Korean input, retry and cancellation',async()=>{

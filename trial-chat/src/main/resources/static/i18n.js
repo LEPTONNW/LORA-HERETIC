@@ -8,6 +8,7 @@ const ui = (() => {
   let index = 0
   try { index = Math.max(0, languages.indexOf(localStorage.getItem(preference))) } catch {}
   const messages = {
+    missingActivation:['이 환경에서 {0}을 사용할 수 없어 Q8을 기본 선택했습니다.','{0} is unavailable here. Q8 is preselected.','当前环境不支持 {0}，已默认选择 Q8。','この環境では {0} を利用できないため Q8 を選択しました。'],
     savedModels:['저장한 GGUF','Saved GGUF','已保存的 GGUF','保存した GGUF'],
     pickModel:['아래 Trial 목록에서 선택','Choose a Trial below','从下方选择试验','下の試行から選択'],
     fileHint:['{0} · {1} GiB · 저장된 가중치로 직접 대화합니다.','{0} · {1} GiB · Chat directly with the saved weights.','{0} · {1} GiB · 直接使用已保存的权重对话。','{0} · {1} GiB · 保存した重みで直接チャットします。'],

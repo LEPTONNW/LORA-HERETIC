@@ -38,6 +38,7 @@ class Monitor:
         self.drive = ROOT.anchor
         self.journal = None
         self.paths = {ROOT.anchor: ROOT}
+        self.primary = ROOT.anchor
         self.reserve = 0
         self.stop = threading.Event()
         self.low = threading.Event()
@@ -65,7 +66,7 @@ class Monitor:
 
     def check(self, asynchronous=False):
         for path in tuple(self.paths.values()):
-            reserve = self.reserve if path.anchor == ROOT.anchor else 0
+            reserve = self.reserve if path.anchor == self.primary else 0
             if shutil.disk_usage(path).free <= FLOOR + reserve:
                 self.signal(path, asynchronous)
                 break
@@ -111,6 +112,26 @@ def journal(path):
 
 def reply(path):
     _replies.put(path)
+
+
+def output_request(**data):
+    """Ask Ink for a result directory, without triggering the emergency stop."""
+    if not _active or not _active.request:
+        raise OSError(f"양자화 결과 저장 공간 부족 · {data['drive']} "
+                      f"필요 {data['bytes']/2**30:.2f} GiB · 여유 {data['free']/2**30:.2f} GiB")
+    _active.request(dict(kind="output", **data))
+    path = _replies.get()
+    if not path:
+        print("양자화 저장 경로 선택을 취소했습니다.", flush=True)
+        raise SystemExit(130)
+    return path
+
+
+def output_drive(folder):
+    if _active:
+        _active.primary = folder.anchor
+        _active.track(folder)
+        _active.check()
 
 
 def _destination(text, drive, size):
@@ -246,11 +267,16 @@ def checkpoint_room(size):
 
 
 @contextmanager
-def watch(notify, request=None):
+def watch(notify, request=None, *, choosing_output=False):
     global _active
     if _active is not None:
         raise RuntimeError("Disk guard already installed")
-    guard = _active = Monitor(notify, request)
+    guard = Monitor(notify, request)
+    # A nearly full project disk must not close the picker before the worker
+    # has had a chance to choose a different volume for its large files.
+    if choosing_output and request and shutil.disk_usage(ROOT).free <= FLOOR:
+        guard.paths.clear()
+    _active = guard
     worker = threading.Thread(target=guard.poll, name="disk-guard", daemon=True)
     worker.start()
     try:

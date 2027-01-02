@@ -5,6 +5,7 @@ from __future__ import annotations
 GGUF_MODE_KEY = "heretic.nvfp4_mode"
 ACTIVATIONS = {"W4A4": "fp4", "W4A8": "q8", "W4A16": "bf16"}
 MODES = {v: k for k, v in ACTIVATIONS.items()}
+REFINE_OUTPUTS = ("both", "safetensors", "gguf")
 
 
 def validate(profile, mode):

@@ -55,6 +55,35 @@ class Shape:
                 block[:, -8:-4].view(torch.float32).flatten())
 
 
+@dataclass(slots=True)
+class _Decoder:
+    """Own one device page for the lifetime of a single student layer.
+
+    A class defined inside decoder() captures the CUDA page in a method
+    closure. The class's MRO cycle then pins it until cyclic GC runs.
+    Instance fields release the page immediately when the layer exits.
+    """
+    shape: Shape
+    prefix: str
+    page: torch.Tensor
+    gains: torch.Tensor
+
+    def __call__(self, key, w):
+        return None
+
+    def load_complete(self, key, dims, device, dtype):
+        if not key.startswith(self.prefix):
+            return None
+        suffix = key[len(self.prefix):]
+        if suffix not in ("gate_up_proj", "down_proj") or dtype != torch.bfloat16:
+            raise ValueError(f"Unexpected expert tensor {key}")
+        parts = []
+        for i in ((0,1) if suffix == "gate_up_proj" else (2,)):
+            w, s, g = self.shape.views(self.page, i)
+            parts.append(qwen4_hessian.unpack(w, s, g*self.gains[i].detach()))
+        return torch.cat(parts, dim=1) if len(parts)==2 else parts[0]
+
+
 class Experts:
     """Read the sealed parent or one of two alternating, read-only code slots."""
 
@@ -118,26 +147,8 @@ class Experts:
 
     def decoder(self, layer, slot, gains):
         """Skip original 3D tensors when paging student weights."""
-        shape = self.shape
-        prefix = experts(layer) + "."
         page = self.page(layer, slot).to(gains.device)
-
-        class Decode:
-            def __call__(self, key, w):
-                return None
-
-            def load_complete(self, key, dims, device, dtype):
-                if not key.startswith(prefix):
-                    return None
-                suffix = key[len(prefix):]
-                if suffix not in ("gate_up_proj", "down_proj") or dtype != torch.bfloat16:
-                    raise ValueError(f"Unexpected expert tensor {key}")
-                parts = []
-                for i in ((0,1) if suffix == "gate_up_proj" else (2,)):
-                    w, s, g = shape.views(page, i)
-                    parts.append(qwen4_hessian.unpack(w, s, g*gains[i].detach()))
-                return torch.cat(parts, dim=1) if len(parts)==2 else parts[0]
-        return Decode()
+        return _Decoder(self.shape, experts(layer)+".", page, gains)
 
     def search(self, layer, block, grams, slot, out, gains):
         # Block still holds the teacher's original BF16 expert tensors.

@@ -228,6 +228,10 @@ function w4Inputs(){
     id:String(i+1).repeat(32),receipt:String(i+1).repeat(64),quality_mode:'fast',portable:true,
     servingOnly:true,nvfp4_mode:mode,nvfp4Refinable:mode==='W4A16',loops:2}))
   const file=ui.stats.ggufs[2], calls=[]
+  file.refineBytes=Object.fromEntries([8,16,24,32].map(steps=>{
+    const extra=steps===8?0:17
+    return [steps,{both:(109.16+extra)*2**30,safetensors:(65.52+extra)*2**30,gguf:(65.52+extra)*2**30}]
+  }))
   tool.launchQuant=args=>{calls.push(args);return launcher()}
   tool.sourcePath=''
   tool.sync()
@@ -296,6 +300,48 @@ test('W4A16 external parent supports all four expert-only refinements and separa
     tool.job.emit('close',0)
     assert.equal(tool.jobStatus,'qSavedSeparate')
     assert.equal(tool.source,file)
+  }
+})
+
+test('W4A16 confirmation chooses one output, reverts on cancel and keeps it on resume',async()=>{
+  for(const [index,mode] of ['refine','refine16','refine24','refine32'].entries()){
+    for(const format of ['safetensors','gguf']){
+      const {ui,tool,file,press,screen,calls}=w4Inputs()
+      tool.qIndex=tool.qualityRow
+      for(let i=0;i<=index;i++)press('rightArrow')
+      tool.qIndex=4
+      press('return')
+      assert.equal(tool.approval.refine_output,'both')
+      assert.ok(screen().includes(index===0?'110 GiB':'127 GiB'))
+      press('rightArrow')
+      press('escape')
+      assert.deepEqual(calls,[])
+      press('return')
+      assert.equal(tool.approval.refine_output,'both')
+      press(format==='gguf'?'leftArrow':'rightArrow')
+      const label=ui.t('qRefineFormat_'+format)
+      assert.ok(screen(59,15).includes(label))
+      assert.ok(screen().includes(index===0?'66 GiB':'83 GiB'))
+      assert.ok(screen().includes(ui.t(format==='gguf'?'qNvfp4GgufOnly':'qNvfp4SafeOnly')))
+      const name=tool.approval.output
+      press('return')
+      await Promise.resolve()
+      assert.deepEqual(calls,[['--quality',mode,'--protect-ara','--refine-output',format,file.id,file.receipt,name]])
+      assert.equal(tool.jobRefineOutput,format)
+      assert.ok(screen().includes(label))
+      tool.job.emit('close',130)
+      const saved={id:'a'.repeat(32),quality:mode,prior:file.id,source:file.source,
+        name,status:'Refine',profile:'NVFP4',replace:false,nvfp4_mode:'W4A16',protect_ara:true,refine_output:format}
+      ui.stats.quantResume=[saved]
+      tool.qIndex=7
+      press('return')
+      assert.ok(screen().includes(label))
+      press('return')
+      await Promise.resolve()
+      assert.deepEqual(calls[1],['--resume',saved.id])
+      assert.equal(tool.jobRefineOutput,format)
+      tool.job.emit('close',0)
+    }
   }
 })
 

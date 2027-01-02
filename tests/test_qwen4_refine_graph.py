@@ -87,6 +87,38 @@ class Qwen4GraphTests(TestCase):
             self.assertTrue(loss>0)
             self.assertTrue(torch.isfinite(gradient).all())
             self.assertGreater(float(gradient.abs().sum()),0.)
+            graph.rank_weight = .05
+            ranked, ranked_grad = graph.gradient(ids,None,gains,ids.numel())
+            self.assertEqual(ranked,loss)
+            self.assertTrue(torch.isfinite(ranked_grad).all())
+            graph.rank_weight = 0.
+            if device.type=="cuda":
+                with (graph.accelerate(),
+                      patch("heretic.qwen4_refine_staging.device_room",return_value=16<<30),
+                      patch("heretic.qwen4_refine_staging.host_room",return_value=1<<30)):
+                    for _ in range(2):
+                        staged,grad = graph.gradient(ids,None,gains,ids.numel())
+                        self.assertEqual(loss,staged)
+                        torch.testing.assert_close(gradient,grad,rtol=0,atol=0)
+                        self.assertTrue(graph.pipeline.prefetch)
+                        self.assertIsNone(graph.pipeline.pending)
+                        self.assertTrue(graph.pipeline.fixed)
+                        self.assertFalse(any(".mlp.experts." in k for k in graph.pipeline.fixed))
+                    with patch("heretic.qwen4_refine_staging.device_room",return_value=0):
+                        staged,grad = graph.gradient(ids,None,gains,ids.numel())
+                        self.assertEqual(loss,staged)
+                        torch.testing.assert_close(gradient,grad,rtol=0,atol=0)
+                        self.assertFalse(graph.pipeline.prefetch)
+                        self.assertFalse(graph.pipeline.fixed)
+                self.assertIsNone(graph.pipeline)
+                self.assertIsNone(rt.transform)
+                # Cross the sparse-attention budget with a real unbroken 16K pass.
+                with graph.accelerate():
+                    graph.rank_weight = .05
+                    sequence = torch.randint(2,300,(1,16384))
+                    loss16,gradient16 = graph.gradient(sequence,None,gains,sequence.numel())
+                    self.assertTrue(loss16>0 and torch.isfinite(gradient16).all())
+                    graph.rank_weight = 0.
             # Keep all student layers in a single graph. Compare both the value
             # and expert adjoints with layerwise recomputation and streamed KL.
             target = []
@@ -162,6 +194,10 @@ class Qwen4GraphTests(TestCase):
               patch.object(data,"LIMIT",max(quotas.values())),
               patch.object(graph,"forward",side_effect=checked)):
             result = scoring.evaluate(graph,source,"test",job,"a",gains,"mock")
+            graph.controls = (None,sets["SELECTION"])
+            probe = scoring.step_check(graph,"a",gains,"tiny")
+            self.assertEqual(probe["long_context_8192_plus"]["positions"],3)
+            self.assertEqual(probe["metrics"]["positions"],sum(quotas.values())-len(quotas))
         for split, record in (("SELECTION",result["selection"]),("REPORT",result)):
             self.assertEqual(record["token_ids_sha256"],hashes[split])
             self.assertEqual(record["metrics"]["positions"],sum(quotas.values())-len(quotas))

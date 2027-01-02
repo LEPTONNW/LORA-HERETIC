@@ -20,7 +20,7 @@ SPLITS = ("SELECTION", "REPORT")
 GOV_BYTES = 2**21
 _B = ("facebook/belebele", "c8e56b6fb6e58e7000e648ffb8828375ac7c059b")
 _T = ("gorilla-llm/Berkeley-Function-Calling-Leaderboard", "61fc0608cfd831fcfbbaa676ebdfef0ed963eeda")
-# Only test splits, including the first 2 MiB of the GAO test file, never a training shard.
+# The 128K suite uses the first 2 MiB of GAO. W4A16 separately pins an 8 MiB test prefix.
 SOURCES = {
     "ko": (*_B, "data/kor_Hang.jsonl", "e995f945e9dd7a87ed9c2c727b3fac01cf0e82fa94989cf448266d4f1c136fe2"),
     "en": (*_B, "data/eng_Latn.jsonl", "15af884c2b5994fdc71199e79d553a1864b08ce1b31894aa87f6be925a064a31"),
@@ -49,18 +49,23 @@ def _canonical(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
-def _source(client, cache, key):
+def _source(client, cache, key, *, long_prefix=None):
     import httpx
     repo, rev, name, digest = SOURCES[key]
+    limit = GOV_BYTES
+    if long_prefix is not None:
+        if key != "long":
+            raise ValueError("Only the pinned GAO source supports a prefix")
+        limit, digest = long_prefix
     path = _path(cache, key + "-" + digest)
-    if path.exists() and path.stat().st_size <= GOV_BYTES:
+    if path.exists() and path.stat().st_size <= limit:
         data = path.read_bytes()
         if _hash(data) == digest:
             return data
     url = f"https://huggingface.co/datasets/{repo}/resolve/{rev}/{name}"
     headers = {"Accept-Encoding": "identity"}
     if key == "long":
-        headers["Range"] = f"bytes=0-{GOV_BYTES-1}"
+        headers["Range"] = f"bytes=0-{limit-1}"
     print(f"Bench · 평가 자료 다운로드 중 · {repo} · {name}", flush=True)
     for attempt in range(3):
         try:
@@ -69,8 +74,8 @@ def _source(client, cache, key):
                 data = bytearray()
                 for piece in r.iter_bytes(65536):
                     data.extend(piece)
-                    if key == "long" and len(data) >= GOV_BYTES:
-                        del data[GOV_BYTES:]
+                    if key == "long" and len(data) >= limit:
+                        del data[limit:]
                         break
                     if len(data) > GOV_BYTES:
                         raise ValueError("Evaluation file exceeds its size limit")
@@ -219,8 +224,10 @@ def _render(folder):
     return render, encode, tok
 
 
-def _long_chat(x, render, encode, tok):
+def _long_chat(x, render, encode, tok, *, length=None):
     # Crop only the document. Keep the multi-turn framing and the summary intact.
+    if length is None:
+        length = LIMIT
     report = "\n\n".join(t for t in _paragraphs(x["report"]) if t)
     summary = "\n".join(x["fastfact"] or ())
     if not summary or not report:
@@ -231,14 +238,14 @@ def _long_chat(x, render, encode, tok):
                 dict(role="user", content="What were the key findings?"),
                 dict(role="assistant", content=summary)]
     ids = encode(report)
-    if len(ids) < LIMIT:
+    if len(ids) < length:
         return
-    guess = LIMIT - len(render(chat("A"))) + 1
+    guess = length - len(render(chat("A"))) + 1
     for offset in (0, 1, -1, 2, -2, 3, -3, 4, -4):
         body = tok.decode(ids[:guess+offset], skip_special_tokens=False)
         if "\ufffd" not in body:
             tokens = render(chat(body))
-            if len(tokens) == LIMIT:
+            if len(tokens) == length:
                 return tokens
 
 

@@ -139,7 +139,9 @@ def refine_target(name, profile):
     stem = base_name(name)
     suffix = name[len(stem):]
     number = 1
-    while os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json")):
+    while (os.path.lexists(target) or os.path.lexists(target.with_suffix(".gguf.json"))
+           or profile == "NVFP4" and (os.path.lexists(target.with_suffix(""))
+                                      or os.path.lexists(target.with_name("mmproj-"+target.name)))):
         number += 1
         ending = f"-{number}" + suffix
         target = destination(stem[:128-len(ending)] + ending, profile)
@@ -224,7 +226,7 @@ def models():
                        bpw=meta.get("actual_bpw"), source=meta.get("source"),
                        portable=meta.get("pipeline") == "portable-gsq-v1",
                        servingOnly=dual,
-                       nvfp4Refinable=dual and mode == "W4A16" and
+                       nvfp4Refinable=dual and mode == "W4A16" and meta.get("refine_output", "both") == "both" and
                            (path.with_suffix("") / "model.safetensors.index.json").is_file(),
                        nvfp4_mode=mode,
                        hereticArchive=meta.get("container") == "heretic",
@@ -543,7 +545,8 @@ def calibrate(work, *, fresh=False, scan_only=False, profile=None, target_bpw=No
 
 
 def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save_mode=None,
-        quality_mode="fast", gsq_percent=None, protect_ara=False, nvfp4_mode=None):
+        quality_mode="fast", gsq_percent=None, protect_ara=False, nvfp4_mode=None,
+        refine_output=None):
     from time import monotonic
     from .quant_resume import active as job
     if prior and profile == "NVFP4":
@@ -561,6 +564,9 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
     elif gsq_percent is not None:
         raise ValueError("--gsq-percent requires --quality high_plus")
     refining = quality_mode in REFINE_MODES
+    if refine_output is not None and (not refining or profile != "NVFP4"
+                                     or refine_output not in nvfp4_modes.REFINE_OUTPUTS):
+        raise ValueError("--refine-output requires Qwen4 W4A16 refinement")
     if protect_ara and not refining:
         raise ValueError("--protect-ara requires a refinement preset")
     if refining and profile == "NVFP4":
@@ -568,6 +574,8 @@ def run(source, profile, name, *, fresh=False, prior=None, target_bpw=None, save
                 or fresh or target_bpw is not None or gsq_percent is not None):
             raise ValueError("Qwen4 W4A16 반복 품질개선은 기존 이중 저장본에서 별도 이름으로 진행합니다.")
         from .qwen4_refine import refine
+        if refine_output is not None:
+            return refine(source, prior, name, quality_mode, output=refine_output)
         return refine(source, prior, name, quality_mode)
     if quality_mode not in ("fast", "balanced", "high", *REFINE_MODES) or (quality_mode != "fast" and profile not in (*RCO,"GSQ")):
         raise ValueError("Choose Fast for fixed formats.")
@@ -1016,6 +1024,10 @@ def _dispatch(args):
         if args[:1] == ["--protect-ara"]:
             options["protect_ara"] = True
             args = args[1:]
+        if args[:1] == ["--refine-output"]:
+            if len(args) != 5 or args[1] not in nvfp4_modes.REFINE_OUTPUTS:
+                raise ValueError("Expected --refine-output both|safetensors|gguf")
+            options["refine_output"], args = args[1], args[2:]
         if len(args) != 3:
             raise ValueError("Expected GGUF id, receipt and a separate output name")
         key, receipt, name = args

@@ -15,6 +15,7 @@ const baseName=name=>name.replace(/(?:-(?:Fast|Balance|HQ|Ultra|Refine(?:16|24|3
 const nvfp4BaseName=name=>baseName(name).replace(/(?:-(?:NVFP4|W4A(?:4|8|16)))+$/i,'')
 
 export const nvfp4Modes=['W4A4','W4A8','W4A16']
+const refineOutputs=['both','safetensors','gguf']
 export const formatBpw=value=>value.toFixed(4).replace(/(\.\d{2})0+$/,'$1').replace(/(\.\d{3})0$/,'$1')
 
 export class Workbench {
@@ -173,6 +174,7 @@ export class Workbench {
   get nvfp4Row(){return 8}
   nvfp4Mode=nvfp4Modes[0]
   get nvfp4Refining(){return this.format==='NVFP4' && !!refineSteps[this.selectedQuality]}
+  get refineBytes(){return this.approval?.refineBytes?.[refineSteps[this.quality]]?.[this.approval.refine_output]}
   get choosingNvfp4(){return this.format==='NVFP4' && !this.refining && !this.repair}
   get hasNvfp4Quality(){
     return this.nvfp4Refining || this.qwenNvfp4 && this.refinable.some(isNvfp4Parent)
@@ -403,7 +405,7 @@ export class Workbench {
       this.qIndex=4
       const approval={...file,key:this.selectionKey(),output:this.outputName()}
       if(isNvfp4Parent(file) || file.portable && this.sourceInfo?.ara===false){
-        this.approval={...approval,protectAra:isNvfp4Parent(file)}
+        this.approval={...approval,protectAra:isNvfp4Parent(file),refine_output:'both'}
         this.confirming='refine'
       }else this.exportPrompt={ara:approval,proceed:true}
       this.ui.dirty=true
@@ -429,12 +431,13 @@ export class Workbench {
     const ui=this.ui
     if(ui.closing || this.blocked){ui.notice=ui.t('qBusy');ui.dirty=true;return}
     if(!this.refining || !this.repair || typeof file?.protectAra!=='boolean' ||
-       this.nvfp4Refining && (!file.protectAra || !isNvfp4Parent(this.repair)) ||
+       this.nvfp4Refining && (!file.protectAra || !isNvfp4Parent(this.repair) || !refineOutputs.includes(file.refine_output)) ||
        file.key!==this.selectionKey() || file.profile!==this.format ||
        file.receipt!==this.repair.receipt || file.id!==this.repair.id || file.output!==this.outputName()){
       ui.notice=ui.t('qSelectionChanged');ui.dirty=true;return
     }
     const flags=file.protectAra?['--protect-ara']:[]
+    if(this.nvfp4Refining && file.refine_output!=='both')flags.push('--refine-output',file.refine_output)
     this.runQuant(['--quality',this.quality,...flags,file.id,file.receipt,file.output],file.profile,file,null,true)
   }
   launchQuant(args){
@@ -499,11 +502,12 @@ export class Workbench {
     await this.refresh()
     this.preparing=false
     if(this.ui.closing || this.blocked || !this.checkpoints.some(c=>
-      ['id','replace','quality','gsq_percent','name','profile','source','prior','save_only','protect_ara','nvfp4_mode','output_dir'].every(k=>c[k]===saved[k]))){
+      ['id','replace','quality','gsq_percent','name','profile','source','prior','save_only','protect_ara','nvfp4_mode','refine_output','output_dir'].every(k=>c[k]===saved[k]))){
       this.ui.notice=this.ui.t('qBusy');this.ui.dirty=true;return
     }
     if(saved.profile==='NVFP4' && refineSteps[saved.quality] &&
        (saved.replace || !saved.protect_ara || saved.nvfp4_mode!=='W4A16' ||
+        !refineOutputs.includes(saved.refine_output??'both') ||
         !this.refinable.some(f=>isNvfp4Parent(f) && f.id===saved.prior && f.source===saved.source))){
       this.ui.notice=this.ui.t('qSelectionChanged')
       this.ui.dirty=true
@@ -540,12 +544,14 @@ export class Workbench {
     this.jobOutput=profile==='GSQ'?'':resuming?this.filename:args.at(-1)
     this.jobDirectory=card?.output_dir || ''
     const stored=card || approved
+    this.jobRefineOutput=this.nvfp4Refining?(stored?.refine_output??'both'):null
     this.jobNvfp4Mode=profile==='NVFP4'?(stored?stored.nvfp4_mode:this.nvfp4Mode):null
     this.jobStatus='toolWorking'
     this.jobBpw=targetBpw
     this.detail=profile+(this.jobNvfp4Mode?' · '+this.jobNvfp4Mode:'')+
       (targetBpw==null?'':' · '+formatBpw(targetBpw)+' bpw')+' · '+this.sourcePath
     if(this.refining)this.detail+=' · '+ui.t((resuming?card?.protect_ara:args[2]==='--protect-ara')?'qAraOn':'qAraOff')
+    if(this.jobRefineOutput)this.detail+=' · '+ui.t('qRefineFormat_'+this.jobRefineOutput)
     this.since=Date.now()
     ui.logs.add(this.detail,'STAGE')
     this.log(job,true)
@@ -686,7 +692,11 @@ export class Workbench {
         return true
       }
       if(this.confirming==='refine'){
-        if(key.return){this.confirming='';this.startRefine(this.approval)}
+        if(this.nvfp4Refining && (key.leftArrow || key.rightArrow || key.upArrow || key.downArrow)){
+          const i=refineOutputs.indexOf(this.approval.refine_output)
+          this.approval.refine_output=refineOutputs[next(refineOutputs,i,key.leftArrow || key.upArrow?-1:1)]
+          ui.dirty=true
+        }else if(key.return){this.confirming='';this.startRefine(this.approval)}
         else if(key.escape || key.ctrl && value==='c')this.confirming=''
         return true
       }

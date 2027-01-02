@@ -58,6 +58,39 @@ class Simulated:
         assert slot in ("a","b") and len(seals) in (1,2)
 
 
+class RefineResourceTests(TestCase):
+    def test_window_budget_accounts_for_pending_expert_pages(self):
+        graph = Simulated()
+        graph.shape = Shape(40,256,2048,512)
+        graph.rt.config.hc_count = 4
+        graph.cache_limit = 40
+        graph.cache = {}
+        with patch("heretic.quant_sampling.host_room",return_value=30<<30):
+            cold = wf._capacity(graph)
+            graph.cache = dict.fromkeys(range(40))
+            warm = wf._capacity(graph)
+        self.assertLess(cold,warm)
+        self.assertEqual(cold%2,0)
+        with patch("heretic.quant_sampling.host_room",return_value=(30<<30)-graph.shape.total):
+            self.assertEqual(cold,wf._capacity(graph))
+        with patch("heretic.quant_sampling.host_room",return_value=0):
+            self.assertEqual(wf._capacity(graph),1)
+
+    def test_expert_projection_adjoint_matches_original(self):
+        from heretic.qwen4_refine_graph import _scale_grad
+        x = torch.linspace(-2,2,384,dtype=torch.bfloat16).reshape(12,32).requires_grad_()
+        delta = torch.linspace(-1,3,384,dtype=torch.bfloat16).reshape_as(x)
+        gain = torch.tensor(.982,requires_grad=True)
+        slope = (gain-gain.detach())/gain.detach()
+        old = x + (x.detach().float()*slope).to(x.dtype)
+        new = _scale_grad(x,slope)
+        self.assertTrue(torch.equal(old,new))
+        expected = torch.autograd.grad(old,(x,gain),delta,retain_graph=True)
+        actual = torch.autograd.grad(new,(x,gain),delta)
+        for a,b in zip(expected,actual,strict=True):
+            self.assertTrue(torch.equal(a,b))
+
+
 class RefinementTests(TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -76,6 +109,48 @@ class RefinementTests(TestCase):
 
     def run_work(self,job):
         return wf._optimize(self.graph,job,self.home,"tokenizer",wf.MODES[job.state["args"][1]])
+
+    def test_student_pages_release_without_cyclic_gc(self):
+        import gc
+        import weakref
+        from heretic.qwen4_refine_weights import Experts
+
+        shape = Shape(40, 2, 64, 64)
+        pages = []
+        def read(layer, slot):
+            page = torch.zeros((shape.experts*3, shape.size), dtype=torch.uint8)
+            pages.append(weakref.ref(page))
+            return page
+
+        source = SimpleNamespace(shape=shape, page=read)
+        gains = torch.ones((3, shape.experts))
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            for i in range(2*shape.layers):
+                decoder = Experts.decoder(source, i%shape.layers, None, gains)
+                self.assertIsNotNone(pages[-1]())
+                del decoder
+                self.assertIsNone(pages[-1](), f"Device page retained at layer {i}")
+        finally:
+            if enabled:
+                gc.enable()
+
+    def test_initial_workspace_and_output_mode_checks(self):
+        from heretic import qwen4_nvfp4 as nv
+        size = 46_861_194_748
+        estimates = nv.refine_estimates(size)
+        for steps, formats in estimates.items():
+            extra = (5<<30) + Shape.from_config(nv._TEXT).total*(1 if steps==8 else 2)
+            self.assertEqual(formats, {"both":size*2+extra, "gguf":size+extra, "safetensors":size+extra})
+        with self.assertRaisesRegex(ValueError, "--refine-output"):
+            q._dispatch(["--quality","refine","--protect-ara","--refine-output","unknown","id","receipt","name"])
+        with self.assertRaisesRegex(ValueError, "W4A16"):
+            q.run("input","IQ2_S","name",quality_mode="refine",refine_output="gguf")
+        job = self.job()
+        with patch.object(quant_resume,"active",job):
+            with self.assertRaisesRegex(ValueError, "output mode differs"):
+                wf.refine("input",{},"name","refine",output="gguf")
 
     def test_dispatch_only_separate_w4a16(self):
         for mode,steps in (("refine",8),("refine16",16),("refine24",24),("refine32",32)):

@@ -60,6 +60,64 @@ def _drift(a,b,mask,device):
 
 
 @torch.no_grad()
+def _control_scores(graph,layout,slot,gains,tag):
+    """Forward both models on whole documents. Keep only CPU score vectors."""
+    rt = graph.rt
+    vocab = rt.store.entries[rt.head].shape[0]
+    chunks = []
+    for k,group in enumerate(_chunks(layout,graph.shape.hidden*rt.config.hc_count)):
+        inputs = graph.inputs(group)
+        teacher = graph.start(inputs)
+        student = teacher.copy()
+        for i in range(graph.shape.layers):
+            with graph.layer(i) as layer:
+                graph.advance(layer,teacher,inputs)
+            with graph.layer(i,slot=slot,gains=gains[i]) as layer:
+                graph.advance(layer,student,inputs)
+            if (i+1)%8==0:
+                print(f"Refine · {tag} · batch {k+1} · layer {i+1}/{graph.shape.layers}",flush=True)
+        with rt._page(None):
+            mix = rt.model.hyper_connection_mixer
+            for x,y,(_,mask,_) in zip(teacher,student,inputs,strict=True):
+                a = mix(x.to(rt.device))[mask.bool()]
+                b = mix(y.to(rt.device))[mask.bool()]
+                chunks.append(bench._score(rt,a,b,None,None,vocab))
+                del a,b
+        del teacher,student
+    values = tuple(torch.cat(v) for v in zip(*chunks))
+    if any(len(v)!=len(layout.ids) for v in values):
+        raise ValueError("Incomplete held-out positions")
+    return (*values,vocab)
+
+
+def step_check(graph,slot,gains,tag):
+    rows = graph.controls[1]
+    layout = bench.Layout(dict(SELECTION=rows,REPORT=[]))
+    graph.release_cache()
+    values = _control_scores(graph,layout,slot,gains,tag)
+    return dict(metrics=bench._metrics(values,~layout.report),
+                long_context_8192_plus=bench._metrics(values,layout.late),
+                sequences=len(rows))
+
+
+def _extended(record,layout,values,extra,more,extra_values,identity):
+    # Pool positions, never average per-document percentages or P95s.
+    for name,split in (("SELECTION",record["selection"]),("REPORT",record)):
+        m = layout.report if name=="REPORT" else ~layout.report
+        n = more.report if name=="REPORT" else ~more.report
+        late = m & layout.late
+        added = n & more.late
+        merged = tuple(torch.cat((u[late],v[added]))
+                       for u,v in zip(values[:3],extra_values[:3],strict=True))
+        metrics = bench._metrics((*merged,values[-1]),torch.ones_like(merged[1],dtype=torch.bool))
+        split["expanded_long"] = dict(
+            sequences=identity["long_per_split"],added_documents=len(extra[name]),
+            token_ids_sha256=identity["digests"][name],long_context_8192_plus=metrics)
+        print(f"Refine · {name} · {identity['long_per_split']} long · 8K+ "
+              f"KLD {metrics['kl_divergence']:.6f} · Top-1 {metrics['top1_agreement_pct']:.3f}%",flush=True)
+
+
+@torch.no_grad()
 def evaluate(graph, folder, tokenizer_hash, job, slot, gains, tag):
     rt = graph.rt
     vocab = rt.store.entries[rt.head].shape[0]
@@ -125,6 +183,12 @@ def evaluate(graph, folder, tokenizer_hash, job, slot, gains, tag):
         raise ValueError("Incomplete W4A16 held-out comparison")
     values = (*[torch.cat(v) for v in zip(*scores)],vocab)
     record = bench.summarize_scores(rt,sets,hashes,layout,range(depth),values,torch.cat(drift,dim=1))
+    if getattr(graph,"controls",None) is not None:
+        extension = graph.controls[0]
+        more = bench.Layout(extension)
+        extra_values = _control_scores(graph,more,slot,gains,tag+" · long")
+        _extended(record,layout,values,extension,more,extra_values,job.state["w4a16_controls"])
+        record["benchmark"]["expanded_long"] = job.state["w4a16_controls"]
     record.update(harmless_alpaca=alpaca,evaluation="Qwen4 BF16 teacher vs decoded W4A16, FP8 PLE, BF16 activations")
     quant_resume.report_point(tag,record)
     for label,result in (("selection",record["selection"]),("report",record)):

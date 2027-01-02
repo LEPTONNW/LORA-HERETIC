@@ -800,6 +800,7 @@ export function exportActionAt(ui,columns,rows,x,y){
 }
 
 const storedProfile=file=>file.profile==='NVFP4' && file.nvfp4_mode?'NVFP4 '+file.nvfp4_mode:file.profile
+const refineSaveHint=mode=>({both:'qNvfp4Save',safetensors:'qNvfp4SafeOnly',gguf:'qNvfp4GgufOnly'})[mode] || 'qRefineSelectHint'
 
 function toolRows(ui,w,space,leftPane=false){
   const q=ui.tab===4, t=ui.t, tool=ui.tools, status=tool.server
@@ -876,6 +877,8 @@ function toolRows(ui,w,space,leftPane=false){
     rows.push(inset(w,panel,title(c.source+' · '+storedProfile(c)+' · '+c.name,blue)))
     if(c.output_dir)folderLine(c.output_dir)
     if(c.quality?.startsWith('refine'))rows.push(inset(w,panel,title(t(c.protect_ara?'qAraOn':'qAraOff'),mint)))
+    if(c.profile==='NVFP4' && c.quality?.startsWith('refine'))
+      rows.push(inset(w,raised,title(t('qRefineOutput')+'   '+t('qRefineFormat_'+(c.refine_output??'both')),gold)))
     if(c.status==='save decision')rows.push(inset(w,raised,title(t('qSaveDeferred'),gold)))
     else if(c.replace)rows.push(inset(w,raised,title(t('qResumeReplace'),red)))
     rows.push(inset(w,panel,title(t('qResumeAsk'),gold)))
@@ -885,13 +888,18 @@ function toolRows(ui,w,space,leftPane=false){
     const file=tool.approval
     const dual=tool.nvfp4Refining
     banner(t('qMode_'+tool.quality),storedProfile(file)+(Number.isFinite(file.bpw)?' · '+formatBpw(file.bpw)+' bpw':''))
+    if(dual){
+      rows.push(inset(w,raised,title(t('qRefineOutput')+'   ←  '+t('qRefineFormat_'+file.refine_output)+'  →',gold)))
+      if(tool.refineBytes>0)rows.push(inset(w,panel,sub(t('qRefineSpace')+'   '),title('≈ '+Math.ceil(tool.refineBytes/2**30)+' GiB',blue)))
+      if(file.refine_output!=='both')rows.push(inset(w,panel,piece(t('qRefineNeedsBoth'),gold)))
+    }
     rows.push(inset(w,panel,title(t(file.protectAra?'qAraOn':'qAraOff'),mint)))
     if(dual && space>=11)rows.push(inset(w,panel,sub('BF16  '+folderText(file.source,w-12))))
     rows.push(inset(w,panel,sub(folderText(file.folder,w-6))))
-    rows.push(inset(w,panel,title('→  '+fileTail(file.output+'.gguf',w-9),blue)))
+    rows.push(inset(w,panel,title('→  '+fileTail(file.output+(dual && file.refine_output==='safetensors'?'/':'.gguf'),w-9),blue)))
     rows.push(inset(w,panel,piece(tool.refineHint,mint)))
     if(dual)rows.push(inset(w,panel,piece(t('qNvfp4Tokens').replace('{tokens}',tool.refineTokens),blue)))
-    const hints=dual?['qNvfp4Scope','qNvfp4Eval','qNvfp4Save']:
+    const hints=dual?['qNvfp4Scope','qNvfp4Eval',refineSaveHint(file.refine_output)]:
       file.portable?['qPortableInfo','qRefineSafe']:['qRefineInfo','qRefineDisk','qRefineSafe']
     for(const key of hints)
       rows.push(inset(w,panel,piece(t(key),key==='qRefineDisk'?gold:ink)))
@@ -923,7 +931,7 @@ function toolRows(ui,w,space,leftPane=false){
   // A running refinement has no editable settings. Use the live log view
   // at every height, including after a checkpoint resume or a resize.
   if(q && tool.job && (tool.refining || space<20 || ui.telemetry.samples.length && ui.telemetry.mode!==2)){
-    const description=tool.jobOutput?fileTail(tool.jobOutput+'.gguf',Math.max(16,w-36)):t('qMeasure')
+    const description=tool.jobOutput?fileTail(tool.jobOutput+(tool.jobRefineOutput==='safetensors'?'/':'.gguf'),Math.max(16,w-36)):t('qMeasure')
     const tight=space<=tool.displayedProgress.steps.length+2
     const elapsed=time(nowSeconds(tool.since))
     const units=tight && tool.displayedProgress.count.split(' · ')[0]
@@ -946,10 +954,12 @@ function toolRows(ui,w,space,leftPane=false){
     const dual=tool.qwenNvfp4 || tool.nvfp4Refining
     const target=dual?'W4 · PLE FP8 · BF16':bpw ? t('qTarget')+' '+formatBpw(bpw)+' bpw' : tool.sourceInfo?.architecture || 'llama.cpp b12977'
     const output=tool.job && tool.jobOutput || tool.outputName()
-    const filename=output+'.gguf'
+    const saving=tool.job && tool.nvfp4Refining?tool.jobRefineOutput:null
+    const formats=tool.nvfp4Refining?t(saving?'qRefineFormat_'+saving:'qRefineSelect'):t('qRefineFormat_both')
+    const filename=output+(tool.nvfp4Refining && !saving?'':saving==='safetensors'?'/':'.gguf')
     if(room>controls+rows.length){
       const source=tool.source?.folder==='models'?ui.stats.modelLabel:tool.source?.name
-      banner(dual?'NVFP4   /   Safetensors + GGUF':tool.refining?(tool.repair?.portable?'GGUF   /   BF16':'GGUF   /   ARA BF16'):p?.rco?'GGUF   /   GSQ & RCO inspired':tool.sourceInfo?.portable?'GGUF':'GGUF   /   llama.cpp',
+      banner(dual?'NVFP4   /   '+formats:tool.refining?(tool.repair?.portable?'GGUF   /   BF16':'GGUF   /   ARA BF16'):p?.rco?'GGUF   /   GSQ & RCO inspired':tool.sourceInfo?.portable?'GGUF':'GGUF   /   llama.cpp',
         tool.job?time(nowSeconds(tool.since)):tool.jobStatus?t(tool.jobStatus):trim(source || '—',Math.min(26,w-36)))
     }
     if(tool.checkpoint && !tool.job){
@@ -999,8 +1009,8 @@ function toolRows(ui,w,space,leftPane=false){
       if(dual && alpaca && space-rows.length>2)
         rows.push(inset(w,panel,sub('harmless_alpaca   '),title('KL '+alpaca.kl.toFixed(6)+'   Top-1 '+alpaca.matches+'/100',blue)))
       line(2,t('qFilename'),tool.editing?tool.draft+'▏':tool.repair?filename:'—',tool.editing?gold:ink)
-      line(4,dual?'NVFP4':'GGUF',tool.repair?t('qRefineStart')+'   →   '+(dual?'Safetensors + GGUF':p.sub):tool.refineMissing,tool.repair?mint:faint)
-      if(room>rows.length)rows.push(inset(w,bg,sub(t(dual?'qNvfp4Save':'qRefineSafe'))))
+      line(4,dual?'NVFP4':'GGUF',tool.repair?t('qRefineStart')+'   →   '+(dual?formats:p.sub):tool.refineMissing,tool.repair?mint:faint)
+      if(room>rows.length)rows.push(inset(w,bg,sub(t(dual?refineSaveHint(saving):'qRefineSafe'))))
       if(room>rows.length)rows.push(inset(w,bg,sub(t(dual?'qNvfp4Scope':tool.repair?.hereticArchive?'qHereticArchive':tool.repair?.portable?'qPortableInfo':'qRefineInfo'))))
       if(leftPane && space-rows.length>=3)rows.push(...logRows(ui,w,space-rows.length,true))
       else if(tool.progress?.config.quality?.startsWith('refine') && space-rows.length>=3)

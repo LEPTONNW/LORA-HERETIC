@@ -25,19 +25,34 @@ def converter():
     return gguf, Qwen4ExpTextModel, Qwen4ExpVisionModel
 
 
-def _expert_tensors(model, gguf, folder, text, mode):
+def _expert_tensors(model, gguf, folder, text, mode, *, expert_batch=None, output_dir=None):
     # Keep only scalar metadata and loaders until GGUFWriter requests the bytes.
     # The standard converter otherwise retains all 120 packed expert stacks.
     index = json.loads((folder/"model.safetensors.index.json").read_bytes())["weight_map"]
     n = text["num_experts"]
     total = text["num_hidden_layers"]*len(PROJS)
 
-    def loader(file, keys, step):
+    if expert_batch is not None and mode != "W4A16":
+        raise ValueError("Direct expert export requires W4A16")
+
+    def batches(layer, proj, rows, half):
+        for start in range(0, n, 16):
+            disk_guard.check(output_dir or folder)
+            yield expert_batch(layer, proj, start, min(n, start+16), rows, half*2)
+
+    def loader(file, keys, step, layer, proj, rows, half, globals_):
         def load():
-            disk_guard.check(folder)
-            with safe_open(file, framework="pt", device="cpu") as src:
-                parts = [model._nvfp4_pack(src.get_tensor(k+".weight"),
-                                          src.get_tensor(k+".weight_scale"))[0] for k in keys]
+            disk_guard.check(output_dir or folder)
+            if expert_batch is None:
+                with safe_open(file, framework="pt", device="cpu") as src:
+                    parts = [model._nvfp4_pack(src.get_tensor(k+".weight"),
+                                              src.get_tensor(k+".weight_scale"))[0] for k in keys]
+            else:
+                parts = []
+                for codes, scales, g in batches(layer, proj, rows, half):
+                    if not np.array_equal(g.numpy(), globals_[len(parts):len(parts)+len(g)]):
+                        raise ValueError("Expert scales changed during GGUF export")
+                    parts.extend(model._nvfp4_pack(c, s)[0] for c, s in zip(codes, scales, strict=True))
             quant_resume.progress(phase="Verify", done=step, total=total+2)
             if step % 3 == 0:
                 print(f"GGUF · NVFP4 repack {step//3}/{total//3}", flush=True)
@@ -54,12 +69,19 @@ def _expert_tensors(model, gguf, folder, text, mode):
             ggname = model.map_tensor_name(f"model.layers.{i}.mlp.experts.{proj}.weight")
             with safe_open(file, framework="pt", device="cpu") as src:
                 rows, half = src.get_slice(keys[0]+".weight").get_shape()
-                scales = {suffix: np.array([src.get_tensor(k+suffix).item() for k in keys], dtype=np.float32)
-                          for suffix in (".weight_scale_2", ".input_scale")}
+                if expert_batch is None:
+                    scales = {suffix: np.array([src.get_tensor(k+suffix).item() for k in keys], dtype=np.float32)
+                              for suffix in (".weight_scale_2", ".input_scale")}
+            if expert_batch is not None:
+                # GGUF writes scalar scales separately from the lazy stacks.
+                # Copy just those scalars, never retain references to expert pages.
+                values = np.concatenate([g.numpy().copy() for _, _, g in batches(i, proj, rows, half)])
+                scales = {".weight_scale_2": values, ".input_scale": np.ones(n, dtype=np.float32)}
             for key in keys:
                 for suffix in (".weight", ".weight_scale", *scales):
                     model.model_tensors.pop(model._source_tensor_names[key+suffix])
-            stack = gguf.LazyChunkedTensor([loader(file, keys, i*3+p+1)],
+            load = loader(file, keys, i*3+p+1, i, proj, rows, half, scales[".weight_scale_2"])
+            stack = gguf.LazyChunkedTensor([load],
                                            shape=(n, rows, half//32*36), dtype=np.uint8)
             model.gguf_writer.add_tensor(ggname, stack, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
             if mode != "W4A4":
@@ -73,7 +95,7 @@ def _expert_tensors(model, gguf, folder, text, mode):
                 model.gguf_writer.add_tensor(name, values)
 
 
-def convert(folder, path, name, vision):
+def convert(folder, path, name, vision, *, expert_batch=None):
     gguf, Text, Vision = converter()
     cfg = json.loads((folder/"config.json").read_bytes())
     mode = nvfp4_modes.validate("NVFP4", cfg.get("nvfp4_mode"))
@@ -85,7 +107,8 @@ def convert(folder, path, name, vision):
             model_arch = Text.model_arch
 
             def _generate_nvfp4_tensors(self):
-                _expert_tensors(self, gguf, folder, text, mode or "W4A4")
+                _expert_tensors(self, gguf, folder, text, mode or "W4A4",
+                                expert_batch=expert_batch, output_dir=path.parent)
 
         model = StreamText(folder, gguf.LlamaFileType.GUESSED, path, hparams=cfg, model_name=name)
         model.ftype = gguf.LlamaFileType.MOSTLY_BF16

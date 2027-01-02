@@ -125,6 +125,10 @@ def _catalog():
             kl = metrics.get("kl_divergence")
             item["noKL"] = not (type(kl) in (int, float) and math.isfinite(kl) and kl >= 0)
         if item.get("nvfp4Refinable"):
+            from .qwen4_nvfp4 import refine_estimates
+            size = meta.get("safetensors_bytes")
+            if type(size) is int and size > 0:
+                item["refineBytes"] = refine_estimates(size)
             alpaca = quality.get("harmless_alpaca")
             if (isinstance(alpaca, dict) and alpaca.get("dataset") == "mlabonne/harmless_alpaca"
                     and alpaca.get("split") == "test[:100]" and alpaca.get("positions") == 100

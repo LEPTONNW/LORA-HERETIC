@@ -207,6 +207,7 @@ class Job:
                   quality=_quality(args), gsq_percent=int(args[3]) if plus else None,
                   name=title["name"], profile=title["profile"], source=title["source"],
                   nvfp4_mode=self.state.get("nvfp4_mode"),
+                  refine_output=self.state.get("refine_output"),
                   output_dir=self.state.get("output_dir"),
                   prior=title["prior"], protect_ara=bool(self.state.get("ara_protection")),
                   save_only=bool((self.state.get("save_offer") or {}).get("terminal")),

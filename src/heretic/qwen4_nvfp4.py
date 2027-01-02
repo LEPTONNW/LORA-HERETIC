@@ -44,15 +44,35 @@ def _output_name(name, nvfp4_mode):
     return name+"-NVFP4"+("-"+nvfp4_mode if nvfp4_mode else "")
 
 
+_TEXT = dict(num_hidden_layers=40, hidden_size=2048, moe_intermediate_size=512, num_experts=256,
+             num_experts_per_tok=8, split_ngram_parts=128, ple_layer_ids=[2], hc_count=4)
+
+
 def supported(cfg):
     if not isinstance(cfg, dict):
         return False
     text = cfg.get("text_config") or {}
     return (cfg.get("model_type") == "qwen4_moe" and isinstance(text, dict)
             and not cfg.get("quantization_config") and not text.get("quantization_config")
-            and all(text.get(k) == v for k, v in dict(
-                num_hidden_layers=40, hidden_size=2048, moe_intermediate_size=512, num_experts=256,
-                num_experts_per_tok=8, split_ngram_parts=128, ple_layer_ids=[2], hc_count=4).items()))
+            and all(text.get(k) == v for k, v in _TEXT.items()))
+
+
+def _output_bytes(size, output):
+    if output not in nvfp4_modes.REFINE_OUTPUTS:
+        raise ValueError("Invalid W4A16 refinement output")
+    return (2 if output == "both" else 1)*size + (3 << 30)
+
+
+def refine_scratch(steps, slot_bytes):
+    return (1 if steps == 8 else 2)*slot_bytes + (2 << 30)
+
+
+def refine_estimates(size):
+    """Initial reservations for the supported W4A16 layout, without importing torch in Ink."""
+    projection = _TEXT["hidden_size"]*_TEXT["moe_intermediate_size"]*9//16 + 8
+    slot = _TEXT["num_hidden_layers"]*_TEXT["num_experts"]*3*projection
+    return {steps: {fmt: _output_bytes(size, fmt) + refine_scratch(steps, slot)
+                    for fmt in nvfp4_modes.REFINE_OUTPUTS} for steps in (8, 16, 24, 32)}
 
 
 def digest(path):
@@ -122,16 +142,19 @@ def _json(path, data):
 
 
 def catalog_record(path, record):
-    """Recognize sealed dual exports, including those predating the serving index."""
+    """Recognize sealed GGUF exports, including legacy dual exports."""
     from .quantization import file_key
 
     files = record.get("files")
     entry = files.get(path.name) if isinstance(files, dict) else None
     mode = record.get("nvfp4_mode", "W4A4")
+    standalone = (record.get("refine_output") == "gguf" and mode == "W4A16"
+                  and "id" in record and isinstance(record.get("refinement"), dict))
     if (not isinstance(mode, str) or mode not in RECIPES or record.get("recipe") != RECIPES[mode]
             or record.get("model") != "qwen4-35b-a3b"
             or record.get("profile") != "NVFP4" or record.get("exporter") != "LORA HERETIC"
-            or record.get("gsq_rco") is not False or record.get("safetensors_directory") != path.stem
+            or record.get("gsq_rco") is not False
+            or record.get("safetensors_directory") != (None if standalone else path.stem)
             or not isinstance(entry, dict) or entry.get("bytes") != record["size"]
             or not re.fullmatch("[0-9a-f]{64}", entry.get("sha256", ""))
             or not isinstance(entry.get("tensors"), int) or entry["tensors"] < 1):
@@ -168,17 +191,18 @@ def _inventory(path, mode):
     return {t.name: dict(bytes=int(t.n_bytes), elements=int(t.n_elements)) for t in reader.tensors}
 
 
-def serving_record(path, record, *, target=None):
+def serving_record(path, record, *, target=None, assets=None):
     """Index the text GGUF at its final path, never the separate vision projector."""
     from . import quantization as q
     from .quant_portable_serving import metadata
 
-    folder = path.with_suffix("")
+    folder = path.with_suffix("") if assets is None else assets
     if target is None:
         target = q.destination(path.stem, "NVFP4")
     stat = path.stat()
     entry = record["files"][path.name]
-    if (record["safetensors_directory"] != folder.name or record["size"] != stat.st_size
+    if (record["safetensors_directory"] != (folder.name if assets is None else None)
+            or record["size"] != stat.st_size
             or stat.st_size != entry["bytes"] or path.resolve() != path or folder.resolve() != folder):
         raise ValueError("Invalid Qwen4 NVFP4 bundle")
     for asset in (*(folder/k for k in q.TOKEN_FILES), *(folder/"tokenizer-compat"/k for k in COMPAT)):
@@ -231,7 +255,9 @@ def _publish(job, target):
     if job.state.get("output_dir"):
         if target != Path(job.state["output_dir"]):
             raise ValueError("NVFP4 저장 위치가 작업 기록과 다릅니다.")
-        quant_locations.register(target / (job.state["identity"]["name"] + ".gguf"), "NVFP4")
+        text = job.state["identity"]["name"] + ".gguf"
+        if text in items:
+            quant_locations.register(target / text, "NVFP4")
         target = target.resolve(strict=True)
     for i, (name, files) in enumerate(items.items(), 1):
         if name != os.path.basename(name) or name in (".", ".."):
@@ -264,15 +290,17 @@ def _layout(store, cfg, job, name, *, extra_bytes=0):
         raise ValueError(folder)
     paths = [job.path(name+".gguf"), job.path("mmproj-"+name+".gguf")]
     shards = [folder/f"model-{i:05d}-of-{len(groups):05d}.safetensors" for i in range(1, len(groups)+1)]
-    existing = sum(p.stat().st_size for p in paths+shards if p.is_file() and p.resolve() == p)
-    needed = 2*size + 3*1024**3 - existing + extra_bytes
+    output = job.state.get("refine_output", "both")
+    planned = (paths if output != "safetensors" else []) + (shards if output != "gguf" else [])
+    existing = sum(p.stat().st_size for p in planned if p.is_file() and p.resolve() == p)
+    needed = _output_bytes(size, output) - existing + extra_bytes
     reserve(job, name, "NVFP4", needed, companions=(name, "mmproj-"+name+".gguf"))
     return groups, layouts, size
 
 
 def _bundle(store, cfg, job, compat, name, device, ids, *, layout_info=None, refined=None):
     import torch
-    from . import disk_guard, quant_resume, qwen4_gguf
+    from . import quant_resume
     from .qwen4_pack import CHUNK, raw, table_scale, write_shard
 
     selected = job.state.get("nvfp4_mode")
@@ -282,9 +310,12 @@ def _bundle(store, cfg, job, compat, name, device, ids, *, layout_info=None, ref
         raise ValueError("NVFP4 체크포인트 모드와 저장 형식이 다릅니다.")
     groups, layouts, size = layout_info or _layout(store, cfg, job, name)
     folder = job.folder/name
-    paths = [job.path(name+".gguf"), job.path("mmproj-"+name+".gguf")]
+    output = job.state.get("refine_output", "both")
+    if output not in ("both", "safetensors"):
+        raise ValueError("Unexpected Safetensors output mode")
     shards = [folder/f"model-{i:05d}-of-{len(groups):05d}.safetensors" for i in range(1, len(groups)+1)]
-    print(f"NVFP4 · {mode} · {size/1024**3:.2f} GiB Safetensors + GGUF · {RUNTIME[mode]}", flush=True)
+    formats = "Safetensors + GGUF" if output == "both" else "Safetensors"
+    print(f"NVFP4 · {mode} · {size/1024**3:.2f} GiB {formats} · {RUNTIME[mode]}", flush=True)
     folder.mkdir(exist_ok=True)
     for path in folder.rglob("*"):
         if path.resolve() != path or (path.is_file() and path.stat().st_nlink != 1):
@@ -349,27 +380,42 @@ def _bundle(store, cfg, job, compat, name, device, ids, *, layout_info=None, ref
     if selected is not None:
         record.update(nvfp4_mode=mode, nvfp4_runtime=RUNTIME[mode])
     if refined is not None:
-        record.update(refined.metadata)
+        record.update(refined.metadata, refine_output=output)
+    if output == "safetensors":
+        record["files"] = job.state["completed_files"]
     _json(folder/"heretic-nvfp4.json", record)
     if device.type == "cuda":
         torch.cuda.empty_cache()
-    for vision, path in enumerate(paths):
-        disk_guard.check(job.folder)
-        if not _verified(job, path):
-            print(f"NVFP4 · {'vision' if vision else 'text + MTP'} → {path.name}", flush=True)
-            tensors = qwen4_gguf.convert(folder, path, name, bool(vision))
-            _seal(job, path, tensors=tensors)
-        quant_resume.progress(phase="Verify", done=len(inputs)*3+1+vision, total=len(inputs)*3+2)
-    side = job.path(name+".gguf.json")
-    receipt = dict(**record, size=paths[0].stat().st_size, files=job.state["completed_files"])
-    target = Path(job.state["output_dir"])/paths[0].name if job.state.get("output_dir") else None
-    _json(side, serving_record(paths[0], receipt, target=target))
     manifest = {}
     for path in folder.rglob("*"):
         if path.is_file():
             sealed = job.state["completed_files"].get(path.name)
             manifest[path.relative_to(folder).as_posix()] = sealed["sha256"] if sealed else digest(path)
     publish = {name: manifest}
+    if output == "safetensors":
+        job.save("NVFP4 publish", publish_nvfp4=publish)
+        return
+    _write_ggufs(job, name, folder, record, publish)
+
+
+def _write_ggufs(job, name, folder, record, publish, *, expert_batch=None):
+    from . import disk_guard, quant_resume, qwen4_gguf
+
+    paths = [job.path(name+".gguf"), job.path("mmproj-"+name+".gguf")]
+    layers = json.loads((folder/"config.json").read_bytes())["text_config"]["num_hidden_layers"]
+    for vision, path in enumerate(paths):
+        disk_guard.check(job.folder)
+        if not _verified(job, path):
+            print(f"NVFP4 · {'vision' if vision else 'text + MTP'} → {path.name}", flush=True)
+            options = {"expert_batch": expert_batch} if expert_batch is not None and not vision else {}
+            tensors = qwen4_gguf.convert(folder, path, name, bool(vision), **options)
+            _seal(job, path, tensors=tensors)
+        quant_resume.progress(phase="Verify", done=layers*3+1+vision, total=layers*3+2)
+    side = job.path(name+".gguf.json")
+    receipt = dict(**record, size=paths[0].stat().st_size, files=job.state["completed_files"])
+    target = Path(job.state["output_dir"])/paths[0].name if job.state.get("output_dir") else None
+    assets = folder if expert_batch is not None else None
+    _json(side, serving_record(paths[0], receipt, target=target, assets=assets))
     for path in paths:
         publish[path.name] = {".": job.state["completed_files"][path.name]["sha256"]}
     publish[side.name] = {".": digest(side)}

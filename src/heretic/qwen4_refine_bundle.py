@@ -28,6 +28,7 @@ def _identity(job, prior_path, prior, name):
                     signature=prior["signature"], source=prior["source"])
     if (any(ident.get(k) != v for k, v in expected.items())
             or prior.get("nvfp4_mode") != MODE or job.state.get("nvfp4_mode") != MODE
+            or prior.get("refine_output", "both") != "both"
             or prior_path.suffix != ".gguf" or prior_path.resolve(strict=True) != prior_path
             or file_key(prior_path) != prior["id"] or name.casefold() == prior_path.stem.casefold()):
         raise ValueError("Qwen4 W4A16 refinement source, mode or output changed")
@@ -118,7 +119,7 @@ def _verify_inputs(src, prior, cfg, info):
 
 
 def prepare(job, prior_path, prior, name, *, scratch_bytes=0, store=None):
-    """Validate the source and reserve *both* final formats before training."""
+    """Validate the full parent and reserve only the selected output formats."""
     from . import qwen4_gguf
 
     _identity(job, prior_path, prior, name)
@@ -134,7 +135,8 @@ def prepare(job, prior_path, prior, name, *, scratch_bytes=0, store=None):
         raise ValueError("Expected Qwen4-35B-A3B BF16")
     info = nv._layout(store, cfg, job, name, extra_bytes=max(0, int(scratch_bytes)))
     _check_free(_target(job, name), name)
-    qwen4_gguf.converter()
+    if job.state.get("refine_output", "both") != "safetensors":
+        qwen4_gguf.converter()
     stamps = _verify_inputs(prior_path, prior, cfg, info)
     job._nvfp4_bundle = (store, cfg, info, stamps)
     job.save(ple_scale=prior["ple_scale"])
@@ -166,6 +168,9 @@ class _Refined:
         self.expert_fn = expert_fn
         self.metadata = {k: details[k] for k in ("quality_mode", "quality", "refinement")}
 
+    def batch(self, i, proj, start, stop, rows, cols):
+        return _batch(self.expert_fn, i, proj, start, stop, rows, cols)
+
     def write_shard(self, file, group, layout, progress):
         """Stream the corrected prefix, then transfer the untouched tail verbatim."""
         from safetensors import safe_open
@@ -194,7 +199,7 @@ class _Refined:
                 for start in range(0, n, 16):
                     disk_guard.check(file.parent)
                     stop = min(n, start+16)
-                    parts = [_batch(self.expert_fn, i, p, start, stop, rows, cols) for p in names]
+                    parts = [self.batch(i, p, start, stop, rows, cols) for p in names]
                     for j in range(stop-start):
                         for w, s, g in parts:
                             for tensor in (w[j], s[j], g[j]):
@@ -234,6 +239,21 @@ def publish(job, prior_path, prior, name, expert_fn, details):
                 or details["refinement"]["previous_id"] != prior["id"]):
             raise ValueError("W4A16 refinement metadata does not match its parent")
         writer = _Refined(prior_path.with_suffix(""), expert_fn, details)
-        nv._bundle(store, cfg, job, writer.folder, name, torch.device("cpu"), None,
-                   layout_info=info, refined=writer)
+        if job.state.get("refine_output") == "gguf":
+            # Only routed experts change. Reuse parent tensors and tokenizer
+            # in place without creating an intermediate Safetensors bundle.
+            record = {k: prior[k] for k in ("model", "profile", "recipe", "exporter", "source",
+                      "signature", "gsq_rco", "calibration", "ple_scale", "nvfp4_mode",
+                      "nvfp4_runtime", "weights") if k in prior}
+            record.update(writer.metadata, refine_output="gguf", safetensors_directory=None)
+            nv._write_ggufs(job, name, writer.folder, record, {}, expert_batch=writer.batch)
+        else:
+            nv._bundle(store, cfg, job, writer.folder, name, torch.device("cpu"), None,
+                       layout_info=info, refined=writer)
+    output = job.state.get("refine_output", "both")
+    expected = {name} if output != "gguf" else set()
+    if output != "safetensors":
+        expected.update((name+".gguf", name+".gguf.json", "mmproj-"+name+".gguf"))
+    if set(job.state["publish_nvfp4"]) != expected:
+        raise ValueError("W4A16 output files differ from the saved selection")
     return nv._publish(job, target)

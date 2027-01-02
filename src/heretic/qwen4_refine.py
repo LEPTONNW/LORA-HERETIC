@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Private W4A16 code slots, alternating KL checkpoints and immutable dual export."""
+"""Private W4A16 code slots, alternating KL checkpoints and separate outputs."""
 from __future__ import annotations
 
 import hashlib
@@ -27,7 +27,7 @@ def _calibration(job, folder, token_id, steps):
     cache.mkdir(parents=True,exist_ok=True)
     count = steps*WINDOWS
     quant_resume.progress(phase="Cal",done=0,total=count)
-    ids, _, _, _, sources, topics, _ = collect_mix(
+    ids, _, order, _, sources, topics, _ = collect_mix(
         folder/"tokenizer-compat",cache,token_id,count,"Refine",unique_refine=True)
     if ids.shape != (count,LENGTH):
         raise ValueError("Incomplete W4A16 calibration")
@@ -35,6 +35,15 @@ def _calibration(job, folder, token_id, steps):
                 tokens_per_step=LENGTH*WINDOWS,sha256=hashlib.sha256(ids).hexdigest(),
                 sources=sources,topics=dict(topics))
     old = job.state.get("kl_calibration")
+    from . import qwen4_refine_data as data
+    if old is None or old.get("recipe") == data.RECIPE:
+        ids, metadata = data.mixed(ids,order,folder,steps)
+        info.update(metadata)
+        if old and old.get("packed_sha256")!=info["packed_sha256"]:
+            raise ValueError("Packed contexts changed since the checkpoint")
+        print(f"Refine · mixed contexts · {info['sequences_per_step']} · KL + rank",flush=True)
+    elif old.get("recipe"):
+        raise ValueError("Unknown W4A16 calibration recipe")
     if old and (old["sha256"]!=info["sha256"] or old["steps"]!=steps):
         raise ValueError("W4A16 calibration tokens changed")
     job.save(kl_calibration=info)
@@ -67,14 +76,22 @@ def _restore(job, graph, steps):
         return state, {k:torch.full(shape,v,device=graph.device) for k,v in
                        (("best",1.),("current",1.),("moment",0.),("grad",0.),("reserve",1.))}
     path = job.path(f"scale{state['index']}.bin")
+    # A mixed run checkpoints its final gradient before the independent probe.
+    limit = WINDOWS if "policy" in state and state["step"]<steps else WINDOWS-1
     if (state["steps"] != steps or not 0 <= state["step"] <= steps or
-            not 0 <= state["row"] < WINDOWS or nv.digest(path) != state["digest"]):
+            not 0 <= state["row"] <= limit or nv.digest(path) != state["digest"]):
         raise ValueError("W4A16 optimizer checkpoint mismatch")
     tensors = load_file(path,device="cpu")
-    if set(tensors)!={"current","best","moment","grad","reserve"} or any(
+    keys = {"current","best","moment","grad","reserve"}
+    if "policy" in state:
+        from .qwen4_refine_policy import EXTRA, RECIPE
+        if state["policy"]!=RECIPE or job.state["kl_calibration"].get("recipe")!=RECIPE:
+            raise ValueError("Incompatible W4A16 policy")
+        keys.update(EXTRA)
+    if set(tensors)!=keys or any(
             t.shape!=shape or t.dtype!=torch.float32 or not t.isfinite().all() for t in tensors.values()):
         raise ValueError("Corrupt W4A16 optimizer state")
-    for key in ("current","best","reserve"):
+    for key in ("current","best","reserve",*(k for k in keys if k.startswith("candidate"))):
         if not (tensors[key].amin()>=.95 and tensors[key].amax()<=1.05):
             raise ValueError("Invalid W4A16 gain")
     if state["best_slot"] is not None:
@@ -142,7 +159,17 @@ def _capacity(graph):
     # the file cache, logits, BF16 reference, and systems sharing GPU memory.
     from .quant_sampling import host_room
     cost = (graph.shape.layers+5)*graph.shape.hidden*graph.rt.config.hc_count*2*LENGTH
-    return max(1,min(64,int(host_room(80)*.55)//cost))
+    # On resume the packed cache starts cold. Account for its future pages
+    # before sizing the CPU tape so they do not displace each other mid-pass.
+    room = host_room(80)
+    pages = graph.experts
+    if hasattr(pages, "cache_limit"):
+        pending = max(0, pages.cache_limit-len(pages.cache))*graph.shape.layer_bytes
+        room = max(0, room-pending)
+    windows = min(64,int(room*.55)//cost)
+    # Graph.gradient runs two windows at a time. Avoid a half-empty last
+    # microbatch when there are more windows available after this group.
+    return max(1, windows - windows%2)
 
 
 def _update(graph, state, tensors, ids, job):
@@ -177,10 +204,14 @@ def _update(graph, state, tensors, ids, job):
 
 
 def _compact(quality):
-    return dict(selection=quality["selection"]["metrics"],
+    result = dict(selection=quality["selection"]["metrics"],
                 selection_long=quality["selection"]["long_context_8192_plus"],
                 report_metrics=quality["metrics"],harmless_alpaca=quality["harmless_alpaca"],
                 report_mean_hidden_nmse=sum(x["hidden_state_nmse"] for x in quality["layers"])/len(quality["layers"]))
+    if "expanded_long" in quality:
+        result.update(selection_expanded_long=quality["selection"]["expanded_long"],
+                      report_expanded_long=quality["expanded_long"])
+    return result
 
 
 def _validate(graph,state,tensors,job,folder,token_id):
@@ -192,7 +223,11 @@ def _validate(graph,state,tensors,job,folder,token_id):
         tag = "baseline"
     else:
         tag = f"round-{(step-1)//8+1}-" + ("scale" if step%8 else "hessian-kl")
+    if getattr(graph, "pipeline", None) is not None:
+        graph.release_cache()
     quality = evaluate(graph,folder,token_id,job,state["slot"],tensors["current"],tag)
+    if getattr(graph, "pipeline", None) is not None:
+        graph.release_cache()
     accepted = not step or selection_passes(state["best"]["selection"],quality["selection"])
     entry = dict(tag=tag,step=step,parent=state["best_tag"],accepted=accepted,**_compact(quality))
     probe = state.pop("probe", None)
@@ -226,11 +261,27 @@ def _validate(graph,state,tensors,job,folder,token_id):
 
 
 def _optimize(graph,job,folder,token_id,steps):
+    from . import qwen4_refine_data as mixed
     state,tensors = _restore(job,graph,steps)
     if state["step"] < steps:
         data = _calibration(job,folder,token_id,steps)
         if state["step"] or state["row"] or state.get("probe"):
             quant_resume.progress(phase="Refine",done=state["step"],total=steps)
+    if job.state.get("kl_calibration",{}).get("recipe")==mixed.RECIPE:
+        from . import qwen4_refine_policy as adaptive
+        if state["step"]<steps or state.get("snapshots"):
+            mixed.controls(graph,folder,token_id,job)
+            adaptive.initialize(state,tensors,graph)
+            if not state["comparisons"]:
+                _validate(graph,state,tensors,job,folder,token_id)
+            while True:
+                if state["step"]%4==0 and state["snapshots"]:
+                    adaptive.finish(graph,state,tensors,job,folder,token_id)
+                if state["step"]==steps:
+                    break
+                adaptive.update(graph,state,tensors,data[state["step"]],job)
+        return state,tensors["reserve" if "unaccepted" in state else "best"].cpu()
+    # Resume existing fixed-1K checkpoints with their original optimizer.
     validation = -1 if not state["comparisons"] else state["comparisons"][-1]["step"]
     if validation < 0 or (state["step"]%4==0 and validation!=state["step"]):
         _validate(graph,state,tensors,job,folder,token_id)
@@ -241,11 +292,15 @@ def _optimize(graph,job,folder,token_id,steps):
     return state,tensors["reserve" if "unaccepted" in state else "best"].cpu()
 
 
-def refine(source,prior,name,mode):
+def refine(source,prior,name,mode,*,output="both"):
     from . import nvfp4_modes, quantization as q, qwen4_runtime, qwen4_refine_bundle as bundle
     from .tui_status import in_use
 
     job = quant_resume.active
+    if output not in nvfp4_modes.REFINE_OUTPUTS:
+        raise ValueError("Invalid W4A16 refinement output")
+    if job and "identity" in job.state and job.state.get("refine_output", "both") != output:
+        raise ValueError("W4A16 output mode differs from the saved job")
     if (not job or mode not in MODES or prior.get("recipe")!=nv.RECIPES[bundle.MODE]
             or prior.get("nvfp4_mode")!=bundle.MODE or prior.get("source")!=source
             or not any(row["folder"]==source and row.get("qwenNvfp4") for row in q.sources())):
@@ -286,10 +341,11 @@ def refine(source,prior,name,mode):
     cfg = json.loads((folder/"config.json").read_bytes())
     shape = Shape.from_config(cfg["text_config"])
     steps = MODES[mode]
-    job.state.update(ara_protection=True,refine_steps=steps)
+    job.state.update(ara_protection=True,refine_steps=steps,refine_output=output)
+    print(f"Refine · W4A16 · output={output}", flush=True)
     job.bind(source,"NVFP4",name,store.signature,prior["chat_tokenizer"],job.folder,
              bundle.ALLOCATOR,prior["id"])
-    scratch = (1 if steps==8 else 2)*shape.total + (2<<30)
+    scratch = nv.refine_scratch(steps,shape.total)
     bundle.prepare(job,path,prior,name,scratch_bytes=max(0,scratch-job.free_slots()),store=store)
     print("HERETIC-REFINE-OUTPUT "+name,flush=True)
     print(f"Refine · W4A16 · {steps} steps · {steps*LENGTH*WINDOWS:,} tokens · "
@@ -297,7 +353,8 @@ def refine(source,prior,name,mode):
     pages = Experts(path.with_suffix(""),shape,job)
     with StreamingModel(folder,store,device) as runtime:
         graph = Graph(runtime,pages,job,prior["ple_scale"])
-        state,gains = _optimize(graph,job,path.with_suffix(""),prior["chat_tokenizer"],steps)
+        with graph.accelerate():
+            state,gains = _optimize(graph,job,path.with_suffix(""),prior["chat_tokenizer"],steps)
     pages.cache.clear()
     chosen = state.get("unaccepted") or dict(tag=state["best_tag"],slot=state["best_slot"],
                                            seals=state["best_seals"],quality=state["best"])
@@ -311,6 +368,12 @@ def refine(source,prior,name,mode):
         learning_rate=LR,calibration=job.state["kl_calibration"],
         local_hessian=dict(windows_per_round=HESSIAN_WINDOWS,block=16,search="E4M3 neighbors + peak/4 + peak/6"),
         comparisons=state["comparisons"],updates=state["updates"]))
+    if "policy" in state:
+        from . import qwen4_refine_policy as adaptive
+        details["refinement"].update(optimizer="selective adaptive Lion",policy=state["policy"],
+            learning_rate=adaptive.INITIAL_LR,rank_weight=adaptive.RANK_WEIGHT,
+            up_down_log_limit=adaptive.PAIR_LIMIT,step_checks=state["checks"],
+            controls=job.state["w4a16_controls"])
     if state["best_tag"]=="baseline":
         print(f"Refine · 개선 기준 미충족 · {chosen['tag']} 후보 별도 저장 · 기존 파일 유지",flush=True)
     quant_resume.progress(phase="Save",done=0,total=1)
